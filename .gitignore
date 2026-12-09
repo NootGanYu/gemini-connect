@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+build/
+
+# Local runtime & secrets (never commit)
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.env
+*.env
+.runs/
+projects.json
+
+# Extension build outputs & packages
+dist/
+*.xpi
+*.zip
+*.crx
+*.pem
+
+# OS & editor
+.DS_Store
+Thumbs.db

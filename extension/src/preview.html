@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gemini Connect · 页内控制台预览</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0e0f12;
+      --surface: #1b1c20;
+      --surface-2: #24262c;
+      --border: rgba(255, 255, 255, 0.08);
+      --ink: #eef0f4;
+      --ink-sec: #c3c8d4;
+      --muted: #848b99;
+      --cobalt: #3367e8;
+      --code-bg: #1e2026;
+    }
+
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --bg: #ffffff;
+      --surface: #f0f4f9;
+      --surface-2: #e6ecf5;
+      --border: rgba(15, 23, 42, 0.09);
+      --ink: #1f1f1f;
+      --ink-sec: #444746;
+      --muted: #747775;
+      --cobalt: #3367e8;
+      --code-bg: #eef2f8;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--ink);
+      font: 14px/1.6 "Google Sans", "Noto Sans CJK SC", system-ui, -apple-system, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app { display: flex; width: 100vw; height: 100vh; }
+
+    .rail {
+      width: 56px;
+      flex: none;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 16px 0;
+      gap: 18px;
+      color: var(--muted);
+      border-right: 1px solid var(--border);
+    }
+
+    .rail-bottom {
+      margin-top: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      align-items: center;
+    }
+
+    .main {
+      position: relative;
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 20px;
+      border-bottom: 1px solid var(--border);
+      flex: none;
+      z-index: 5;
+      background: var(--bg);
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 12px;
+    }
+
+    .ctrl-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 3px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+
+    .ctrl-btn {
+      padding: 4px 11px;
+      border: 0;
+      border-radius: 999px;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      cursor: pointer;
+    }
+    .ctrl-btn:hover { color: var(--ink); }
+    .ctrl-btn[aria-pressed="true"] {
+      background: var(--surface-2);
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .ctrl-select {
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      font: inherit;
+    }
+
+    .ctrl-action {
+      padding: 5px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink-sec);
+      font: inherit;
+      cursor: pointer;
+    }
+    .ctrl-action:hover { color: var(--ink); background: var(--surface-2); }
+
+    .chat-view {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+    .chat-view[hidden] { display: none; }
+
+    .chat-scroll {
+      flex: 1;
+      min-height: 0;
+      width: 100%;
+      overflow-y: auto;
+      padding: 20px 24px 16px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      scrollbar-width: thin;
+    }
+
+    .chat-col {
+      width: min(760px, 100%);
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .msg-user {
+      align-self: flex-end;
+      max-width: 72%;
+      padding: 11px 16px;
+      border-radius: 20px;
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 13.5px;
+    }
+
+    .msg-model { color: var(--ink-sec); font-size: 13.5px; line-height: 1.7; }
+    .msg-model code {
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 12px;
+      padding: 1px 6px;
+      border-radius: 6px;
+      background: var(--code-bg);
+      color: var(--ink);
+    }
+    .msg-model ul { margin: 8px 0; padding-left: 20px; }
+    .msg-model li + li { margin-top: 6px; }
+
+    .done-line {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13px;
+      color: var(--ink-sec);
+    }
+    .done-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 17px;
+      height: 17px;
+      border-radius: 50%;
+      background: #3385ff;
+      color: #ffffff;
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .fake-web-consent {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 13px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .fake-web-consent-title { font-size: 13px; font-weight: 550; color: var(--ink); }
+    .fake-web-consent-btns { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .fake-web-btn {
+      padding: 6px 14px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--ink);
+      font: 500 12.5px/1.3 inherit;
+      cursor: pointer;
+    }
+    .fake-web-btn.primary { background: var(--cobalt); border-color: transparent; color: #fff; }
+
+    .composer-dock {
+      width: min(760px, calc(100% - 32px));
+      padding: 6px 0 12px;
+      flex: none;
+    }
+
+    .gemini-composer {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 16px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    .gemini-composer input {
+      flex: 1;
+      min-width: 0;
+      border: 0;
+      outline: 0;
+      background: transparent;
+      color: var(--ink);
+      font: 14px/1.4 inherit;
+    }
+
+    .composer-right { display: flex; align-items: center; gap: 12px; font-size: 13px; flex: none; }
+    .disclaimer { text-align: center; font-size: 11px; color: var(--muted); margin-top: 6px; }
+
+    .home-view {
+      position: relative;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 32px 96px;
+    }
+    .home-view[hidden] { display: none; }
+
+    .home-hero {
+      position: relative;
+      width: min(640px, 100%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      z-index: 1;
+    }
+    .home-hero::before {
+      content: "";
+      position: absolute;
+      inset: -110px -80px -120px;
+      background: radial-gradient(ellipse 62% 52% at 50% 58%, rgba(41, 88, 224, 0.4), rgba(29, 62, 168, 0.14) 46%, transparent 74%);
+      filter: blur(28px);
+      z-index: -1;
+      pointer-events: none;
+    }
+    :root[data-theme="light"] .home-hero::before {
+      background: radial-gradient(ellipse 62% 52% at 50% 58%, rgba(51, 103, 232, 0.12), transparent 72%);
+    }
+
+    .home-title { margin: 0 0 24px; font-size: clamp(24px, 3vw, 34px); font-weight: 400; letter-spacing: -0.02em; }
+    .home-modes { margin-top: 14px; display: flex; align-items: center; gap: 8px; font-size: 13px; }
+    .mode-pill {
+      padding: 5px 14px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      cursor: pointer;
+    }
+    .mode-pill.active { background: var(--surface-2); border-color: var(--border); color: var(--ink); font-weight: 500; }
+  </style>
+  <script type="module" src="preview.js"></script>
+</head>
+<body>
+  <div class="app">
+    <aside class="rail" aria-hidden="true">
+      <svg width="20" height="20" viewBox="0 0 28 28" fill="none">
+        <path d="M14 2C14.8 8.6 19.4 13.2 26 14C19.4 14.8 14.8 19.4 14 26C13.2 19.4 8.6 14.8 2 14C8.6 13.2 13.2 8.6 14 2Z" fill="url(#g4)"/>
+        <defs>
+          <linearGradient id="g4" x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#4285f4"/>
+            <stop offset="35%" stop-color="#9b72cb"/>
+            <stop offset="70%" stop-color="#ea4335"/>
+            <stop offset="100%" stop-color="#fbbc04"/>
+          </linearGradient>
+        </defs>
+      </svg>
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+      <div class="rail-bottom">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <div class="controls">
+          <div class="ctrl-group" role="group" aria-label="切换页面形态">
+            <button id="view-chat" class="ctrl-btn" type="button" aria-pressed="true">对话 / 任务态</button>
+            <button id="view-home" class="ctrl-btn" type="button" aria-pressed="false">首页（Chat | Task | Bridge）</button>
+          </div>
+          <select id="scenario-select" class="ctrl-select" aria-label="Mock 场景"></select>
+          <button id="spawn-consent" class="ctrl-action" type="button">模拟网页确认卡</button>
+          <button id="theme-btn" class="ctrl-action" type="button">深色</button>
+          <a class="ctrl-action" href="index.html" style="text-decoration:none;">独立侧栏页</a>
+        </div>
+      </header>
+
+      <section id="chat-view" class="chat-view">
+        <div class="chat-scroll">
+          <div id="chat-col" class="chat-col">
+            <div class="msg-user">帮我检查 SearchBar.tsx 的空输入提交逻辑并补丁修复</div>
+            <div class="msg-model">
+              <p style="margin:0 0 8px;color:var(--muted);font-size:12.5px;">已读取项目工作区与组件源码 ›</p>
+              <p style="margin:0 0 8px;">已通过本机只读工具读取 <code>/workspace/acme-web</code> 中的目标文件：</p>
+              <ul>
+                <li><code>src/components/SearchBar.tsx</code>（84 行）：提交时直接把 <code>query</code> 原样传给 <code>onSearch</code>，未做 <code>trim()</code> 清洗。</li>
+                <li><code>npm test</code> 预设任务已通过全部 48 条既有测试。</li>
+              </ul>
+              <p style="margin:8px 0 10px;">我已向本机提交局部修改补丁请求，请在下方卡片确认放行或拒绝。</p>
+              <div class="done-line"><span class="done-badge">✓</span><span>等待本机确认中</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="composer-dock">
+          <div class="gemini-composer" data-gemini-connect-composer="1">
+            <span style="font-size:18px;line-height:1;">+</span>
+            <input type="text" placeholder="输入 @ 可使用关联应用、skill 等更多功能" aria-label="Gemini 对话输入框（演示）">
+            <div class="composer-right">
+              <span>Auto ▾</span>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v4"/></svg>
+            </div>
+          </div>
+          <div class="disclaimer">Gemini 是一款 AI 工具，其回答未必正确无误。</div>
+        </div>
+      </section>
+
+      <section id="home-view" class="home-view" hidden>
+        <div class="home-hero">
+          <h2 class="home-title">Hi, I'm Gemini. Where should we start?</h2>
+          <div class="gemini-composer">
+            <span style="font-size:18px;line-height:1;">+</span>
+            <input type="text" placeholder="Ask Gemini" aria-label="Gemini 首页输入框（演示）">
+            <div class="composer-right">
+              <span>Auto ▾</span>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v4"/></svg>
+            </div>
+          </div>
+          <div class="home-modes" data-gemini-connect-modes="1">
+            <button type="button" class="mode-pill active">Chat</button>
+            <button type="button" class="mode-pill">Task</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</body>
+</html>

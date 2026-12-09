@@ -1,0 +1,59 @@
+{
+  "manifest_version": 3,
+  "name": "Gemini Connect",
+  "version": "0.1.9",
+  "description": "在 Gemini 网页内原生管控本机 MCP 权限、逐次审批与操作活动记录。",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "gemini-connect@geminiconnect.local",
+      "strict_min_version": "142.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": ["nativeMessaging", "storage"],
+  "host_permissions": ["https://gemini.google.com/*"],
+  "background": {
+    "scripts": ["background.js"],
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["content_boot.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "bridge_overlay.js",
+        "consent_detector.js",
+        "i18n.js",
+        "locales/en.js",
+        "locales/zh-CN.js",
+        "renderers.js",
+        "icons/icon.svg",
+        "icons/icon-48.png"
+      ],
+      "matches": ["https://gemini.google.com/*"]
+    }
+  ],
+  "sidebar_action": {
+    "default_title": "Gemini Connect",
+    "default_panel": "index.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    },
+    "open_at_install": false
+  }
+}

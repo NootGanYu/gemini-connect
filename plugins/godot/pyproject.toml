@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gemini-connect-godot"
+version = "0.1.0"
+description = "Optional Godot game playback, recording and read-only inspection for Gemini Connect"
+requires-python = ">=3.11"
+dependencies = ["gemini-connect>=0.1,<0.2", "Pillow>=11,<13"]
+
+[project.entry-points."gemini_connect.plugins"]
+godot = "gemini_connect_godot.plugin:plugin"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["gemini_connect_godot", "gemini_connect_godot.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+gemini_connect_godot = ["*.gd", "GOPEAK_LICENSE.txt"]
