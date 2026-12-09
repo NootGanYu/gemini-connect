@@ -32,7 +32,6 @@ import {
   deactivateGeminiConnector,
   extractConnectorMenuCandidates,
   extractRevealableLocalPath,
-  fillChatTicketDraft,
   hasConnectorMentionInEditor,
   isBridgeConsentCard,
   isCodeInModelReply,
@@ -42,27 +41,8 @@ import {
 
 // 轻量 DOM 模拟，用于无浏览器依赖快速回归 DOM 识别器逻辑
 {
-  const events = [];
-  const editor = {
-    tagName: "TEXTAREA", value: "原有草稿",
-    setRangeText(text, start, end) { this.value = this.value.slice(0, start) + text + this.value.slice(end); },
-    dispatchEvent(event) { events.push(event.type); },
-  };
-  const ticket = "GC-4F8A-9C2E-1B7D";
-  fillChatTicketDraft(editor, ticket, {});
-  fillChatTicketDraft(editor, ticket, {});
-  assert.equal(editor.value, "原有草稿\n会话编号：" + ticket);
-  assert.throws(() => fillChatTicketDraft(editor, "GC-4F8A-9C2E-1B7E", {}), /其他会话凭证/);
-  assert.deepEqual(events, ["input"]);
-  // 兼容旧 UUIDv4 凭证格式
-  const legacyEd = {
-    tagName: "TEXTAREA", value: "",
-    setRangeText(text, start, end) { this.value = this.value.slice(0, start) + text + this.value.slice(end); },
-    dispatchEvent() {},
-  };
-  const legacyUuid = "70000000-0000-4000-a000-000000000001";
-  fillChatTicketDraft(legacyEd, legacyUuid, {});
-  assert.equal(legacyEd.value, "会话编号：" + legacyUuid);
+  const overlayMod = await import("./src/bridge_overlay.js");
+  assert.equal("fillChatTicketDraft" in overlayMod, false, "bridge_overlay.js 不应再导出 fillChatTicketDraft");
 }
 
 class MockElement {
@@ -1818,39 +1798,26 @@ function makeDoc(...cards) {
     assert.equal(ceEd.textContent.trim(), "检查目录", "移除芯片后应保留用户原文字");
     ov.destroy();
 
-    const ticketScene = makeGeminiMentionScene(["Gmail, Email", "Gemini Connect"], "保留这句");
+    const noTicketScene = makeGeminiMentionScene(["Gmail, Email", "Gemini Connect"], "保留这句");
     globalThis.location.pathname = "/app";
-    ticketScene.editor.setRangeText = function (value, start, end) {
-      this.value = this.value.slice(0, start) + value + this.value.slice(end);
-    };
-    const token = "70000000-0000-4000-a000-000000000002";
     const ticketRequests = [];
     const dashboard = await transport.getDashboard();
+    // 即使旧后端响应残留 sessionTickets 标记，前端也必须彻底无视且零请求
     dashboard.capabilities.sessionTickets = true;
-    const ticketOverlay = mountGeminiConnectOverlay({ shadowMode: "open", transport: {
+    const noTicketOverlay = mountGeminiConnectOverlay({ shadowMode: "open", transport: {
       ...transport, getDashboard: async () => dashboard,
-      chatTicket: async (...args) => { ticketRequests.push(args); return { sessionToken: token }; },
+      chatTicket: async (...args) => { ticketRequests.push(args); return { sessionToken: "GC-0000-0000-0000" }; },
     }});
     await new Promise(resolve => setTimeout(resolve, 40));
-    const activated = await ticketOverlay.activateConnector();
+    const activated = await noTicketOverlay.activateConnector();
     assert.equal(activated.status, "activated");
-    assert.equal(ticketRequests[0][0], "conn-1");
-    assert.match(ticketRequests[0][1], /^draft:/);
-    assert.ok(ticketScene.editor.value.includes("保留这句"));
-    assert.ok(ticketScene.editor.value.includes(token));
-    ticketScene.doc.body.append(new MockElement("user-query", {}, ticketScene.editor.value));
-    ticketScene.editor.value = "这是新草稿";
-    globalThis.location.pathname = "/app/new-chat";
-    await ticketOverlay.refresh(false);
-    assert.ok(ticketRequests.some(([cid, path, proof]) => cid === "conn-1" && path === "/app/new-chat" && proof === token));
-    assert.equal(ticketScene.editor.value, "这是新草稿");
-    const fill = ticketScene.doc.querySelector('[data-gemini-connect-host="bottom"]')._shadow.querySelector('[data-action="fill-chat-ticket"]');
-    fill.dispatchEvent({ type: "click", isTrusted: true });
-    await new Promise(resolve => setTimeout(resolve, 180));
-    assert.ok(ticketScene.editor.value.includes("\ufeffGemini Connect\ufeff"), "点击小钥匙应同时挂载工具芯片");
-    assert.ok(ticketScene.editor.value.includes("会话编号：" + token), "点击小钥匙应填入会话凭证");
-    assert.ok(ticketScene.editor.value.includes("这是新草稿"), "点击小钥匙应保留原有草稿内容");
-    ticketOverlay.destroy();
+    assert.equal(ticketRequests.length, 0, "激活工具时绝不得发送 session.ticket 请求");
+    assert.ok(noTicketScene.editor.value.includes("保留这句"));
+    assert.ok(!noTicketScene.editor.value.includes("GC-"), "草稿不得注入会话编号");
+    assert.ok(!noTicketScene.editor.value.includes("会话编号"), "草稿不得注入会话编号文案");
+    const fill = noTicketScene.doc.querySelector('[data-gemini-connect-host="bottom"]')._shadow.querySelector('[data-action="fill-chat-ticket"]');
+    assert.equal(fill, null, "灵动岛底栏不得再渲染填入凭证按钮");
+    noTicketOverlay.destroy();
   }
 
   // 8B-2. 输入框草稿里已残留孤立 '@' 或 '@@' 时点击激活，也能自动清理残留并成功激活
@@ -2106,38 +2073,6 @@ function makeDoc(...cards) {
     assert.equal(failRes.status, "menu_timeout", "无菜单时应返回 menu_timeout");
     const restoredParagraphs = failScene.qEd.children.map((p) => p.textContent);
     assert.deepEqual(restoredParagraphs, ["第一段说明", "", "第二段补充"], "激活失败时必须原样还原含空行的多段正文");
-
-    // 8G. 带会话编号时，通过 beforeRestore + headerMode 渲染自然多行抬头（芯片 -> 会话编号 -> 空行 -> 多段正文）
-    const ticketScene = makeQuillMultiScene(true);
-    const demoToken = "GC-4F8A-9C2E-1B7D";
-    const ticketRes = await activateGeminiConnector({
-      doc: ticketScene.qDoc,
-      pillEl: ticketScene.qPill,
-      targetName: "Gemini Connect",
-      timeoutMs: 300,
-      beforeRestore: async ({ editor }) => {
-        fillChatTicketDraft(editor, demoToken, ticketScene.qDoc, { headerMode: true });
-      },
-    });
-    assert.equal(ticketRes.status, "activated");
-    assert.deepEqual(
-      ticketScene.qEd.children.map((p) => p.textContent),
-      ["\ufeffGemini Connect\ufeff ", `会话编号：${demoToken}`, "", "第一段说明", "", "第二段补充"],
-      "应按「工具芯片 / 会话编号 / 空行 / 多段正文」自然抬头格式填入"
-    );
-
-    // 取消激活时，工具芯片、会话编号与抬头空行应一并清除，完整保留多段正文与中间空行
-    const deactRes = deactivateGeminiConnector({
-      doc: ticketScene.qDoc,
-      pillEl: ticketScene.qPill,
-      targetName: "Gemini Connect",
-    });
-    assert.equal(deactRes.removedFromEditor, true, "取消激活应同时清理芯片和会话编号");
-    assert.deepEqual(
-      ticketScene.qEd.children.map((p) => p.textContent.trim()),
-      ["第一段说明", "", "第二段补充"],
-      "取消激活后不应残留会话编号或抬头空行，且应完整保留用户正文与中间空行"
-    );
   }
 }
 
@@ -2556,7 +2491,7 @@ function makeDoc(...cards) {
   noteInput.dispatchEvent({ type: "input" });
   ovSendBtn.click();
   await new Promise((r) => setTimeout(r, 25));
-  assert.deepEqual(enqueuedPayloads, [{ text: "先停一下，别动构建脚本", mode: "steer", cid: "*", scope: "global" }]);
+  assert.deepEqual(enqueuedPayloads, [{ text: "先停一下，别动构建脚本", mode: "steer", cid: "*" }]);
 
   const ovCancelBtn = topShadow.querySelectorAll('[data-action="gc-note-cancel"]').find((b) => b.getAttribute("data-note-id") === "ov_1");
   assert.ok(ovCancelBtn, "排队中的旧插话应提供撤回按钮");
@@ -2566,41 +2501,20 @@ function makeDoc(...cards) {
 
   // An external native writer changes only ownerNotes while the drawer stays open.
   liveNotes.unshift(
-    { ...liveNotes[0], id: "other_sess", status: "queued", mode: "note", scope: "session", sessionPath: "/app/other-chat", from: "owner", text: "其他会话的私有留言" },
-    { ...liveNotes[0], id: "external", status: "queued", mode: "note", scope: "global", from: "codex", text: "[Codex 完成] 已验证" }
+    { ...liveNotes[0], id: "external", status: "queued", mode: "note", from: "codex", text: "[Codex 完成] 已验证" }
   );
   await new Promise((resolve) => { nextDashboardRead = resolve; });
   await new Promise((resolve) => setImmediate(resolve));
   const notesListEl = topShadow.querySelector(".gc-notes-list");
   assert.ok(notesListEl.textContent.includes("[Codex 完成] 已验证"));
   assert.ok(notesListEl.querySelector('[data-sender="codex"]')?.textContent.includes("codex"), "外部智能体留言应展示来源署名徽章");
-  assert.ok(!notesListEl.textContent.includes("其他会话的私有留言"), "其他会话的 session 作用域留言不应串台到当前会话列表");
-
-  // 绑定当前会话后默认以 scope="session" 发送并附带 sessionPath
-  ovDash.chatSessions = [{ cid: "conn_1", path: globalThis.location.pathname, mode: "inherit" }];
-  overlay.refresh(false);
-  await new Promise((r) => setTimeout(r, 25));
-  const sessScopeBtn = topShadow.querySelector('[data-scope="session"]');
-  assert.equal(sessScopeBtn?.getAttribute("aria-pressed"), "true", "已绑定会话时默认应选中「本会话」投递范围");
-  const noteInput2 = topShadow.querySelector('[data-gc-note-input="1"]');
-  const ovSendBtn2 = topShadow.querySelector('[data-action="gc-note-send"]');
-  noteInput2.value = "只发给本会话";
-  noteInput2.dispatchEvent({ type: "input" });
-  ovSendBtn2.click();
-  await new Promise((r) => setTimeout(r, 25));
-  assert.deepEqual(enqueuedPayloads.at(-1), {
-    text: "只发给本会话",
-    mode: "steer",
-    cid: "conn_1",
-    scope: "session",
-    sessionPath: globalThis.location.pathname,
-  });
+  assert.equal(topShadow.querySelector('[data-scope="session"]'), null, "不再提供单会话作用域切换器");
 
   overlay.destroy();
 }
 
 // ============================================================
-// 11. session.mode（按会话权限控制）：切换仅只读、底栏角标与未登记提示
+// 11. 灵动岛瘦身验证：移除单会话模式/会话编号，保留连接状态、快速审批与全局快捷入口（控制台/文件卡片）
 // ============================================================
 {
   const composer = new MockElement("div", { "data-gemini-connect-composer": "1" });
@@ -2616,8 +2530,10 @@ function makeDoc(...cards) {
     removeEventListener() {},
   };
 
-  const liveSessions = [{ cid: "conn_1", path: "/app/chat-a", mode: "inherit", revision: 1 }];
+  let sidebarOpenCount = 0;
+  let savedFileCardsPref = true;
   const modeCalls = [];
+  const decidedCalls = [];
   const overlay = mountGeminiConnectOverlay({
     transport: {
       mode: "extension",
@@ -2626,7 +2542,7 @@ function makeDoc(...cards) {
         service: { state: "ready" },
         enforcement: "active",
         registry: "ready",
-        capabilities: { command: true, workspaceAdd: true, pathReveal: true, sessionTickets: true, sessionModes: true },
+        capabilities: { command: true, workspaceAdd: true, pathReveal: true, fileCards: true, sessionTickets: true, sessionModes: true },
         connections: [{ id: "conn_1", label: "Gemini Web" }],
         projects: [{ id: "demo", path: "/tmp/demo", isDefault: true, tasks: [] }],
         plugins: [],
@@ -2637,25 +2553,47 @@ function makeDoc(...cards) {
             policy: { connectionId: "conn_1", read: "allow", write: "ask", delete: "deny", push: "deny", power: "deny", command: "ask", commandAllowPrefixes: [], tasks: {}, plugins: {} },
           },
         ],
-        pendingCount: 0,
+        pendingCount: 1,
         activeCalls: [],
         lastToolCall: null,
         ownerNotes: [],
-        chatSessions: liveSessions.map((s) => ({ ...s })),
       }),
-      listApprovals: async () => ({ items: [] }),
+      listApprovals: async () => ({
+        items: [
+          {
+            id: "apr_quick_1",
+            connectionId: "conn_1",
+            source: "Gemini Web",
+            action: "write_file",
+            projectId: "demo",
+            targets: ["/tmp/demo/app.js"],
+            impact: "写入 app.js",
+            createdAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 300000).toISOString(),
+            status: "pending",
+          },
+        ],
+      }),
       listActivity: async () => ({ items: [], nextCursor: null }),
       saveProjectPolicy: async () => ({}),
-      decideApproval: async () => ({}),
-      setSessionMode: async (cid, path, mode) => {
-        modeCalls.push({ cid, path, mode });
-        const target = liveSessions.find((s) => s.cid === cid && s.path === path);
-        if (target) {
-          target.mode = mode;
-          target.revision += 1;
-        }
-        return target;
+      decideApproval: async (id, decision) => {
+        decidedCalls.push({ id, decision });
+        return { id, status: decision === "deny" ? "denied" : "running" };
       },
+      setSessionMode: async (...args) => {
+        modeCalls.push(args);
+        return {};
+      },
+      openSidebar: async () => {
+        sidebarOpenCount += 1;
+        return { opened: true };
+      },
+      getFileCardsEnabled: async () => savedFileCardsPref,
+      setFileCardsEnabled: async (val) => {
+        savedFileCardsPref = Boolean(val);
+      },
+      resolveFileCard: async () => ({ path: "/tmp/demo/app.js", kind: "file" }),
+      revealFileCard: async () => ({ revealed: true }),
     },
     theme: "dark",
     shadowMode: "open",
@@ -2664,27 +2602,44 @@ function makeDoc(...cards) {
 
   const bottomShadow = sDoc.querySelector('[data-gemini-connect-host="bottom"]')?._shadow;
   const topShadow = sDoc.querySelector('[data-gemini-connect-host="top"]')?._shadow;
-  const settingsBtn = bottomShadow.querySelectorAll(".gc-bar-btn").find((b) => b.textContent.includes("demo"));
-  assert.ok(settingsBtn, "底栏应显示项目设置按钮");
+
+  // 1) 无会话编号按钮、无单会话权限切换器、无 session.mode 请求
+  assert.equal(bottomShadow.querySelector('[data-action="fill-chat-ticket"]'), null, "底栏不得存在会话编号按钮");
+  const settingsBtn = bottomShadow.querySelector('[data-action="open-settings"]');
+  assert.ok(settingsBtn, "底栏应显示设置入口按钮");
   settingsBtn.click();
   await new Promise((r) => setTimeout(r, 20));
+  assert.equal(topShadow.querySelector('[data-section="session-mode"]'), null, "设置抽屉不得渲染单会话权限切换器");
+  assert.equal(topShadow.querySelector(".gc-session-seg-btn"), null, "设置抽屉不得渲染单会话模式按钮");
+  assert.equal(modeCalls.length, 0, "不得发送 session.mode 请求");
 
-  const readonlyBtn = topShadow.querySelectorAll(".gc-session-seg-btn").find((b) => b.getAttribute("data-mode") === "readonly");
-  assert.ok(readonlyBtn && !readonlyBtn.disabled, "已登记会话应可切换「仅只读」");
-  readonlyBtn.click();
-  await new Promise((r) => setTimeout(r, 25));
-  assert.deepEqual(modeCalls, [{ cid: "conn_1", path: "/app/chat-a", mode: "readonly" }]);
+  // 2) 全局快捷入口：打开控制台 + 切换文件卡片
+  const consoleBtn = bottomShadow.querySelector('[data-action="open-console"]');
+  assert.ok(consoleBtn, "灵动岛应提供「打开控制台」全局快捷入口");
+  consoleBtn.click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(sidebarOpenCount, 1, "点击「打开控制台」应调用 transport.openSidebar()");
 
-  const updatedSettingsBtn = bottomShadow.querySelectorAll(".gc-bar-btn").find((b) => b.textContent.includes("demo"));
-  assert.ok(updatedSettingsBtn.textContent.includes("只读"), "设为仅只读后底栏应显示「只读」角标");
+  const fileCardsToggle = bottomShadow.querySelector('[data-action="toggle-file-cards"]');
+  assert.ok(fileCardsToggle, "灵动岛应提供「切换文件卡片」全局快捷入口");
+  assert.equal(fileCardsToggle.getAttribute("aria-pressed"), "true", "文件卡片开关默认开启");
+  fileCardsToggle.click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(savedFileCardsPref, false, "点击后应关闭并持久化文件卡片状态");
+  assert.equal(bottomShadow.querySelector('[data-action="toggle-file-cards"]')?.getAttribute("aria-pressed"), "false");
+  bottomShadow.querySelector('[data-action="toggle-file-cards"]').click();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(savedFileCardsPref, true, "再次点击应重新开启文件卡片");
 
-  // 切到未登记会话：按钮禁用并提示先点「填入凭证」
-  globalThis.location.pathname = "/app/chat-unregistered";
-  overlay.refresh(false);
-  await new Promise((r) => setTimeout(r, 25));
-  const disabledBtn = topShadow.querySelectorAll(".gc-session-seg-btn").find((b) => b.getAttribute("data-mode") === "readonly");
-  assert.equal(disabledBtn?.disabled, true, "未登记凭证的会话应禁用会话权限切换按钮");
-  assert.ok(topShadow.querySelector(".gc-session-hint")?.textContent.includes("填入凭证"));
+  // 3) 待处理快速审批抽屉支持快速允许/拒绝
+  const aprActions = topShadow.querySelector(".gc-apr-actions");
+  assert.ok(aprActions, "存在待审批项时应显示快速审批抽屉操作区");
+  const allowOnceBtn = aprActions.querySelector(".gc-btn-primary");
+  const denyBtn = aprActions.querySelector(".gc-btn-danger");
+  assert.ok(allowOnceBtn && denyBtn, "快速审批抽屉应同时提供允许一次与拒绝按钮");
+  denyBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(decidedCalls, [{ id: "apr_quick_1", decision: "deny" }]);
 
   overlay.destroy();
 }
@@ -2994,7 +2949,7 @@ function makeDoc(...cards) {
 }
 
 // ============================================================
-// 13. 激活状态持久化（localStorage）与后端 dashboard.chatSessions 兜底识别
+// 13. 激活状态持久化（localStorage，不再依赖已移除的 chatSessions）
 // ============================================================
 {
   const origLocalStorage = globalThis.localStorage;
@@ -3008,7 +2963,7 @@ function makeDoc(...cards) {
   globalThis.localStorage = makeStorage(localMap);
   globalThis.sessionStorage = makeStorage(new Map());
 
-  const makePersistScene = (pathname, chatSessions = []) => {
+  const makePersistScene = (pathname) => {
     const composer = new MockElement("div", { "data-gemini-connect-composer": "1" });
     composer._rect = { left: 260, top: 640, width: 760, height: 96, right: 1020, bottom: 736 };
     const editor = new MockElement("textarea", { role: "textbox" });
@@ -3030,7 +2985,7 @@ function makeDoc(...cards) {
         getDashboard: async () => ({
           service: { state: "ready", version: "0.1.3", port: 47645 },
           enforcement: "active",
-          capabilities: { workspaceAdd: true, sessionTickets: true, sessionModes: true },
+          capabilities: { workspaceAdd: true },
           projects: [{ id: "demo", path: "/tmp/demo", tasks: [], isDefault: true }],
           connections: [{ id: "conn_1", label: "Gemini Web" }],
           policies: [
@@ -3046,7 +3001,6 @@ function makeDoc(...cards) {
           activeCalls: [],
           lastToolCall: null,
           ownerNotes: [],
-          chatSessions,
         }),
         listApprovals: async () => ({ items: [] }),
         listActivity: async () => ({ items: [], nextCursor: null }),
@@ -3057,33 +3011,26 @@ function makeDoc(...cards) {
   };
 
   try {
-    // 13A. 浏览器重启后 sessionStorage 与 localStorage 都为空，且长对话首轮未渲染进 DOM -> 凭后端 dashboard.chatSessions 兜底识别为已激活
-    const s1 = makePersistScene("/app/long-chat-1", [{ cid: "conn_1", path: "/app/long-chat-1", mode: "inherit" }]);
+    // 13A. localStorage 中的已激活记录跨浏览器重启（sessionStorage 为空）仍能直接恢复为已激活
+    globalThis.localStorage.setItem("gemini_connect_activated_paths_v1", JSON.stringify(["/app/local-chat-2"]));
+    globalThis.sessionStorage = makeStorage(new Map());
+    const s1 = makePersistScene("/app/local-chat-2");
     await new Promise((r) => setTimeout(r, 35));
     const btn1 = s1.doc.querySelector('[data-gemini-connect-host="bottom"]')._shadow.querySelector('[data-action="activate-connector"]');
-    assert.equal(btn1?.getAttribute("data-activated"), "true", "后端 chatSessions 存在当前会话时应自动恢复为已激活");
+    assert.equal(btn1?.getAttribute("data-activated"), "true", "localStorage 中的激活路径应恢复为已激活");
 
-    // 13B. 主动点击取消激活 -> 持久化写入 localStorage 的 deactivated 列表，模拟重启重载后仍保持未激活，不被 chatSessions 覆盖
+    // 13B. 主动点击取消激活 -> 持久化写入 localStorage 的 deactivated 列表，模拟重启重载后仍保持未激活
     btn1.dispatchEvent({ type: "click", isTrusted: true });
     await new Promise((r) => setTimeout(r, 20));
     const deactRaw = globalThis.localStorage.getItem("gemini_connect_deactivated_paths_v1");
-    assert.ok(deactRaw && deactRaw.includes("/app/long-chat-1"), "主动取消激活应持久化到 localStorage");
+    assert.ok(deactRaw && deactRaw.includes("/app/local-chat-2"), "主动取消激活应持久化到 localStorage");
     s1.ov.destroy();
 
-    const s2 = makePersistScene("/app/long-chat-1", [{ cid: "conn_1", path: "/app/long-chat-1", mode: "inherit" }]);
+    const s2 = makePersistScene("/app/local-chat-2");
     await new Promise((r) => setTimeout(r, 35));
     const btn2 = s2.doc.querySelector('[data-gemini-connect-host="bottom"]')._shadow.querySelector('[data-action="activate-connector"]');
     assert.equal(btn2?.getAttribute("data-activated"), "false", "手动取消激活后重启重载仍应保持未激活");
     s2.ov.destroy();
-
-    // 13C. localStorage 中的已激活记录跨浏览器重启（sessionStorage 为空、chatSessions 为空）仍能直接恢复为已激活
-    globalThis.localStorage.setItem("gemini_connect_activated_paths_v1", JSON.stringify(["/app/local-chat-2"]));
-    globalThis.sessionStorage = makeStorage(new Map());
-    const s3 = makePersistScene("/app/local-chat-2", []);
-    await new Promise((r) => setTimeout(r, 35));
-    const btn3 = s3.doc.querySelector('[data-gemini-connect-host="bottom"]')._shadow.querySelector('[data-action="activate-connector"]');
-    assert.equal(btn3?.getAttribute("data-activated"), "true", "localStorage 中的激活路径在 sessionStorage 清空后仍应恢复为已激活");
-    s3.ov.destroy();
   } finally {
     globalThis.localStorage = origLocalStorage;
     globalThis.sessionStorage = origSessionStorage;
@@ -3432,14 +3379,15 @@ function makeDoc(...cards) {
         legacyRevealCalls.push(p);
         return { revealed: true };
       },
-      resolveFileCard: async (fileRef, chatPath) => {
-        resolveCalls.push({ fileRef, chatPath });
+      resolveFileCard: async (...args) => {
+        resolveCalls.push(args);
+        const [fileRef] = args;
         if (fileRef === ref1) return { path: "/mnt/data/Projects/gemini-connect/README.md", kind: "file" };
         if (fileRef === ref2) return { path: "/mnt/data/Projects/gemini-connect/extension/src", kind: "directory" };
         throw Object.assign(new Error("not found"), { code: "not_found" });
       },
-      revealFileCard: async (fileRef, chatPath) => {
-        revealCalls.push({ fileRef, chatPath });
+      revealFileCard: async (...args) => {
+        revealCalls.push(args);
         return { revealed: true };
       },
     },
@@ -3472,30 +3420,351 @@ function makeDoc(...cards) {
     ov.rescanPaths();
     assert.equal(remountBlock.getAttribute("data-gc-file-cards-hidden"), "1", "重建后的代码块应同步隐藏");
     assert.equal(resolveCalls.length, resolveCountBeforeRemount, "已校验缓存命中不应重复调用 resolve");
-    // 3) 校验时传入的 chatPath 必须来自当前标签页 pathname
-    assert.ok(resolveCalls.some((c) => c.fileRef === ref1 && c.chatPath === "/app/file-cards-chat"));
-    assert.ok(resolveCalls.some((c) => c.fileRef === ref2 && c.chatPath === "/app/file-cards-chat"));
+    // 3) fileCards.resolve 不再依赖或传递 chatPath
+    assert.ok(resolveCalls.some((args) => args.length === 1 && args[0] === ref1), "resolveFileCard 必须仅传 fileRef 不传 chatPath");
+    assert.ok(resolveCalls.some((args) => args.length === 1 && args[0] === ref2), "resolveFileCard 必须仅传 fileRef 不传 chatPath");
     // 4) 正在生成中的回复不触发 resolve 也不替换
-    assert.ok(!resolveCalls.some((c) => c.fileRef === refBusy), "生成中的回复不应触发 resolve");
+    assert.ok(!resolveCalls.some((args) => args[0] === refBusy), "生成中的回复不应触发 resolve");
     assert.equal(respBusy.querySelectorAll("pre").length, 1);
     // 5) resolve 失败的块保留原文，再次 rescanPaths 也不重试
     assert.equal(respFail.querySelectorAll("pre").length, 1, "校验失败的代码块必须保留原文");
-    const failCountBefore = resolveCalls.filter((c) => c.fileRef === refMissing).length;
+    const failCountBefore = resolveCalls.filter((args) => args[0] === refMissing).length;
     assert.equal(failCountBefore, 1);
     ov.rescanPaths();
     await new Promise((r) => setTimeout(r, 25));
-    assert.equal(resolveCalls.filter((c) => c.fileRef === refMissing).length, 1, "失败块不得重试");
-    // 6) 伪造点击不触发 revealFileCard，真实点击才用相同参数调用 fileCards.reveal
+    assert.equal(resolveCalls.filter((args) => args[0] === refMissing).length, 1, "失败块不得重试");
+    // 6) 伪造点击不触发 revealFileCard，真实点击才用无 chatPath 参数调用 fileCards.reveal
     cards[0].dispatchEvent({ type: "click", isTrusted: false });
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(revealCalls.length, 0, "非真实点击不得触发定位");
     cards[0].dispatchEvent({ type: "click", isTrusted: true });
     await new Promise((r) => setTimeout(r, 15));
-    assert.deepEqual(revealCalls, [{ fileRef: ref1, chatPath: "/app/file-cards-chat" }]);
+    assert.deepEqual(revealCalls, [[ref1]], "revealFileCard 必须仅传 fileRef 不传 chatPath");
     assert.equal(legacyRevealCalls.length, 0, "不得退回旧 path.reveal");
   } finally {
     ov.destroy();
   }
+
+  // 16C. 首页（/ 与 /app）首轮无票据对话即可识别渲染 GC_FILES_V1 卡片，且 SPA 跳转至 /app/<id> 后仍可点击定位；
+  //      灵动岛文件卡片开关可实时隐藏/恢复卡片
+  for (const homePath of ["/", "/app"]) {
+    const homeDoc = makeDoc();
+    globalThis.document = homeDoc;
+    globalThis.location = { origin: "https://gemini.google.com", pathname: homePath };
+    globalThis.window = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      location: globalThis.location,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+
+    const homePill = new MockElement("div", { "data-gemini-connect-composer": "1" });
+    homePill._rect = { left: 260, top: 640, width: 760, height: 64, right: 1020, bottom: 704 };
+    homeDoc.body.append(homePill);
+
+    // 无任何 GC- 票据的首轮对话
+    homeDoc.body.append(new MockElement("user-query", {}, "请帮我读一下 README.md"));
+    const firstReply = new MockElement("model-response", {}, "");
+    const firstBlock = new MockElement("code-block", {}, "");
+    const firstPre = new MockElement("pre", {}, "");
+    firstPre.append(new MockElement("code", {}, `GC_FILES_V1\n{"files":[{"label":"README.md","fileRef":"${ref1}"}]}`));
+    firstBlock.append(firstPre);
+    firstReply.append(new MockElement("p", {}, "已读取 README.md。"), firstBlock);
+    homeDoc.body.append(firstReply);
+
+    const homeResolves = [];
+    const homeReveals = [];
+    const homeOv = mountGeminiConnectOverlay({
+      shadowMode: "open",
+      transport: {
+        mode: "extension",
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.2.0", port: 47645 },
+          enforcement: "active",
+          webFileCards: "auto",
+          capabilities: { fileCards: true, pathReveal: true },
+          projects: [{ id: "demo", path: "/workspace/demo", tasks: [], isDefault: true }],
+          connections: [{ id: "remote-secret", label: "Remote" }],
+          policies: [],
+          plugins: [],
+          pendingCount: 0,
+          activeCalls: [],
+          ownerNotes: [],
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+        resolveFileCard: async (...args) => {
+          homeResolves.push(args);
+          // 模拟首轮对话 resolve 过程中 Gemini SPA 刚把 URL 从首页切到具体会话路径
+          if (homePath === "/app") {
+            globalThis.location.pathname = "/app/first-turn-spa-id";
+          }
+          return { path: "/workspace/demo/README.md", kind: "file" };
+        },
+        revealFileCard: async (...args) => {
+          homeReveals.push(args);
+          return { revealed: true };
+        },
+      },
+    });
+
+    try {
+      await new Promise((r) => setTimeout(r, 45));
+      assert.deepEqual(homeResolves, [[ref1]], `首页 ${homePath} 首轮应无 chatPath 调用 resolveFileCard`);
+      assert.equal(firstBlock.getAttribute("data-gc-file-cards-hidden"), "1", `首页 ${homePath} 首轮 GC_FILES_V1 块应替换为文件卡片`);
+      const homeCards = firstReply.querySelectorAll('[data-gc-file-card="1"]');
+      assert.equal(homeCards.length, 1, `首页 ${homePath} 首轮应渲染 1 张文件卡片`);
+      assert.equal(homeCards[0].getAttribute("data-gc-chat-path"), null, "文件卡片按钮不应绑定 chatPath");
+
+      // 即便 URL 从首页切换到了新对话 ID，首轮卡片点击定位依然有效
+      globalThis.location.pathname = "/app/after-first-turn";
+      homeCards[0].dispatchEvent({ type: "click", isTrusted: true });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(homeReveals, [[ref1]], `首页 ${homePath} 首轮卡片跳转路径后点击仍应无 chatPath 触发 revealFileCard`);
+
+      // 通过灵动岛快捷开关关闭文件卡片 -> 立即恢复原代码块并移除卡片；再次开启 -> 重新渲染卡片
+      const bottomShadow = homeDoc.querySelector('[data-gemini-connect-host="bottom"]')?._shadow;
+      bottomShadow.querySelector('[data-action="toggle-file-cards"]').click();
+      assert.equal(firstReply.querySelectorAll('[data-gc-file-card="1"]').length, 0, "关闭文件卡片开关后应移除已渲染卡片");
+      assert.equal(firstBlock.getAttribute("data-gc-file-cards-hidden"), null, "关闭文件卡片开关后应恢复代码块可见");
+      bottomShadow.querySelector('[data-action="toggle-file-cards"]').click();
+      assert.equal(firstReply.querySelectorAll('[data-gc-file-card="1"]').length, 1, "重新开启文件卡片开关后应立即恢复文件卡片");
+    } finally {
+      homeOv.destroy();
+    }
+  }
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1)");
+// ============================================================================
+// 17. Ticket 06 通信层协议契约（Seam 3）：零 session.ticket/mode、extension.heartbeat、无 chatPath 文件卡片
+// ============================================================================
+{
+  const apiMod = await import("./src/api.js");
+  const clientMod = await import("./src/client.js");
+  assert.equal("chatTicket" in apiMod, false, "api.js 必须彻底移除 chatTicket");
+  assert.equal("setSessionMode" in apiMod, false, "api.js 必须彻底移除 setSessionMode");
+  assert.equal("setSessionMode" in clientMod, false, "client.js 必须彻底移除 setSessionMode");
+  assert.equal(typeof apiMod.sendExtensionHeartbeat, "function", "api.js 应导出 sendExtensionHeartbeat");
+
+  const sentPayloads = [];
+  const origBrowser = globalThis.browser;
+  const origChrome = globalThis.chrome;
+  try {
+    globalThis.chrome = undefined;
+    globalThis.browser = {
+      runtime: {
+        sendNativeMessage: async (host, payload) => {
+          sentPayloads.push({ host, payload });
+          if (payload.op === "extension.heartbeat") {
+            return { v: 1, ok: true, data: { active: true, ttlSeconds: 60.0, webFileCards: "auto" } };
+          }
+          if (payload.op === "fileCards.resolve") {
+            return { v: 1, ok: true, data: { path: "/workspace/demo/README.md", kind: "file" } };
+          }
+          if (payload.op === "fileCards.reveal") {
+            return { v: 1, ok: true, data: { revealed: true } };
+          }
+          if (payload.op === "notes.enqueue") {
+            return { v: 1, ok: true, data: { note: { id: "n1", text: payload.text, mode: payload.mode, cid: payload.cid } } };
+          }
+          return { v: 1, ok: false, error: { code: "unsupported", message: "unsupported" } };
+        },
+      },
+    };
+    const hb = await apiMod.sendExtensionHeartbeat();
+    assert.equal(hb.active, true);
+    assert.equal(hb.webFileCards, "auto");
+    await apiMod.resolveFileCard("gbf_" + "1".repeat(32));
+    await apiMod.revealFileCard("gbf_" + "1".repeat(32));
+    await apiMod.enqueueNote("全局补充", "note", "*");
+
+    assert.deepEqual(sentPayloads[0].payload, { v: 1, op: "extension.heartbeat" });
+    assert.deepEqual(sentPayloads[1].payload, { v: 1, op: "fileCards.resolve", fileRef: "gbf_" + "1".repeat(32) });
+    assert.equal("chatPath" in sentPayloads[1].payload, false, "fileCards.resolve 不得携带 chatPath");
+    assert.deepEqual(sentPayloads[2].payload, { v: 1, op: "fileCards.reveal", fileRef: "gbf_" + "1".repeat(32) });
+    assert.equal("chatPath" in sentPayloads[2].payload, false, "fileCards.reveal 不得携带 chatPath");
+    assert.deepEqual(sentPayloads[3].payload, { v: 1, op: "notes.enqueue", text: "全局补充", mode: "note", cid: "*" });
+  } finally {
+    globalThis.browser = origBrowser;
+    globalThis.chrome = origChrome;
+  }
+
+  // 实跑 background.js 消息路由：验证 extension.heartbeat / fileCards.* / sidebar.open 正常转发，且彻底拒绝 session.ticket / session.mode
+  const bgSentNative = [];
+  let bgMessageListener = null;
+  let bgSidebarOpened = 0;
+  try {
+    globalThis.chrome = undefined;
+    globalThis.browser = {
+      runtime: {
+        id: "ext-test-id",
+        getManifest: () => ({ version: "0.2.0" }),
+        onMessage: {
+          addListener: (fn) => {
+            bgMessageListener = fn;
+          },
+        },
+        sendNativeMessage: async (_host, payload) => {
+          bgSentNative.push(payload);
+          if (payload.op === "extension.heartbeat") {
+            return { v: 1, ok: true, data: { active: true, ttlSeconds: 60.0, webFileCards: "auto" } };
+          }
+          if (payload.op === "fileCards.resolve") {
+            return { v: 1, ok: true, data: { path: "/workspace/demo/README.md", kind: "file" } };
+          }
+          if (payload.op === "fileCards.reveal") {
+            return { v: 1, ok: true, data: { revealed: true } };
+          }
+          return { v: 1, ok: false, error: { code: "unsupported", message: "unsupported" } };
+        },
+      },
+      sidebarAction: {
+        open: async () => {
+          bgSidebarOpened += 1;
+        },
+      },
+    };
+    await import("./src/background.js");
+    assert.equal(typeof bgMessageListener, "function", "background.js 必须注册 runtime.onMessage 监听器");
+    const validSender = { id: "ext-test-id", frameId: 0, url: "https://gemini.google.com/" };
+    const callBg = (message) =>
+      new Promise((resolve) => {
+        bgMessageListener({ channel: "gemini-connect-v1", ...message }, validSender, resolve);
+      });
+
+    const hbReply = await callBg({ op: "extension.heartbeat" });
+    assert.equal(hbReply.ok, true, "background.js 必须转发 extension.heartbeat");
+    assert.equal(hbReply.data.active, true);
+
+    const resolveReply = await callBg({ op: "fileCards.resolve", fileRef: "gbf_" + "2".repeat(32), chatPath: "/app/ignored" });
+    assert.equal(resolveReply.ok, true);
+    const revealReply = await callBg({ op: "fileCards.reveal", fileRef: "gbf_" + "2".repeat(32), chatPath: "/app/ignored" });
+    assert.equal(revealReply.ok, true);
+    assert.deepEqual(bgSentNative[0], { v: 1, op: "extension.heartbeat" });
+    assert.deepEqual(bgSentNative[1], { v: 1, op: "fileCards.resolve", fileRef: "gbf_" + "2".repeat(32) });
+    assert.deepEqual(bgSentNative[2], { v: 1, op: "fileCards.reveal", fileRef: "gbf_" + "2".repeat(32) });
+
+    const ticketReply = await callBg({ op: "session.ticket", cid: "c1", path: "/app/x" });
+    assert.equal(ticketReply.ok, false, "background.js 必须拒绝已移除的 session.ticket");
+    assert.equal(ticketReply.error.code, "unsupported");
+
+    const modeReply = await callBg({ op: "session.mode", cid: "c1", path: "/app/x", mode: "readonly" });
+    assert.equal(modeReply.ok, false, "background.js 必须拒绝已移除的 session.mode");
+    assert.equal(modeReply.error.code, "unsupported");
+    assert.equal(bgSentNative.length, 3, "被拒绝的 session.ticket / session.mode 不得转发至本机 Native Host");
+
+    const sidebarReply = await callBg({ op: "sidebar.open" });
+    assert.deepEqual(sidebarReply, { ok: true, data: { opened: true } });
+    assert.equal(bgSidebarOpened, 1);
+  } finally {
+    globalThis.browser = origBrowser;
+    globalThis.chrome = origChrome;
+  }
+
+  const bootSource = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "src/content_boot.js"), "utf8");
+  assert.ok(!bootSource.includes("session.ticket"), "content_boot.js 不得包含 session.ticket");
+  assert.ok(!bootSource.includes("session.mode"), "content_boot.js 不得包含 session.mode");
+  assert.ok(bootSource.includes("extension.heartbeat"), "content_boot.js 必须支持 extension.heartbeat");
+}
+
+// ============================================================================
+// 18. 扩展在线心跳（extension.heartbeat）：立即上报、定期续报、隐藏暂停、可见恢复、关闭卡片暂停与销毁清理
+// ============================================================================
+{
+  const composer = new MockElement("div", { "data-gemini-connect-composer": "1" });
+  composer._rect = { left: 260, top: 640, width: 760, height: 96, right: 1020, bottom: 736 };
+  const hbDoc = makeDoc(composer);
+  hbDoc.hidden = false;
+  globalThis.document = hbDoc;
+  globalThis.location = { origin: "https://gemini.google.com", pathname: "/" };
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: globalThis.location,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  let heartbeatCount = 0;
+  let failNextHeartbeat = false;
+  const hbOverlay = mountGeminiConnectOverlay({
+    shadowMode: "open",
+    heartbeatIntervalMs: 35,
+    transport: {
+      mode: "extension",
+      getDashboard: async () => ({
+        service: { state: "ready", version: "0.2.0", port: 47645 },
+        enforcement: "active",
+        webFileCards: "auto",
+        capabilities: { fileCards: true, pathReveal: true },
+        connections: [{ id: "conn_1", label: "Gemini Web" }],
+        projects: [{ id: "demo", path: "/tmp/demo", isDefault: true, tasks: [] }],
+        plugins: [],
+        policies: [],
+        pendingCount: 0,
+        activeCalls: [],
+        ownerNotes: [],
+      }),
+      listApprovals: async () => ({ items: [] }),
+      listActivity: async () => ({ items: [], nextCursor: null }),
+      sendHeartbeat: async () => {
+        heartbeatCount += 1;
+        if (failNextHeartbeat) {
+          failNextHeartbeat = false;
+          throw Object.assign(new Error("offline"), { code: "unavailable" });
+        }
+        return { active: true, ttlSeconds: 60.0, webFileCards: "auto" };
+      },
+      resolveFileCard: async () => ({ path: "/tmp/demo/README.md", kind: "file" }),
+      revealFileCard: async () => ({ revealed: true }),
+    },
+  });
+
+  try {
+    // 1) 挂载即上报一次
+    assert.equal(heartbeatCount, 1, "活跃可见页面挂载时应立即发送一次 extension.heartbeat");
+
+    // 2) 定期续报
+    await new Promise((r) => setTimeout(r, 95));
+    assert.ok(heartbeatCount >= 2, `定期心跳应持续触发，实际次数：${heartbeatCount}`);
+
+    // 3) 页面隐藏后暂停定时器
+    hbDoc.hidden = true;
+    for (const fn of [...(hbDoc._listeners.get("visibilitychange") ?? [])]) fn({ type: "visibilitychange" });
+    const countWhileHidden = heartbeatCount;
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(heartbeatCount, countWhileHidden, "页面隐藏后应停止发送心跳");
+
+    // 4) 页面恢复可见后立即续报一次并重启定时器（即便一次失败也不中断后续周期）
+    failNextHeartbeat = true;
+    hbDoc.hidden = false;
+    for (const fn of [...(hbDoc._listeners.get("visibilitychange") ?? [])]) fn({ type: "visibilitychange" });
+    assert.equal(heartbeatCount, countWhileHidden + 1, "页面重新可见时应立即续报一次心跳");
+    const topShadow = hbDoc.querySelector('[data-gemini-connect-host="top"]')?._shadow;
+    assert.equal(topShadow?.querySelector('.gc-toast[data-tone="error"]'), null, "心跳失败应静默处理不弹错误提示");
+    await new Promise((r) => setTimeout(r, 85));
+    assert.ok(heartbeatCount >= countWhileHidden + 2, "恢复可见后应重启周期性心跳");
+
+    // 5) 关闭灵动岛文件卡片开关后暂停心跳，重新开启时立即续报
+    const bottomShadow = hbDoc.querySelector('[data-gemini-connect-host="bottom"]')?._shadow;
+    const fcBtn = bottomShadow.querySelector('[data-action="toggle-file-cards"]');
+    assert.ok(fcBtn, "应存在切换文件卡片开关");
+    fcBtn.click();
+    const countWhenDisabled = heartbeatCount;
+    await new Promise((r) => setTimeout(r, 85));
+    assert.equal(heartbeatCount, countWhenDisabled, "关闭文件卡片开关后应暂停心跳");
+    bottomShadow.querySelector('[data-action="toggle-file-cards"]').click();
+    assert.equal(heartbeatCount, countWhenDisabled + 1, "重新开启文件卡片开关应立即补发一次心跳");
+
+    // 6) 销毁后彻底停止定时器
+    hbOverlay.destroy();
+    const countAfterDestroy = heartbeatCount;
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(heartbeatCount, countAfterDestroy, "overlay.destroy() 后必须清理心跳定时器");
+  } finally {
+    hbOverlay.destroy();
+  }
+}
+
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat)");

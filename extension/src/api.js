@@ -139,11 +139,13 @@ export const listActivity = (cursor = null) => request("activity.list", { cursor
 
 export const revealPath = (path, projectId = null) => request("path.reveal", { path, projectId });
 
-export const resolveFileCard = (fileRef, chatPath) =>
-  request("fileCards.resolve", { fileRef, chatPath });
+export const resolveFileCard = (fileRef) =>
+  request("fileCards.resolve", { fileRef });
 
-export const revealFileCard = (fileRef, chatPath) =>
-  request("fileCards.reveal", { fileRef, chatPath });
+export const revealFileCard = (fileRef) =>
+  request("fileCards.reveal", { fileRef });
+
+export const sendExtensionHeartbeat = () => request("extension.heartbeat");
 
 export const addWorkspace = (path, name = "", makeDefault = false) =>
   request("projects.add", { path, name, makeDefault });
@@ -167,23 +169,14 @@ export async function removeWorkspace(projectId) {
 
 export const stopCall = (id) => request("calls.stop", { id });
 
-export const enqueueNote = (text, mode = "note", cid = "*", options = {}) =>
+export const enqueueNote = (text, mode = "note", cid = "*") =>
   request("notes.enqueue", {
     text,
     mode,
     cid,
-    ...(options?.sessionPath ? { sessionPath: options.sessionPath } : {}),
-    ...(options?.scope ? { scope: options.scope } : {}),
-    ...(options?.from ? { from: options.from } : {}),
   });
 
 export const cancelNote = (id) => request("notes.cancel", { id });
-
-export const chatTicket = (cid, path, draftToken, lookupOnly = false) =>
-  request("session.ticket", { cid, path, lookupOnly, ...(draftToken ? { draftToken } : {}) });
-
-export const setSessionMode = (cid, path, mode) =>
-  request("session.mode", { cid, path, mode });
 
 export const setLanguage = (lang) =>
   request("prefs.setLanguage", { lang: String(lang ?? "auto") });

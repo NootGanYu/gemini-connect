@@ -476,30 +476,41 @@ export class MockWorkbenchBackend {
     if (this.state.dashboard && !Array.isArray(this.state.dashboard.ownerNotes)) {
       this.state.dashboard.ownerNotes = [];
     }
-    if (this.state.dashboard && !Array.isArray(this.state.dashboard.chatSessions)) {
-      this.state.dashboard.chatSessions = [];
-    }
     return clone(this.state.dashboard);
   }
 
-  async setSessionMode(cid, path, mode) {
-    await new Promise((r) => setTimeout(r, 80));
+  async sendHeartbeat() {
     this._checkTransport();
     const dash = this.state.dashboard;
     if (!dash || dash.service?.state !== "ready") {
       throw makeErr("unavailable", "本机权限服务未就绪。");
     }
-    if (!["inherit", "readonly", "ask", "disabled"].includes(mode)) {
-      throw makeErr("invalid_request", "无效的会话权限参数。");
+    return {
+      active: true,
+      ttlSeconds: 60.0,
+      webFileCards: dash.webFileCards || "auto",
+    };
+  }
+
+  async resolveFileCard(fileRef) {
+    this._checkTransport();
+    const dash = this.state.dashboard;
+    if (!dash || dash.service?.state !== "ready") {
+      throw makeErr("unavailable", "本机权限服务未就绪。");
     }
-    if (!Array.isArray(dash.chatSessions)) dash.chatSessions = [];
-    const existing = dash.chatSessions.find((s) => s.cid === cid && s.path === path);
-    if (!existing) {
-      throw makeErr("not_found", "当前会话尚未登记凭证，请先点「填入凭证」。");
+    if (!/^gbf_[0-9a-f]{32}$/.test(String(fileRef ?? ""))) {
+      throw makeErr("not_found", "未找到对应的文件卡片引用。");
     }
-    existing.mode = mode;
-    existing.revision = (existing.revision || 1) + 1;
-    return clone(existing);
+    const base = dash.projects?.[0]?.path || "/workspace/acme-web";
+    return {
+      path: `${base.replace(/[\\/]+$/, "")}/README.md`,
+      kind: "file",
+    };
+  }
+
+  async revealFileCard(fileRef) {
+    const resolved = await this.resolveFileCard(fileRef);
+    return { ...resolved, revealed: true };
   }
 
   async enqueueNote(text, mode = "note", cid = "*") {
