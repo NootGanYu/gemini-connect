@@ -44,6 +44,12 @@ export async function setPreviewScenario(scenarioId) {
 function normalizeDashboard(raw) {
   return {
     service: raw?.service ?? { state: "offline" },
+    remoteEnabled: typeof raw?.remoteEnabled === "boolean" ? raw.remoteEnabled : Boolean(raw?.service?.remoteEnabled),
+    authMode: raw?.authMode ?? raw?.service?.authMode ?? "secret-url",
+    mcpPath: typeof raw?.mcpPath === "string" ? raw.mcpPath : (raw?.service?.mcpPath ?? ""),
+    mcpEndpoint: typeof raw?.mcpEndpoint === "string" ? raw.mcpEndpoint : (raw?.service?.mcpEndpoint ?? ""),
+    localChannel: raw?.localChannel ?? raw?.service?.localChannel ?? null,
+    webFileCards: raw?.webFileCards ?? raw?.service?.webFileCards ?? "auto",
     registry: raw?.registry ?? "unavailable",
     capabilities: raw?.capabilities ?? {},
     projects: Array.isArray(raw?.projects) ? raw.projects : [],
@@ -55,7 +61,6 @@ function normalizeDashboard(raw) {
     activeCalls: Array.isArray(raw?.activeCalls) ? raw.activeCalls : [],
     lastToolCall: raw?.lastToolCall ?? null,
     ownerNotes: Array.isArray(raw?.ownerNotes) ? raw.ownerNotes : [],
-    chatSessions: Array.isArray(raw?.chatSessions) ? raw.chatSessions : [],
     uiLanguage: raw?.uiLanguage && typeof raw.uiLanguage === "object" ? raw.uiLanguage : null,
     mode: raw?.mode ?? (IS_LIVE ? "local" : "preview"),
   };
@@ -110,11 +115,6 @@ export async function enqueueNote(text, mode = "note", cid = "*") {
 export async function cancelNote(id) {
   if (!IS_LIVE) return (await ensureMock()).cancelNote(id);
   return realApi.cancelNote(id);
-}
-
-export async function setSessionMode(cid, path, mode) {
-  if (!IS_LIVE) return (await ensureMock()).setSessionMode(cid, path, mode);
-  return realApi.setSessionMode(cid, path, mode);
 }
 
 export async function setLanguage(lang) {
