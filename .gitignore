@@ -27,3 +27,10 @@ dist/
 # OS & editor
 .DS_Store
 Thumbs.db
+
+# Non-deliverable / local-only (never commit)
+docs/
+.scratch/
+README.md
+README.zh-CN.md
+.mcp.json
