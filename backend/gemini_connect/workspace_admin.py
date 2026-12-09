@@ -129,7 +129,7 @@ class WorkspaceAdmin:
                 if action == "path.reveal":
                     fields, required_key = {"path", "projectId"}, "path"
                 elif action == "fileCards.resolve":
-                    fields, required_key = {"fileRef", "chatPath"}, "fileRef"
+                    fields, required_key = {"fileRef"}, "fileRef"
                 elif action == "projects.remove":
                     fields, required_key = {"projectId"}, "projectId"
                 elif action == "projects.add":
@@ -171,7 +171,7 @@ class WorkspaceAdmin:
                               account_access=account_access, directory=self.directory)
 
     def resolve_file_card(self, request):
-        path = self.file_cards.path_for(request["fileRef"], request.get("chatPath")) if self.file_cards else None
+        path = self.file_cards.path_for(request["fileRef"]) if self.file_cards else None
         if path is None:
             raise RevealError("not_found", t("reveal.not_found", directory=self.directory))
         target = self.resolve_reveal({"path": path})

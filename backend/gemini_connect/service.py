@@ -66,12 +66,9 @@ def server_instructions(platform: str | None = None) -> str:
         "仅在执行用户当前任务需要时调用本机工具。不要为了等待用户插话、维持会话或监视状态而建立长时间等待，"
         "也不要周期性轮询工具。任务完成后停止调用；用户提出新需求时再继续工作。"
         "用户插话先保存在本机，等下一次正常调用工具时随结果返回。\n\n"
-        "工具返回的顶级 `_owner_messages` 或末尾单独的同名消息块按 `from` 区分来源："
-        "`owner` 是用户的补充或转向指令，请按最新指令调整后续动作；其他来源署名表示本机脚本或构建任务回执。"
+        "工具返回的顶级 `_owner_messages` 或末尾单独的同名消息块包含来自用户（`owner`）的全局补充或转向指令，请按最新指令调整后续动作。"
         "若同时包含 `interrupted_by_owner: true`，本次调用已被用户叫停，请先响应新指令。"
         "仅用于访问本机项目文件、Git 与常规开发命令，不得通过本机命令或脚本主动调用、投递或联系其他自主 AI Agent。"
-        "用户在本聊天提供「会话编号」（例如 GC-XXXX-XXXX-XXXX）后，每次工具调用均须原样填入 session_id 参数，包括审批查询。"
-        "若提示缺少会话编号或凭证，请用户点「填入凭证」并发送后再重试。"
     )
 
 
@@ -174,8 +171,6 @@ def build_app(
 
         register_window_screenshot(extensions)
     extensions.capabilities["command"] = True
-    extensions.capabilities["sessionTickets"] = True
-    extensions.capabilities["sessionModes"] = True
     extensions.load(plugins)
     permissions = Permissions(
         mcp, projects, auth, state / "control.sqlite3", extensions, approval_wait=approval_wait

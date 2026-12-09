@@ -1,4 +1,4 @@
-"""Opaque, chat-scoped references to paths returned by successful file tools."""
+"""Opaque, instance-scoped references to paths returned by successful file tools."""
 
 import json
 import logging
@@ -29,7 +29,6 @@ answer useful on its own, using plain file names in the Gemini reply rather
 than wrapping paths in inline backticks for the old reveal buttons.
 '''.strip()
 
-_CHAT_PATH = re.compile(r"/(?:u/\d+/)?app/[\w-]{1,160}")
 _REFERENCE = re.compile(r"gbf_[0-9a-f]{32}")
 _MAX_CARDS = 8
 _MAX_STORED = 2048
@@ -43,14 +42,25 @@ class FileCards:
         with store.tx() as db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS file_card_refs (
-                    ref TEXT PRIMARY KEY, instance TEXT NOT NULL,
-                    chat_path TEXT NOT NULL, path TEXT NOT NULL
+                    ref TEXT PRIMARY KEY, instance TEXT NOT NULL, path TEXT NOT NULL
                 )
             """)
+            cols = {row["name"] for row in db.execute("PRAGMA table_info(file_card_refs)").fetchall()}
+            if "chat_path" in cols:
+                db.execute("""
+                    CREATE TABLE file_card_refs_v2 (
+                        ref TEXT PRIMARY KEY, instance TEXT NOT NULL, path TEXT NOT NULL
+                    )
+                """)
+                db.execute(
+                    "INSERT INTO file_card_refs_v2(ref,instance,path) "
+                    "SELECT ref,instance,path FROM file_card_refs"
+                )
+                db.execute("DROP TABLE file_card_refs")
+                db.execute("ALTER TABLE file_card_refs_v2 RENAME TO file_card_refs")
 
-    def publish(self, name, result, session):
-        chat_path = session["path"] if session else ""
-        if not _CHAT_PATH.fullmatch(chat_path) or not isinstance(result, dict):
+    def publish(self, name, result):
+        if not isinstance(result, dict):
             return
         if name in ("read_file", "read_lines", "list_directory", "apply_patch"):
             paths = [result.get("path")]
@@ -75,8 +85,8 @@ class FileCards:
         try:
             with self.store.tx() as db:
                 db.executemany(
-                    "INSERT INTO file_card_refs(ref,instance,chat_path,path) VALUES (?,?,?,?)",
-                    [(card["fileRef"], self.instance, chat_path, card["path"]) for card in cards],
+                    "INSERT INTO file_card_refs(ref,instance,path) VALUES (?,?,?)",
+                    [(card["fileRef"], self.instance, card["path"]) for card in cards],
                 )
                 db.execute("""
                     DELETE FROM file_card_refs WHERE rowid IN (
@@ -98,13 +108,12 @@ class FileCards:
             "block": f"```text\nGC_FILES_V1\n{payload}\n```",
         }
 
-    def path_for(self, ref, chat_path):
-        if (not isinstance(ref, str) or not _REFERENCE.fullmatch(ref)
-                or not isinstance(chat_path, str) or not _CHAT_PATH.fullmatch(chat_path)):
+    def path_for(self, ref):
+        if not isinstance(ref, str) or not _REFERENCE.fullmatch(ref):
             return None
         with self.store.tx() as db:
             row = db.execute(
-                "SELECT path FROM file_card_refs WHERE ref=? AND instance=? AND chat_path=?",
-                (ref, self.instance, chat_path),
+                "SELECT path FROM file_card_refs WHERE ref=? AND instance=?",
+                (ref, self.instance),
             ).fetchone()
         return row[0] if row else None

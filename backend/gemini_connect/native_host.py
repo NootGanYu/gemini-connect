@@ -61,8 +61,6 @@ def dashboard(directory, store, instance, service):
             )
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         projects, registry = [], "unavailable"
-    if store:
-        capabilities["ownerNoteScopes"] = True
     capabilities["uiLanguage"] = True
     summary = store.dashboard(instance) if store else {
         "connections": [], "policies": [], "pendingCount": 0, "activeCalls": [], "lastToolCall": None,
@@ -81,7 +79,6 @@ def dashboard(directory, store, instance, service):
         "capabilities": capabilities,
         "uiLanguage": ui_language_payload(directory),
         "ownerNotes": store.list_notes(10) if store else [],
-        "chatSessions": store.list_chat_sessions(instance) if store else [],
         **summary,
     }
 
@@ -96,8 +93,8 @@ def dispatch(request, directory=None):
             "projects.add": {"path"},
             "projects.remove": {"projectId"},
             "path.reveal": {"path"},
-            "fileCards.resolve": {"fileRef", "chatPath"},
-            "fileCards.reveal": {"fileRef", "chatPath"},
+            "fileCards.resolve": {"fileRef"},
+            "fileCards.reveal": {"fileRef"},
             "policy.save": {"projectId", "policy", "revision"},
             "approvals.list": set(),
             "approvals.decide": {"id", "decision"},
@@ -105,8 +102,6 @@ def dispatch(request, directory=None):
             "calls.stop": {"id"},
             "notes.enqueue": {"text"},
             "notes.cancel": {"id"},
-            "session.ticket": {"cid", "path"},
-            "session.mode": {"cid", "path", "mode"},
             "prefs.setLanguage": {"lang"},
         }
         op = request.get("op")
@@ -114,12 +109,12 @@ def dispatch(request, directory=None):
             return error("unsupported", t("native.unsupported", directory=directory))
         if op == "path.reveal" and "projectId" in request:
             fields[op].add("projectId")
+        if op in ("fileCards.resolve", "fileCards.reveal") and "chatPath" in request:
+            fields[op].add("chatPath")
         if op == "projects.add":
             fields[op] |= set(request) & {"name", "makeDefault"}
         if op == "notes.enqueue":
-            fields[op] |= set(request) & {"mode", "cid", "from", "scope", "sessionPath"}
-        if op == "session.ticket":
-            fields[op] |= set(request) & {"draftToken", "lookupOnly"}
+            fields[op] |= set(request) & {"mode", "cid"}
         if op == "approvals.list" and "cursor" in request:
             fields[op] = {"cursor"}
         if request.keys() != fields[op] | {"v", "op"}:
@@ -137,22 +132,9 @@ def dispatch(request, directory=None):
             data = {"uiLanguage": ui_language_payload(directory)}
         elif not store:
             return error("unavailable", t("native.service_unavailable", directory=directory))
-        elif op == "session.ticket":
-            if not store.catalog(instance).get("capabilities", {}).get("sessionTickets"):
-                return error("unavailable", t("native.update_helper", directory=directory))
-            lookup = request.get("lookupOnly", False)
-            if type(lookup) is not bool:
-                return error("invalid_request", t("native.invalid_lookup", directory=directory))
-            data = store.chat_ticket(instance, request["cid"], request["path"], request.get("draftToken"),
-                                     lookup_only=lookup)
-        elif op == "session.mode":
-            if not store.catalog(instance).get("capabilities", {}).get("sessionModes"):
-                return error("unavailable", t("native.update_helper", directory=directory))
-            data = store.set_chat_mode(instance, request["cid"], request["path"], request["mode"])
         elif op == "notes.enqueue":
             data = {"note": store.enqueue_note(request["text"], cid=request.get("cid", "*"),
-                                               mode=request.get("mode", "note"), sender=request.get("from", "owner"),
-                                               session_path=request.get("sessionPath"), scope=request.get("scope"))}
+                                               mode=request.get("mode", "note"))}
         elif op == "notes.cancel":
             if not isinstance(request["id"], str):
                 return error("invalid_request", t("native.note_id", directory=directory))
@@ -161,7 +143,7 @@ def dispatch(request, directory=None):
             catalog = store.catalog(instance)
             if not catalog.get("fileCardsSupported"):
                 return error("unavailable", t("workspace.update_helper", directory=directory))
-            message = {"op": "fileCards.resolve", "fileRef": request["fileRef"], "chatPath": request["chatPath"]}
+            message = {"op": "fileCards.resolve", "fileRef": request["fileRef"]}
             target = native_workspace_request(catalog, message, directory=directory)
             data = show_target(target, directory=directory) if op == "fileCards.reveal" else target
         elif op == "path.reveal":
