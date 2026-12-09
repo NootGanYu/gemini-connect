@@ -62,7 +62,8 @@ class ChatTicketTests(unittest.TestCase):
 
     def test_missing_ticket_precedes_effects_and_note_delivery(self):
         with tempfile.TemporaryDirectory() as folder:
-            state, project = Path(folder) / "state", Path(folder) / "demo"
+            base = Path(folder).resolve()
+            state, project = base / "state", base / "demo"
             state.mkdir()
             save_ui_lang_pref(state, "zh-CN")
             project.mkdir()
@@ -115,7 +116,8 @@ class ChatTicketTests(unittest.TestCase):
 
     def test_session_modes_isolate_concurrent_chats_and_respect_project_deny(self):
         with tempfile.TemporaryDirectory() as folder:
-            state, project = Path(folder) / "state", Path(folder) / "demo"
+            base = Path(folder).resolve()
+            state, project = base / "state", base / "demo"
             state.mkdir()
             save_ui_lang_pref(state, "zh-CN")
             project.mkdir()

@@ -28,7 +28,7 @@ class ToolSummaryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
+        root = Path(temp.name).resolve()
         self.bridge = root / "bridge"
         self.bridge.mkdir()
         project = root / "project"

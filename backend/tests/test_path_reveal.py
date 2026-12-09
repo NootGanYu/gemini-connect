@@ -22,7 +22,7 @@ class RevealTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.workspace = self.root / "demo"
         self.workspace.mkdir()
         self.state = self.root / "state"
@@ -212,3 +212,38 @@ class RevealTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(failure.exception.code, "unavailable")
             self.assertEqual(com.CoInitializeEx.call_count, 4)
             self.assertEqual(com.CoUninitialize.call_count, 4)
+
+    def test_macos_desktop_available_and_finder_reveal(self):
+        with patch.object(path_reveal.sys, "platform", "darwin"):
+            with patch.object(path_reveal.shutil, "which", return_value="/usr/bin/open"):
+                self.assertTrue(path_reveal.desktop_available())
+            with patch.object(path_reveal.shutil, "which", return_value=None), patch.object(
+                path_reveal.Path, "is_file", return_value=False
+            ):
+                self.assertFalse(path_reveal.desktop_available())
+            with patch.object(path_reveal.shutil, "which", return_value="/usr/bin/open"), patch.object(
+                path_reveal.subprocess, "Popen"
+            ) as launch:
+                res_file = path_reveal.show_target({"path": str(self.file), "kind": "file"})
+                self.assertEqual(res_file, {"path": str(self.file), "kind": "file", "revealed": True})
+                self.assertEqual(launch.call_args.args[0], ["/usr/bin/open", "-R", str(self.file)])
+                self.assertTrue(launch.call_args.kwargs.get("start_new_session"))
+
+                res_dir = path_reveal.show_target({"path": str(self.workspace), "kind": "directory"})
+                self.assertEqual(res_dir, {"path": str(self.workspace), "kind": "directory", "revealed": True})
+                self.assertEqual(launch.call_args.args[0], ["/usr/bin/open", "-R", str(self.workspace)])
+
+    async def test_resolve_target_normalizes_symlinked_workspace_root(self):
+        if os.name == "nt":
+            self.skipTest("POSIX symlink test")
+        alias = self.root / "alias-demo"
+        alias.symlink_to(self.workspace)
+        registry = self.state / "projects.json"
+        config = {
+            "projects": {"demo": {"root": str(alias), "tasks": {}, "instructions": []}},
+            "default": "demo",
+        }
+        write_json(registry, config)
+        projects = Projects(registry, alias, self.state)
+        resolved = path_reveal.resolve_target(self.file.name, "demo", projects, directory=self.state)
+        self.assertEqual(resolved, {"path": str(self.file), "kind": "file"})

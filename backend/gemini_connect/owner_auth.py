@@ -42,20 +42,11 @@ def secret_connection_id(secret: str) -> str:
     return "link-" + digest("secret-url/" + secret)[:32]
 
 
-def ensure_secret_url_token(directory, *, rotate: bool = False) -> str:
-    """读取或生成（可选轮换）保存在本机状态目录的 256 位私密网址密钥。"""
-    from .settings import read_json, write_json
+def ensure_secret_url_token(directory, *, rotate: bool = False, custom_token: str | None = None) -> str:
+    """读取或生成（可选轮换或自定义）保存在本机状态目录的 256 位私密网址密钥。"""
+    from .config import ensure_secret_url_token as _ensure_secret_url_token
 
-    path = directory / "secret_url.json"
-    if not rotate:
-        existing = read_json(path, {})
-        token = existing.get("token") if isinstance(existing, dict) else None
-        if isinstance(token, str) and len(token) >= 32:
-            return token
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    token = secrets.token_urlsafe(32)
-    write_json(path, {"token": token, "createdAt": int(time.time())})
-    return token
+    return _ensure_secret_url_token(directory, rotate=rotate, custom_token=custom_token)
 
 
 class OwnerAuth:
