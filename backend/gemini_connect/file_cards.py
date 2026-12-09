@@ -6,13 +6,15 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import time
 
 
 FILE_CARD_INSTRUCTIONS = '''
-When replying in the Gemini web chat, append one file-card block after
-your normal answer if a successful local tool result contains relevant entries
-in its top-level file_cards list. Copy each fileRef verbatim from those entries;
-never invent an ID, substitute a path, or add a card for a failed tool result.
+ONLY when a successful local tool result contains relevant entries in its
+top-level file_cards list, append one file-card block after your normal answer
+and use plain file names in prose instead of wrapping paths in inline backticks.
+Copy each fileRef verbatim from those entries; never invent an ID, substitute a
+path, or add a card for a failed tool result.
 Prefer copying file_card_reply.block directly from the tool result when its files are all relevant.
 Include at most eight distinct references, with short labels in the user's language.
 Use exactly one fenced text block, with GC_FILES_V1 on the first line and a strict
@@ -23,22 +25,36 @@ GC_FILES_V1
 {"files":[{"label":"Source file","fileRef":"<copy the fileRef from the tool>"}]}
 ```
 
-If there are no relevant references, omit the entire block. Do not call tools
-solely to populate cards or retry a reply for missing cards. Keep the normal
-answer useful on its own, using plain file names in the Gemini reply rather
-than wrapping paths in inline backticks for the old reveal buttons.
+When a tool result does NOT contain a top-level file_cards list (or has no
+relevant references), omit the entire GC_FILES_V1 block and reference local files
+using full local paths in inline backticks as usual. Do not call tools solely to
+populate cards or retry a reply for missing cards.
 '''.strip()
 
 _REFERENCE = re.compile(r"gbf_[0-9a-f]{32}")
 _MAX_CARDS = 8
 _MAX_STORED = 2048
+HEARTBEAT_TTL_SECONDS = 60.0
+_VALID_MODES = frozenset({"auto", "on", "off"})
 log = logging.getLogger(__name__)
 
 
 class FileCards:
-    def __init__(self, store, instance):
+    def __init__(
+        self,
+        store,
+        instance,
+        *,
+        mode_provider=None,
+        clock=None,
+        heartbeat_ttl: float = HEARTBEAT_TTL_SECONDS,
+    ):
         self.store = store
         self.instance = instance
+        self._mode_provider = mode_provider
+        self._clock = clock or time.monotonic
+        self._heartbeat_ttl = float(heartbeat_ttl)
+        self._last_heartbeat: float | None = None
         with store.tx() as db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS file_card_refs (
@@ -59,7 +75,41 @@ class FileCards:
                 db.execute("DROP TABLE file_card_refs")
                 db.execute("ALTER TABLE file_card_refs_v2 RENAME TO file_card_refs")
 
-    def publish(self, name, result):
+    def web_file_cards_mode(self) -> str:
+        if self._mode_provider is None:
+            return "on"
+        mode = self._mode_provider()
+        return mode if mode in _VALID_MODES else "auto"
+
+    def record_heartbeat(self, *, now: float | None = None) -> dict:
+        ts = self._clock() if now is None else float(now)
+        self._last_heartbeat = ts
+        return {
+            "active": True,
+            "ttlSeconds": self._heartbeat_ttl,
+            "webFileCards": self.web_file_cards_mode(),
+        }
+
+    def heartbeat_active(self, *, now: float | None = None) -> bool:
+        if self._last_heartbeat is None:
+            return False
+        current = self._clock() if now is None else float(now)
+        elapsed = current - self._last_heartbeat
+        return 0.0 <= elapsed < self._heartbeat_ttl
+
+    def should_publish(self, *, channel: str = "remote") -> bool:
+        if channel == "local":
+            return False
+        mode = self.web_file_cards_mode()
+        if mode == "off":
+            return False
+        if mode == "on":
+            return True
+        return self.heartbeat_active()
+
+    def publish(self, name, result, *, channel: str = "remote"):
+        if not self.should_publish(channel=channel):
+            return
         if not isinstance(result, dict):
             return
         if name in ("read_file", "read_lines", "list_directory", "apply_patch"):

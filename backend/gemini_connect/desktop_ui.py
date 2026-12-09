@@ -24,9 +24,10 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from . import native_host
+from .config import load_config
 from .control_store import Store
 from .i18n import load_ui_lang_pref, resolve_lang, t
-from .owner_auth import OwnerAuth, TICKET, ensure_secret_url_token
+from .owner_auth import LOCAL_CONNECTION_ID, LOCAL_MCP_PATH, OwnerAuth, TICKET, ensure_secret_url_token
 from .settings import read_json, state_dir, state_lock, write_json
 
 logger = logging.getLogger(__name__)
@@ -211,7 +212,7 @@ class LocalStaticAssetServer:
 
 DEFAULT_DESKTOP_PREFS = {
     "mode": "tunnel",
-    "authMode": "oauth",
+    "authMode": "secret-url",
     "origin": "",
     "tunnelToken": "",
     "port": None,
@@ -222,7 +223,7 @@ def sanitize_desktop_prefs(raw: dict | None) -> dict:
     """校验并规范化桌面伴侣服务启动配置。"""
     src = raw if isinstance(raw, dict) else {}
     mode = src.get("mode") if src.get("mode") in ("tunnel", "serve") else "tunnel"
-    auth_mode = src.get("authMode") if src.get("authMode") in ("oauth", "secret-url") else "oauth"
+    auth_mode = src.get("authMode") if src.get("authMode") in ("oauth", "secret-url") else "secret-url"
     origin = str(src.get("origin") or "").strip()
     tunnel_token = str(src.get("tunnelToken") or "").strip()
     port_raw = src.get("port")
@@ -371,7 +372,7 @@ class ServiceController:
                 enable_power=self._enable_power,
             )
 
-            def on_ready(origin, service, mcp_path="/mcp", auth_mode="oauth"):
+            def on_ready(origin, service, mcp_path="/mcp", auth_mode="secret-url"):
                 with self._lock:
                     if self._run_seq != seq or stop_event.is_set():
                         return
@@ -601,16 +602,45 @@ class DesktopBridgeApi:
     def get_desktop_info(self) -> dict:
         directory = self.directory
         runtime = read_json(directory / "runtime.json", {})
+        cfg = load_config(directory)
+        raw_local = runtime.get("localChannel")
+        if isinstance(raw_local, dict):
+            local_channel = {
+                "enabled": bool(raw_local.get("enabled", True)),
+                "path": raw_local.get("path") or LOCAL_MCP_PATH,
+                "url": raw_local.get("url") or (
+                    f"http://127.0.0.1:{runtime['port']}{LOCAL_MCP_PATH}" if runtime.get("port") else ""
+                ),
+                "connectionId": raw_local.get("connectionId") or LOCAL_CONNECTION_ID,
+                "approvalMode": cfg["local_cli_approval"],
+            }
+        else:
+            local_channel = {
+                "enabled": bool(runtime.get("port")),
+                "path": LOCAL_MCP_PATH,
+                "url": f"http://127.0.0.1:{runtime['port']}{LOCAL_MCP_PATH}" if runtime.get("port") else "",
+                "connectionId": LOCAL_CONNECTION_ID,
+                "approvalMode": cfg["local_cli_approval"],
+            }
+        web_file_cards = cfg["web_file_cards"] if (directory / "config.json").is_file() else (
+            runtime.get("webFileCards") or cfg["web_file_cards"]
+        )
         if self._controller is not None:
             st = self._controller.status()
             origin = st["origin"] or runtime.get("origin") or ""
-            mcp_path = st["mcpPath"] or runtime.get("mcpPath") or ("/mcp" if origin else "")
+            mcp_path = st["mcpPath"] if st["mcpPath"] else runtime.get("mcpPath", "/mcp" if origin else "")
             auth_mode = runtime.get("authMode") or st["authMode"]
+            remote_enabled = runtime.get("remoteEnabled")
+            if remote_enabled is None:
+                remote_enabled = bool(mcp_path)
             return {
                 "origin": origin,
                 "mcpPath": mcp_path,
-                "mcpEndpoint": f"{origin}{mcp_path}" if (origin and mcp_path) else "",
+                "mcpEndpoint": f"{origin}{mcp_path}" if (remote_enabled and origin and mcp_path) else "",
+                "remoteEnabled": bool(remote_enabled),
                 "authMode": auth_mode,
+                "localChannel": local_channel,
+                "webFileCards": web_file_cards,
                 "mode": st["mode"],
                 "lifecycle": st["lifecycle"],
                 "prefs": st["prefs"],
@@ -622,14 +652,28 @@ class DesktopBridgeApi:
                 "managedService": True,
             }
         origin = runtime.get("origin") or self._managed_state.get("origin") or ""
-        mcp_path = runtime.get("mcpPath") or ("/mcp" if origin else "")
-        auth_mode = runtime.get("authMode") or "oauth"
+        if "mcpPath" in runtime:
+            mcp_path = runtime["mcpPath"]
+        else:
+            mcp_path = "/mcp" if origin else ""
+        if "authMode" in runtime:
+            auth_mode = runtime["authMode"]
+        elif origin and mcp_path == "/mcp":
+            auth_mode = "oauth"
+        else:
+            auth_mode = cfg["remote_auth"]
+        remote_enabled = runtime.get("remoteEnabled")
+        if remote_enabled is None:
+            remote_enabled = bool(origin and mcp_path) if origin else bool(cfg["remote_enabled"])
         prefs = load_desktop_prefs(directory)
         return {
             "origin": origin,
             "mcpPath": mcp_path,
-            "mcpEndpoint": f"{origin}{mcp_path}" if (origin and mcp_path) else "",
+            "mcpEndpoint": f"{origin}{mcp_path}" if (remote_enabled and origin and mcp_path) else "",
+            "remoteEnabled": bool(remote_enabled),
             "authMode": auth_mode,
+            "localChannel": local_channel,
+            "webFileCards": web_file_cards,
             "mode": prefs["mode"],
             "lifecycle": "running" if origin else "stopped",
             "prefs": prefs,

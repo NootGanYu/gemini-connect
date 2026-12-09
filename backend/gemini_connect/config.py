@@ -17,6 +17,7 @@ from .settings import (
     DEFAULT_PORT,
     legacy_state_dir,
     read_json,
+    state_dir,
     validate_https_origin,
     write_json,
 )
@@ -448,6 +449,26 @@ def migrate_legacy_state(
     }
 
 
+def maybe_migrate_legacy_state(directory: Path | str) -> dict[str, Any]:
+    """Run one-time legacy migration only for the default user state dir (or explicit legacy override).
+
+    Isolated tests using GEMINI_CONNECT_STATE_DIR or custom temporary directories are never polluted
+    with the host machine's real Gemini Bridge directory.
+    """
+    target = Path(directory).expanduser()
+    if os.environ.get("GEMINI_BRIDGE_STATE_DIR"):
+        return migrate_legacy_state(target)
+    if os.environ.get("GEMINI_CONNECT_STATE_DIR"):
+        return {"migrated": False, "reason": "custom_state_dir", "source": "", "copied": []}
+    try:
+        is_default = target.resolve() == state_dir().resolve()
+    except OSError:
+        is_default = False
+    if not is_default:
+        return {"migrated": False, "reason": "non_default_state_dir", "source": "", "copied": []}
+    return migrate_legacy_state(target)
+
+
 __all__ = [
     "CONFIG_FILENAME",
     "DEFAULT_CONFIG",
@@ -469,6 +490,7 @@ __all__ = [
     "ensure_secret_url_token",
     "legacy_state_dir",
     "load_config",
+    "maybe_migrate_legacy_state",
     "migrate_legacy_state",
     "read_local_token",
     "read_secret_url_token",

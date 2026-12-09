@@ -17,7 +17,9 @@ import time
 from pathlib import Path
 
 from . import __version__
+from .config import ensure_local_token, load_config, maybe_migrate_legacy_state
 from .i18n import t
+from .owner_auth import LOCAL_CONNECTION_ID, LOCAL_MCP_PATH
 from .settings import port_number, read_json, state_dir, state_lock, validate_origin, write_json
 
 EMPTY = {"default": None, "projects": {}}
@@ -283,11 +285,29 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
     from .owner_auth import ensure_secret_url_token
     from .service import server
 
+    directory = Path(directory)
+    cfg = load_config(directory)
     run_mode = mode or args.command
-    auth_mode = getattr(args, "auth", None) or "oauth"
+    explicit_auth = getattr(args, "auth", None)
+    auth_mode = explicit_auth or cfg["remote_auth"]
     if auth_mode not in ("oauth", "secret-url"):
         raise ValueError(f"Unsupported auth mode: {auth_mode!r}")
-    port = port_number(args.port)
+    origin_arg = getattr(args, "origin", None) or os.environ.get("GEMINI_CONNECT_ORIGIN")
+    if getattr(args, "local_only", False):
+        remote_enabled = False
+    elif run_mode == "tunnel" or external_tunnel is not None:
+        remote_enabled = True
+    elif explicit_auth is not None or origin_arg:
+        remote_enabled = True
+    elif (directory / "config.json").is_file():
+        remote_enabled = bool(cfg["remote_enabled"])
+    else:
+        remote_enabled = False
+
+    preferred_port = args.port if args.port is not None else (
+        None if os.environ.get("GEMINI_CONNECT_PORT") else cfg["local_port"]
+    )
+    port = port_number(preferred_port)
     with state_lock(directory), socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         if not (directory / "projects.json").exists():
             init(directory)
@@ -326,22 +346,55 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
         tunnel = (
             contextlib.nullcontext(external_tunnel)
             if external_tunnel is not None
-            else _resolve_tunnel_context(run_mode, args, port)
+            else (
+                contextlib.nullcontext((f"http://127.0.0.1:{port}", None))
+                if not remote_enabled
+                else _resolve_tunnel_context(run_mode, args, port)
+            )
         )
         with tunnel as (origin, cloudflared):
             nonce = secrets.token_urlsafe(24)
-            secret_token = ensure_secret_url_token(directory) if auth_mode == "secret-url" else None
-            mcp_path = f"/mcp/{secret_token}" if secret_token else "/mcp"
-            service = server(
-                directory, port, origin, power=args.enable_power,
-                plugins=[] if args.no_plugins else args.plugin, nonce=nonce,
-                auth_mode=auth_mode, secret_token=secret_token,
-                approval_wait=getattr(args, "approval_wait", None),
+            local_token = ensure_local_token(directory)
+            secret_token = (
+                ensure_secret_url_token(directory)
+                if (remote_enabled and auth_mode == "secret-url")
+                else None
             )
+            mcp_path = (
+                f"/mcp/{secret_token}"
+                if (remote_enabled and secret_token)
+                else ("/mcp" if remote_enabled else "")
+            )
+            service = server(
+                directory,
+                port,
+                origin,
+                power=args.enable_power,
+                plugins=[] if args.no_plugins else args.plugin,
+                nonce=nonce,
+                auth_mode=auth_mode,
+                secret_token=secret_token,
+                approval_wait=getattr(args, "approval_wait", None),
+                remote_enabled=remote_enabled,
+                local_token=local_token,
+            )
+            local_channel = {
+                "enabled": True,
+                "path": LOCAL_MCP_PATH,
+                "url": f"http://127.0.0.1:{port}{LOCAL_MCP_PATH}",
+                "connectionId": LOCAL_CONNECTION_ID,
+                "approvalMode": cfg["local_cli_approval"],
+            }
             runtime = directory / "runtime.json"
             write_json(runtime, {
-                "port": port, "origin": origin, "nonce": nonce,
-                "authMode": auth_mode, "mcpPath": mcp_path,
+                "port": port,
+                "origin": origin,
+                "nonce": nonce,
+                "remoteEnabled": remote_enabled,
+                "authMode": auth_mode,
+                "mcpPath": mcp_path,
+                "localChannel": local_channel,
+                "webFileCards": cfg["web_file_cards"],
             })
             if on_ready is not None:
                 on_ready(origin, service, mcp_path, auth_mode)
@@ -362,7 +415,9 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
 
                 threading.Thread(target=watch_stop, daemon=True).start()
             try:
-                print(f"MCP endpoint: {origin}{mcp_path}", flush=True)
+                print(f"Local CLI MCP endpoint: {local_channel['url']}", flush=True)
+                if remote_enabled:
+                    print(f"MCP endpoint: {origin}{mcp_path}", flush=True)
                 service.run(sockets=[listener])
             finally:
                 if stop_event is not None:
@@ -459,9 +514,15 @@ def main(argv=None):
         serve.add_argument(
             "--auth",
             choices=("oauth", "secret-url"),
-            default=None if name == "app" else "oauth",
-            help="Authentication mode: standard OAuth 2.1 or 256-bit secret-url for direct desktop client linking",
+            default=None,
+            help="Remote authentication mode: 256-bit secret-url (default) or optional OAuth 2.1",
         )
+        if name == "serve":
+            serve.add_argument(
+                "--local-only",
+                action="store_true",
+                help="Run only the local Gemini CLI channel (/mcp/local) without exposing remote MCP",
+            )
         serve.add_argument(
             "--approval-wait",
             type=float,
@@ -484,6 +545,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     directory = state_dir()
     os.umask(0o077)
+    maybe_migrate_legacy_state(directory)
     try:
         if args.command == "projects":
             print(json.dumps(config(directory), indent=2, ensure_ascii=False))

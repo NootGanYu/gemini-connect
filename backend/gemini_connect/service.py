@@ -1,7 +1,8 @@
-"""Authenticated MCP over loopback. Browser approval decisions use the native host."""
+"""Authenticated dual-channel MCP over loopback. Browser approval decisions use the native host."""
 import asyncio
 import contextlib
 import hmac
+import ipaddress
 import logging
 import sys
 from pathlib import Path
@@ -9,10 +10,14 @@ from urllib.parse import urlsplit
 
 import uvicorn
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
+from mcp.server.fastmcp.server import StreamableHTTPASGIApp
+from mcp.server.lowlevel.server import Server as LowLevelMCPServer
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import PlainTextResponse
+from starlette.routing import Route
 
+from .config import ensure_local_token, load_config
 from .file_cards import FILE_CARD_INSTRUCTIONS, FileCards
 from .workspace_admin import WorkspaceAdmin
 from .settings import write_json
@@ -20,8 +25,18 @@ from .command_runtime import register_commands
 from .files import add_file_tools, make_download_handler, make_upload_handler
 from .git_tools import add_git_tools
 from .local_runtime import reap_dead_dirs
-from .owner_auth import OwnerAuth, SCOPE, ensure_secret_url_token, secret_connection_id
-from .permission_engine import Permissions, ProtectedMCP, secret_url_subject
+from .owner_auth import (
+    LOCAL_CONNECTION_ID,
+    LOCAL_CONNECTION_LABEL,
+    LOCAL_MCP_PATH,
+    REMOTE_SECRET_CONNECTION_ID,
+    REMOTE_SECRET_CONNECTION_LABEL,
+    OwnerAuth,
+    SCOPE,
+    ensure_secret_url_token,
+    legacy_secret_connection_id,
+)
+from .permission_engine import Permissions, ProtectedMCP, request_channel, secret_url_subject
 from .plugins import PluginContext
 from .power_tools import add_power_tools
 from .project_edit import add_edit_tools
@@ -37,11 +52,29 @@ _WINDOWS_SCREENSHOT_INSTRUCTIONS = (
     "Do not copy the file into the project. Do not infer image content from metadata. "
 )
 
+_PROXY_FORWARD_HEADERS = frozenset(
+    {b"x-forwarded-for", b"forwarded", b"cf-connecting-ip", b"true-client-ip", b"x-real-ip"}
+)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
-def server_instructions(platform: str | None = None) -> str:
-    """按运行平台拼接全局 MCP 指令，仅在 Windows 下附带窗口截图说明。"""
+
+def server_instructions(platform: str | None = None, *, include_file_cards: bool = True) -> str:
+    """按运行平台与通道拼接全局 MCP 指令，仅在 Windows 下附带窗口截图说明，本机通道不注入 GC_FILES_V1。"""
     target_platform = sys.platform if platform is None else platform
     windows_hint = _WINDOWS_SCREENSHOT_INSTRUCTIONS if target_platform == "win32" else ""
+    if include_file_cards:
+        file_reference_guidance = (
+            "When a tool result does NOT contain a top-level `file_cards` list, include full local paths "
+            "in inline backticks (例如 `/path/to/file` 或 `D:\\path\\to\\file`) rather than `file://` links so the user can "
+            "reveal them in their file manager with one click.\n\n"
+            f"{FILE_CARD_INSTRUCTIONS}\n\n"
+        )
+    else:
+        file_reference_guidance = (
+            "When referencing, editing, or creating local files or directories, include their full local path "
+            "in inline backticks (例如 `/path/to/file` 或 `D:\\path\\to\\file`) rather than `file://` links so the user can "
+            "inspect or reveal them in their file manager.\n\n"
+        )
     return (
         "Gemini Connect connects this assistant to the user's local project directories, local source code, "
         "local files, local Git repositories, and owner-approved local commands on their computer "
@@ -59,10 +92,7 @@ def server_instructions(platform: str | None = None) -> str:
         "If a call returns `status=\"pending\"`, ask the user to confirm in the local Gemini Connect approval card. "
         "After the user confirms, check `approval_status` with the returned request ID. "
         f"{windows_hint}"
-        "Outside the Gemini web chat, when referencing, editing, or creating local files or directories, include their full local path "
-        "in inline backticks (例如 `/path/to/file` 或 `D:\\path\\to\\file`) rather than `file://` links so the user can "
-        "reveal them in their file manager with one click.\n\n"
-        f"{FILE_CARD_INSTRUCTIONS}\n\n"
+        f"{file_reference_guidance}"
         "仅在执行用户当前任务需要时调用本机工具。不要为了等待用户插话、维持会话或监视状态而建立长时间等待，"
         "也不要周期性轮询工具。任务完成后停止调用；用户提出新需求时再继续工作。"
         "用户插话先保存在本机，等下一次正常调用工具时随结果返回。\n\n"
@@ -72,81 +102,243 @@ def server_instructions(platform: str | None = None) -> str:
     )
 
 
-SERVER_INSTRUCTIONS = server_instructions()
+SERVER_INSTRUCTIONS = server_instructions(include_file_cards=True)
+LOCAL_SERVER_INSTRUCTIONS = server_instructions(include_file_cards=False)
 
 
-class _SecretUrlAuthMiddleware(BaseHTTPMiddleware):
-    """在 secret-url 模式下以常量时间校验路径中的 256 位密钥并绑定连接上下文。"""
+def _is_loopback_peer(client) -> bool:
+    if not client or not isinstance(client, (tuple, list)) or not client[0]:
+        return False
+    host = str(client[0]).strip().lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
-    def __init__(self, app, *, secret: str, connection_id: str):
-        super().__init__(app)
+
+def _is_loopback_host_header(raw_host: str | None) -> bool:
+    if not raw_host:
+        return False
+    try:
+        parsed = urlsplit(f"http://{raw_host.strip()}")
+    except ValueError:
+        return False
+    return (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+
+
+def _extract_bearer_token(headers: dict[bytes, bytes]) -> str | None:
+    raw = headers.get(b"authorization")
+    if not raw:
+        return None
+    try:
+        text = raw.decode("latin-1").strip()
+    except UnicodeDecodeError:
+        return None
+    parts = text.split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    return token or None
+
+
+class _DualChannelAuthMiddleware:
+    """Pure ASGI middleware separating local (/mcp/local) and remote (/mcp/<secret> or /mcp) channels."""
+
+    def __init__(
+        self,
+        app,
+        *,
+        local_token: str,
+        remote_enabled: bool,
+        auth_mode: str,
+        secret: str | None = None,
+        remote_connection_id: str | None = None,
+    ):
+        self.app = app
+        self._local_token = local_token
+        self._remote_enabled = remote_enabled
+        self._auth_mode = auth_mode
         self._secret = secret
-        self._connection_id = connection_id
-        self._prefix = "/mcp/"
+        self._remote_connection_id = remote_connection_id
 
-    async def dispatch(self, request, call_next):
-        path = request.url.path
-        if path == "/mcp" or path == "/mcp/":
-            return PlainTextResponse("Not found.", status_code=404, headers={"Cache-Control": "no-store"})
-        if path.startswith(self._prefix):
-            rest = path[len(self._prefix):]
-            if rest.endswith("/"):
-                rest = rest[:-1]
-            if "/" in rest or not hmac.compare_digest(rest, self._secret):
-                return PlainTextResponse("Not found.", status_code=404, headers={"Cache-Control": "no-store"})
-            ctx_token = secret_url_subject.set(self._connection_id)
+    async def _send_plain(self, scope, receive, send, body: str, status_code: int, headers: dict[str, str] | None = None):
+        hdrs = {"Cache-Control": "no-store", **(headers or {})}
+        response = PlainTextResponse(body, status_code=status_code, headers=hdrs)
+        await response(scope, receive, send)
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+
+        path = scope.get("path", "")
+        if path in (LOCAL_MCP_PATH, LOCAL_MCP_PATH + "/"):
+            headers = {k.lower(): v for k, v in scope.get("headers") or ()}
+            if (
+                not _is_loopback_peer(scope.get("client"))
+                or any(h in headers for h in _PROXY_FORWARD_HEADERS)
+                or not _is_loopback_host_header(headers.get(b"host", b"").decode("latin-1", errors="ignore"))
+            ):
+                return await self._send_plain(scope, receive, send, "Forbidden.", 403)
+            provided = _extract_bearer_token(headers)
+            if not provided or not hmac.compare_digest(provided, self._local_token):
+                return await self._send_plain(
+                    scope, receive, send, "Unauthorized.", 401, {"WWW-Authenticate": "Bearer"}
+                )
+            forward_scope = scope
+            if path.endswith("/"):
+                forward_scope = dict(scope)
+                forward_scope["path"] = LOCAL_MCP_PATH
+                if "raw_path" in forward_scope:
+                    forward_scope["raw_path"] = LOCAL_MCP_PATH.encode("ascii")
+            ch_token = request_channel.set("local")
+            subj_token = secret_url_subject.set(LOCAL_CONNECTION_ID)
             try:
-                return await call_next(request)
+                return await self.app(forward_scope, receive, send)
             finally:
-                secret_url_subject.reset(ctx_token)
-        return await call_next(request)
+                secret_url_subject.reset(subj_token)
+                request_channel.reset(ch_token)
+
+        if not self._remote_enabled:
+            if path == "/mcp" or path.startswith("/mcp/"):
+                return await self._send_plain(scope, receive, send, "Not found.", 404)
+            return await self.app(scope, receive, send)
+
+        if self._auth_mode == "secret-url" and self._secret and self._remote_connection_id:
+            if path == "/mcp" or path == "/mcp/":
+                return await self._send_plain(scope, receive, send, "Not found.", 404)
+            if path.startswith("/mcp/"):
+                rest = path[len("/mcp/"):]
+                had_slash = rest.endswith("/")
+                if had_slash:
+                    rest = rest[:-1]
+                if "/" in rest or not hmac.compare_digest(rest, self._secret):
+                    return await self._send_plain(scope, receive, send, "Not found.", 404)
+                forward_scope = scope
+                if had_slash:
+                    canonical = f"/mcp/{self._secret}"
+                    forward_scope = dict(scope)
+                    forward_scope["path"] = canonical
+                    if "raw_path" in forward_scope:
+                        forward_scope["raw_path"] = canonical.encode("ascii")
+                ch_token = request_channel.set("remote")
+                subj_token = secret_url_subject.set(self._remote_connection_id)
+                try:
+                    return await self.app(forward_scope, receive, send)
+                finally:
+                    secret_url_subject.reset(subj_token)
+                    request_channel.reset(ch_token)
+
+        return await self.app(scope, receive, send)
+
+
+def _create_local_mcp_server(mcp: ProtectedMCP, *, instructions: str) -> LowLevelMCPServer:
+    """Create a lightweight MCP server sharing tools with `mcp` but using clean local-channel instructions."""
+    local_server = LowLevelMCPServer(name=mcp.name, instructions=instructions)
+    local_server.list_tools()(mcp.list_tools)
+    local_server.call_tool(validate_input=False)(mcp.call_tool)
+    local_server.list_resources()(mcp.list_resources)
+    local_server.read_resource()(mcp.read_resource)
+    local_server.list_prompts()(mcp.list_prompts)
+    local_server.get_prompt()(mcp.get_prompt)
+    local_server.list_resource_templates()(mcp.list_resource_templates)
+    return local_server
+
+
+def _resolve_remote_enabled(state: Path, origin: str | None, auth_mode: str | None, secret_token: str | None, explicit: bool | None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    if (state / "config.json").is_file() and auth_mode is None and secret_token is None:
+        return bool(load_config(state)["remote_enabled"])
+    if auth_mode is not None or secret_token is not None:
+        return True
+    return bool(origin and origin.startswith("https://"))
 
 
 def build_app(
-    state, port, origin, *, power=False, plugins=None, nonce, auth_mode="oauth", secret_token=None,
+    state,
+    port,
+    origin=None,
+    *,
+    power=False,
+    plugins=None,
+    nonce,
+    auth_mode=None,
+    secret_token=None,
     approval_wait=None,
+    remote_enabled=None,
+    local_token=None,
+    local_cli_approval=None,
+    web_file_cards=None,
+    clock=None,
+    heartbeat_ttl=60.0,
 ):
-    if auth_mode not in ("oauth", "secret-url"):
-        raise ValueError(f"Unsupported auth_mode: {auth_mode!r}")
+    state = Path(state)
+    cfg = load_config(state)
+    effective_remote = _resolve_remote_enabled(state, origin, auth_mode, secret_token, remote_enabled)
+    effective_auth_mode = auth_mode if auth_mode is not None else cfg["remote_auth"]
+    if effective_auth_mode not in ("oauth", "secret-url"):
+        raise ValueError(f"Unsupported auth_mode: {effective_auth_mode!r}")
+    effective_origin = origin.rstrip("/") if origin else f"http://127.0.0.1:{port}"
+    active_local_token = local_token or ensure_local_token(state)
+
     root = None if sys.platform == "win32" else Path("/")
     projects = Projects(state / "projects.json", root, state)
-    secret_cid = None
     active_secret = None
-    instructions = server_instructions()
-    if auth_mode == "secret-url":
+    remote_cid = None
+    remote_mcp_path = ""
+    remote_instructions = server_instructions(include_file_cards=True)
+    local_instructions = server_instructions(include_file_cards=False)
+
+    if effective_remote and effective_auth_mode == "secret-url":
         active_secret = secret_token or ensure_secret_url_token(state)
-        secret_cid = secret_connection_id(active_secret)
+        remote_cid = REMOTE_SECRET_CONNECTION_ID
+        remote_mcp_path = f"/mcp/{active_secret}"
+        extra_connections = {
+            remote_cid: REMOTE_SECRET_CONNECTION_LABEL,
+            LOCAL_CONNECTION_ID: LOCAL_CONNECTION_LABEL,
+        }
         auth = OwnerAuth(
             state / "owner.sqlite3",
-            origin,
+            effective_origin,
             "registered project permissions",
-            extra_connections={secret_cid: f"Gemini 客户端 · {secret_cid[-8:]}"},
+            extra_connections=extra_connections,
             refresh_links=False,
         )
         mcp = ProtectedMCP(
             "Gemini Connect",
-            instructions=instructions,
+            instructions=remote_instructions,
             stateless_http=True,
             json_response=True,
-            streamable_http_path=f"/mcp/{active_secret}",
+            streamable_http_path=remote_mcp_path,
             transport_security=TransportSecuritySettings(
-                allowed_hosts=[urlsplit(origin).netloc, f"127.0.0.1:{port}"],
-                allowed_origins=[origin, "https://gemini.google.com"],
+                allowed_hosts=[urlsplit(effective_origin).netloc, f"127.0.0.1:{port}"],
+                allowed_origins=[effective_origin, "https://gemini.google.com"],
             ),
         )
-    else:
-        auth = OwnerAuth(state / "owner.sqlite3", origin, "registered project permissions")
+    elif effective_remote and effective_auth_mode == "oauth":
+        remote_mcp_path = "/mcp"
+        auth = OwnerAuth(
+            state / "owner.sqlite3",
+            effective_origin,
+            "registered project permissions",
+            extra_connections={LOCAL_CONNECTION_ID: LOCAL_CONNECTION_LABEL},
+            refresh_links=True,
+        )
         mcp = ProtectedMCP(
             "Gemini Connect",
-            instructions=instructions,
+            instructions=remote_instructions,
             stateless_http=True,
             json_response=True,
             auth_server_provider=auth,
             auth=AuthSettings(
-                issuer_url=origin,
-                resource_server_url=origin + "/mcp",
+                issuer_url=effective_origin,
+                resource_server_url=effective_origin + "/mcp",
                 client_registration_options=ClientRegistrationOptions(
-                    enabled=True, valid_scopes=[SCOPE], default_scopes=[SCOPE],
+                    enabled=True,
+                    valid_scopes=[SCOPE],
+                    default_scopes=[SCOPE],
                     client_secret_expiry_seconds=365 * 86400,
                 ),
                 revocation_options=RevocationOptions(enabled=True),
@@ -154,11 +346,33 @@ def build_app(
                 validate_token_resource=True,
             ),
             transport_security=TransportSecuritySettings(
-                allowed_hosts=[urlsplit(origin).netloc, f"127.0.0.1:{port}"],
-                allowed_origins=[origin, "https://gemini.google.com"],
+                allowed_hosts=[urlsplit(effective_origin).netloc, f"127.0.0.1:{port}"],
+                allowed_origins=[effective_origin, "https://gemini.google.com"],
             ),
         )
-    add_file_tools(mcp, root, state, origin, auth.create_upload_ticket, auth.create_download_ticket, projects=projects)
+    else:
+        auth = OwnerAuth(
+            state / "owner.sqlite3",
+            effective_origin,
+            "registered project permissions",
+            extra_connections={LOCAL_CONNECTION_ID: LOCAL_CONNECTION_LABEL},
+            refresh_links=False,
+        )
+        mcp = ProtectedMCP(
+            "Gemini Connect",
+            instructions=remote_instructions,
+            stateless_http=True,
+            json_response=True,
+            streamable_http_path="/__disabled_remote_mcp__",
+            transport_security=TransportSecuritySettings(
+                allowed_hosts=[f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"],
+                allowed_origins=[f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"http://[::1]:{port}"],
+            ),
+        )
+
+    add_file_tools(
+        mcp, root, state, effective_origin, auth.create_upload_ticket, auth.create_download_ticket, projects=projects
+    )
     add_edit_tools(mcp, projects)
     add_search(mcp, projects)
     add_trash(mcp, projects)
@@ -172,15 +386,54 @@ def build_app(
         register_window_screenshot(extensions)
     extensions.capabilities["command"] = True
     extensions.load(plugins)
+
+    local_channel_meta = {
+        "enabled": True,
+        "path": LOCAL_MCP_PATH,
+        "url": f"http://127.0.0.1:{port}{LOCAL_MCP_PATH}",
+        "connectionId": LOCAL_CONNECTION_ID,
+        "approvalMode": local_cli_approval if local_cli_approval is not None else cfg["local_cli_approval"],
+    }
+    catalog_meta = {
+        "remoteEnabled": effective_remote,
+        "authMode": effective_auth_mode,
+        "mcpPath": remote_mcp_path,
+        "localChannel": local_channel_meta,
+        "webFileCards": web_file_cards if web_file_cards is not None else cfg["web_file_cards"],
+    }
     permissions = Permissions(
-        mcp, projects, auth, state / "control.sqlite3", extensions, approval_wait=approval_wait
+        mcp,
+        projects,
+        auth,
+        state / "control.sqlite3",
+        extensions,
+        approval_wait=approval_wait,
+        local_cli_approval=local_cli_approval,
+        catalog_meta=catalog_meta,
     )
-    permissions.file_cards = FileCards(permissions.store, origin)
+    if effective_remote and effective_auth_mode == "secret-url" and active_secret:
+        permissions.store.migrate_legacy_secret_policies(
+            REMOTE_SECRET_CONNECTION_ID,
+            preferred_cid=legacy_secret_connection_id(active_secret),
+            oauth_cids=auth.oauth_subjects(),
+        )
+    def _web_file_cards_mode() -> str:
+        if web_file_cards is not None:
+            return web_file_cards
+        return load_config(state)["web_file_cards"]
+
+    permissions.file_cards = FileCards(
+        permissions.store,
+        effective_origin,
+        mode_provider=_web_file_cards_mode,
+        clock=clock,
+        heartbeat_ttl=heartbeat_ttl,
+    )
     if power:
         if not sys.platform.startswith("linux"):
             raise ValueError("Power control requires Linux logind.")
         add_power_tools(mcp, grant=permissions.power_grant)
-    if auth_mode == "oauth":
+    if effective_remote and effective_auth_mode == "oauth":
         mcp.custom_route("/owner/{ticket}", methods=["GET"])(auth.owner_page)
     mcp.custom_route("/upload/{ticket}", methods=["PUT", "POST"])(
         make_upload_handler(auth.consume_upload_ticket, get_path=projects.guard, authorize=permissions.verify_ticket)
@@ -196,17 +449,46 @@ def build_app(
             return PlainTextResponse("ready\n", headers={"Cache-Control": "no-store"})
         return PlainTextResponse("ready\n", headers={
             "Cache-Control": "no-store", "X-Gemini-Connect-Enforcement": "v1",
-            "X-Gemini-Connect-Catalog": origin,
+            "X-Gemini-Connect-Catalog": effective_origin,
         })
 
     app = mcp.streamable_http_app()
-    if auth_mode == "secret-url" and active_secret and secret_cid:
-        app.add_middleware(_SecretUrlAuthMiddleware, secret=active_secret, connection_id=secret_cid)
+    if not effective_remote:
+        app.router.routes[:] = [
+            route for route in app.router.routes if getattr(route, "path", None) != "/__disabled_remote_mcp__"
+        ]
+
+    local_mcp_server = _create_local_mcp_server(mcp, instructions=local_instructions)
+    local_session_manager = StreamableHTTPSessionManager(
+        app=local_mcp_server,
+        json_response=True,
+        stateless=True,
+        security_settings=TransportSecuritySettings(
+            allowed_hosts=[f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"],
+            allowed_origins=[f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"http://[::1]:{port}"],
+        ),
+    )
+    app.router.routes.append(Route(LOCAL_MCP_PATH, endpoint=StreamableHTTPASGIApp(local_session_manager)))
+
+    app.add_middleware(
+        _DualChannelAuthMiddleware,
+        local_token=active_local_token,
+        remote_enabled=effective_remote,
+        auth_mode=effective_auth_mode,
+        secret=active_secret,
+        remote_connection_id=remote_cid,
+    )
     permissions.attach(app)
     original_lifespan = app.router.lifespan_context
 
-    admin = WorkspaceAdmin(projects, permissions.store, origin, state / "projects.json", write_json,
-                           file_cards=permissions.file_cards)
+    admin = WorkspaceAdmin(
+        projects,
+        permissions.store,
+        effective_origin,
+        state / "projects.json",
+        write_json,
+        file_cards=permissions.file_cards,
+    )
 
     async def cleanup():
         while True:
@@ -219,7 +501,7 @@ def build_app(
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
-        async with original_lifespan(app) as value, admin.listen():
+        async with original_lifespan(app) as value, local_session_manager.run(), admin.listen():
             cleanup_task = asyncio.create_task(cleanup())
             try:
                 yield value
@@ -239,13 +521,36 @@ def build_app(
 
 
 def server(
-    state, port, origin, *, power=False, plugins=None, nonce, auth_mode="oauth", secret_token=None,
+    state,
+    port,
+    origin=None,
+    *,
+    power=False,
+    plugins=None,
+    nonce,
+    auth_mode=None,
+    secret_token=None,
     approval_wait=None,
+    remote_enabled=None,
+    local_token=None,
+    local_cli_approval=None,
+    web_file_cards=None,
 ):
-    reap_dead_dirs(state / ".runs")
+    reap_dead_dirs(Path(state) / ".runs")
     app = build_app(
-        state, port, origin, power=power, plugins=plugins, nonce=nonce,
-        auth_mode=auth_mode, secret_token=secret_token, approval_wait=approval_wait,
+        state,
+        port,
+        origin,
+        power=power,
+        plugins=plugins,
+        nonce=nonce,
+        auth_mode=auth_mode,
+        secret_token=secret_token,
+        approval_wait=approval_wait,
+        remote_enabled=remote_enabled,
+        local_token=local_token,
+        local_cli_approval=local_cli_approval,
+        web_file_cards=web_file_cards,
     )
     return uvicorn.Server(uvicorn.Config(
         app, host="127.0.0.1", port=port, access_log=False,

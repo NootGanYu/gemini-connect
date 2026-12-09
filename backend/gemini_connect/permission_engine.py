@@ -13,15 +13,18 @@ from mcp import types
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 
+from .config import load_config
 from .control_store import Problem, Store
 from .files import before_publish, path_bindings
 from .i18n import t
+from .owner_auth import LOCAL_CONNECTION_ID, LOCAL_MCP_PATH
 from .permission_scope import Resolver, Scope, file_stamp, preview
 
 active_call = contextvars.ContextVar("bridge_authorized_call")
 logger = logging.getLogger(__name__)
 executing_job = contextvars.ContextVar("bridge_executing_job", default=None)
 secret_url_subject = contextvars.ContextVar("bridge_secret_url_subject", default=None)
+request_channel = contextvars.ContextVar("bridge_request_channel", default="remote")
 _ACTIVE_APPROVAL_STATES = ("pending", "approved", "running")
 _MAX_APPROVAL_WAIT_SECONDS = 45.0
 
@@ -71,8 +74,11 @@ class ProtectedMCP(FastMCP):
         return tools
 
     async def call_tool(self, name, arguments):
-        token = get_access_token()
-        subject = token.subject if token else secret_url_subject.get()
+        if request_channel.get() == "local":
+            subject = LOCAL_CONNECTION_ID
+        else:
+            token = get_access_token()
+            subject = token.subject if token else secret_url_subject.get()
         if not subject:
             permissions = getattr(self, "permissions", None)
             directory = permissions.store.directory if permissions is not None else None
@@ -86,9 +92,21 @@ class ProtectedMCP(FastMCP):
 
 
 class Permissions:
-    def __init__(self, mcp, projects, auth, path, plugins, *, approval_wait: float | None = None):
+    def __init__(
+        self,
+        mcp,
+        projects,
+        auth,
+        path,
+        plugins,
+        *,
+        approval_wait: float | None = None,
+        local_cli_approval: str | None = None,
+        catalog_meta: dict | None = None,
+    ):
         self.mcp, self.projects, self.auth = mcp, projects, auth
         self.approval_wait = approval_wait
+        self._local_cli_approval = local_cli_approval
         self.instance = auth.issuer
         self.store = Store(path, note_instance=self.instance)
         self.plugins = plugins
@@ -99,7 +117,13 @@ class Permissions:
         self.background_jobs = set()
         self.links = None
         self.sync_links()
-        self.store.register_catalog(self.instance, dict(projects.config, plugins=plugins.metadata, capabilities=plugins.capabilities), self.links)
+        catalog_payload = dict(
+            projects.config,
+            plugins=plugins.metadata,
+            capabilities=plugins.capabilities,
+            **(catalog_meta or {}),
+        )
+        self.store.register_catalog(self.instance, catalog_payload, self.links)
 
         @mcp.tool(annotations=types.ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
         def approval_status(id: str) -> dict:
@@ -117,6 +141,14 @@ class Permissions:
 
     def _text(self, key):
         return t(key, directory=self.store.directory)
+
+    def local_cli_approval_mode(self) -> str:
+        if self._local_cli_approval is not None:
+            return self._local_cli_approval
+        return load_config(self.store.directory)["local_cli_approval"]
+
+    def _is_delegated_local_cli(self, cid: str) -> bool:
+        return cid == LOCAL_CONNECTION_ID and self.local_cli_approval_mode() == "delegate_cli"
 
     def sync_links(self):
         links = self.auth.connections()
@@ -137,7 +169,7 @@ class Permissions:
                 return False
             with self.store.tx() as db:
                 current, policy = self.store.policy(db, cid, scope.project)
-            return revision == current and scope.mode(policy) != "deny"
+            return revision == current and (self._is_delegated_local_cli(cid) or scope.mode(policy) != "deny")
 
         return (cid, scope.project), still_allowed
 
@@ -170,7 +202,10 @@ class Permissions:
             path.resolve() != path
             or file_stamp(path) != b["stamp"]
             or revision != b["revision"]
-            or Scope(b["project"], b["rights"], [], "").mode(policy) == "deny"
+            or (
+                not self._is_delegated_local_cli(b["cid"])
+                and Scope(b["project"], b["rights"], [], "").mode(policy) == "deny"
+            )
         ):
             raise PermissionError(self._text("permission.transfer_target_or_grant_changed"))
 
@@ -257,7 +292,7 @@ class Permissions:
             raise
         with self.store.tx() as db:
             revision, policy = self.store.policy(db, cid, scope.project)
-            mode = scope.mode(policy)
+            mode = "allow" if self._is_delegated_local_cli(cid) else scope.mode(policy)
             if mode == "deny":
                 summary = self._activity_summary(name, a, scope, lang=lang)
                 self.store.event(db, None, cid, scope.project, name, "denied", summary)
@@ -441,7 +476,7 @@ class Permissions:
             raise PermissionError(self._text("permission.operation_target_changed"))
         with self.store.tx() as db:
             rev, policy = self.store.policy(db, cid, scope.project)
-            if rev != revision or scope.mode(policy) == "deny":
+            if rev != revision or (not self._is_delegated_local_cli(cid) and scope.mode(policy) == "deny"):
                 raise PermissionError(self._text("permission.project_permissions_changed"))
             if interrupted := self.owner_interruption(db, cid, tool, scope, deferred=approval_id is not None):
                 return interrupted
@@ -498,18 +533,22 @@ class Permissions:
             before_publish.reset(publish_token)
             active_call.reset(context)
         if name == "file_access_scope":
-            with self.store.tx() as db:
-                raw["registered_projects"] = [
-                    p
-                    for p in self.projects.config["projects"]
-                    if self.store.policy(db, cid, p)[1].get("read", "deny") != "deny"
-                ]
+            if self._is_delegated_local_cli(cid):
+                raw["registered_projects"] = list(self.projects.config["projects"])
+            else:
+                with self.store.tx() as db:
+                    raw["registered_projects"] = [
+                        p
+                        for p in self.projects.config["projects"]
+                        if self.store.policy(db, cid, p)[1].get("read", "deny") != "deny"
+                    ]
         if name == "run_task":
             self.remember_handle(raw["job_id"], "task", cid, scope)
         if plugin_tool and plugin_tool.on_result:
             plugin_tool.on_result(self, cid, name, scope, raw)
         if file_cards := getattr(self, "file_cards", None):
-            file_cards.publish(name, raw)
+            channel = "local" if (cid == LOCAL_CONNECTION_ID or request_channel.get() == "local") else "remote"
+            file_cards.publish(name, raw, channel=channel)
         converted = tool.fn_metadata.convert_result(raw)
         if isinstance(converted, types.CallToolResult):
             result = converted
@@ -662,6 +701,7 @@ class Permissions:
     def attach(self, app):
         if cancellation := getattr(self.mcp, "command_cancellation", None):
             cancellation.install(app, self.mcp.settings.streamable_http_path)
+            cancellation.install(app, LOCAL_MCP_PATH)
         original = app.router.lifespan_context
 
         @contextlib.asynccontextmanager

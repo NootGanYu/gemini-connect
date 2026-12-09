@@ -16,6 +16,11 @@ from starlette.responses import HTMLResponse, RedirectResponse
 
 
 SCOPE = "mcp"
+LOCAL_MCP_PATH = "/mcp/local"
+LOCAL_CONNECTION_ID = "local-cli"
+LOCAL_CONNECTION_LABEL = "Gemini CLI (local)"
+REMOTE_SECRET_CONNECTION_ID = "remote-secret"
+REMOTE_SECRET_CONNECTION_LABEL = "Gemini 客户端 · secret-url"
 TICKET = re.compile(r"(?:[A-Za-z0-9_-]{32}|[0-9a-f]{48})")
 TRANSFER_TICKET = re.compile(r"[A-Za-z0-9_-]{32,128}")
 PROTECTED_CALLBACKS = {
@@ -37,9 +42,14 @@ def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def secret_connection_id(secret: str) -> str:
-    """为 256 位私密网址模式派生稳定的本地连接 ID。"""
+def legacy_secret_connection_id(secret: str) -> str:
+    """历史版本按 256 位私密网址密钥哈希派生的连接 ID（仅用于迁移归并）。"""
     return "link-" + digest("secret-url/" + secret)[:32]
+
+
+def secret_connection_id(secret: str = "") -> str:
+    """远程 secret-url 通道的稳定逻辑连接 ID，轮换访问密钥后保持不变。"""
+    return REMOTE_SECRET_CONNECTION_ID
 
 
 def ensure_secret_url_token(directory, *, rotate: bool = False, custom_token: str | None = None) -> str:
@@ -230,6 +240,14 @@ class OwnerAuth:
     def connection_id(self, refresh_key):
         # Each owner-approved link has its own refresh grant, including multiple links of one OAuth client.
         return "link-" + digest(self.issuer + "/" + refresh_key)[:32]
+
+    def oauth_subjects(self) -> set[str]:
+        """Return all connection IDs ever issued for OAuth refresh/access tokens."""
+        with self.tx() as db:
+            rows = db.execute(
+                "SELECT DISTINCT json_extract(data,'$.subject') FROM records WHERE kind IN ('refresh','access')"
+            ).fetchall()
+        return {row[0] for row in rows if isinstance(row[0], str) and row[0]}
 
     def connections(self):
         result = dict(self.extra_connections)

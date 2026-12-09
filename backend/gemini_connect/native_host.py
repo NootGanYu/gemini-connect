@@ -7,8 +7,10 @@ import struct
 import sys
 
 from . import __version__
+from .config import load_config
 from .control_store import Problem, Store
 from .i18n import save_ui_lang_pref, t, ui_language_payload
+from .owner_auth import LOCAL_CONNECTION_ID, LOCAL_MCP_PATH
 from .settings import read_json, state_dir
 
 from .workspace_admin import WorkspaceError, native_add, native_remove, native_workspace_request
@@ -29,8 +31,48 @@ def health(directory):
         if (reply.status == 200 and reply.read(16) == b"ready\n"
             and reply.getheader("X-Gemini-Connect-Enforcement") == "v1"
             and reply.getheader("X-Gemini-Connect-Catalog") == runtime["origin"]):
-            return runtime["origin"], {"port": runtime["port"], "version": __version__,
-                                       "origin": runtime["origin"]}
+            cfg = load_config(directory)
+            mcp_path = runtime.get("mcpPath")
+            remote_enabled = runtime.get("remoteEnabled")
+            if remote_enabled is None:
+                remote_enabled = bool(mcp_path) or bool(runtime.get("authMode")) or runtime["origin"].startswith("https://")
+            auth_mode = runtime.get("authMode")
+            if auth_mode is None:
+                auth_mode = "oauth" if mcp_path in (None, "/mcp") else "secret-url"
+            if mcp_path is None:
+                mcp_path = "/mcp" if remote_enabled else ""
+            raw_local = runtime.get("localChannel")
+            if isinstance(raw_local, dict):
+                local_channel = {
+                    "enabled": bool(raw_local.get("enabled", True)),
+                    "path": raw_local.get("path") or LOCAL_MCP_PATH,
+                    "url": raw_local.get("url") or f"http://127.0.0.1:{runtime['port']}{LOCAL_MCP_PATH}",
+                    "connectionId": raw_local.get("connectionId") or LOCAL_CONNECTION_ID,
+                    "approvalMode": cfg["local_cli_approval"],
+                }
+            else:
+                local_channel = {
+                    "enabled": True,
+                    "path": LOCAL_MCP_PATH,
+                    "url": f"http://127.0.0.1:{runtime['port']}{LOCAL_MCP_PATH}",
+                    "connectionId": LOCAL_CONNECTION_ID,
+                    "approvalMode": cfg["local_cli_approval"],
+                }
+            web_file_cards = cfg["web_file_cards"] if (directory / "config.json").is_file() else (
+                runtime.get("webFileCards") or cfg["web_file_cards"]
+            )
+            endpoint = f"{runtime['origin']}{mcp_path}" if (remote_enabled and runtime["origin"] and mcp_path) else ""
+            return runtime["origin"], {
+                "port": runtime["port"],
+                "version": __version__,
+                "origin": runtime["origin"],
+                "remoteEnabled": bool(remote_enabled),
+                "authMode": auth_mode,
+                "mcpPath": mcp_path,
+                "mcpEndpoint": endpoint,
+                "localChannel": local_channel,
+                "webFileCards": web_file_cards,
+            }
     except (OSError, http.client.HTTPException):
         pass
     finally:
@@ -41,10 +83,13 @@ def health(directory):
 def dashboard(directory, store, instance, service):
     projects, registry, plugins = [], "ready", []
     capabilities = {}
+    catalog_data = {}
     try:
         data = (
             store.catalog(instance) if store else read_json(directory / "projects.json", {"projects": {}, "default": None})
         )
+        if isinstance(data, dict):
+            catalog_data = data
         capabilities = dict(data.get("capabilities", {}), workspaceAdd=bool(data.get("workspaceEndpoint")),
                             workspaceRemove=bool(data.get("workspaceEndpoint")),
                             pathReveal=bool(data.get("revealSupported")) and desktop_available(),
@@ -69,8 +114,72 @@ def dashboard(directory, store, instance, service):
         for row in summary["policies"]:
             row["policy"].setdefault("command", "ask")
             row["policy"].setdefault("commandAllowPrefixes", [])
+    cfg = load_config(directory)
+    has_config_file = (directory / "config.json").is_file()
+    remote_enabled = (
+        service["remoteEnabled"]
+        if "remoteEnabled" in service
+        else catalog_data["remoteEnabled"]
+        if "remoteEnabled" in catalog_data
+        else bool(cfg["remote_enabled"])
+    )
+    auth_mode = (
+        service.get("authMode")
+        or catalog_data.get("authMode")
+        or cfg["remote_auth"]
+    )
+    if "mcpPath" in service:
+        mcp_path = service["mcpPath"]
+    elif "mcpPath" in catalog_data:
+        mcp_path = catalog_data["mcpPath"]
+    else:
+        mcp_path = ""
+    origin = service.get("origin") or (instance if instance else "")
+    mcp_endpoint = (
+        service.get("mcpEndpoint")
+        if "mcpEndpoint" in service
+        else (f"{origin}{mcp_path}" if (instance and remote_enabled and origin and mcp_path) else "")
+    )
+    web_file_cards = (
+        cfg["web_file_cards"]
+        if has_config_file
+        else (service.get("webFileCards") or catalog_data.get("webFileCards") or cfg["web_file_cards"])
+    )
+    raw_local = service.get("localChannel") or catalog_data.get("localChannel")
+    if instance and isinstance(raw_local, dict):
+        local_channel = {
+            "enabled": bool(raw_local.get("enabled", True)),
+            "path": raw_local.get("path") or LOCAL_MCP_PATH,
+            "url": raw_local.get("url") or "",
+            "connectionId": raw_local.get("connectionId") or LOCAL_CONNECTION_ID,
+            "approvalMode": cfg["local_cli_approval"] if has_config_file else (
+                raw_local.get("approvalMode") or cfg["local_cli_approval"]
+            ),
+        }
+    else:
+        local_channel = {
+            "enabled": bool(instance),
+            "path": LOCAL_MCP_PATH,
+            "url": f"http://127.0.0.1:{service['port']}{LOCAL_MCP_PATH}" if (instance and service.get("port")) else "",
+            "connectionId": LOCAL_CONNECTION_ID,
+            "approvalMode": cfg["local_cli_approval"],
+        }
+    service_payload = {"state": "ready" if instance else "offline", **service}
+    if instance:
+        service_payload.setdefault("remoteEnabled", bool(remote_enabled))
+        service_payload.setdefault("authMode", auth_mode)
+        service_payload.setdefault("mcpPath", mcp_path)
+        service_payload.setdefault("mcpEndpoint", mcp_endpoint)
+        service_payload.setdefault("localChannel", local_channel)
+        service_payload.setdefault("webFileCards", web_file_cards)
     return {
-        "service": {"state": "ready" if instance else "offline", **service},
+        "service": service_payload,
+        "remoteEnabled": bool(remote_enabled),
+        "authMode": auth_mode,
+        "mcpPath": mcp_path,
+        "mcpEndpoint": mcp_endpoint,
+        "localChannel": local_channel,
+        "webFileCards": web_file_cards,
         "projects": projects,
         "registry": registry,
         "enforcement": "active" if store else "not_installed",
@@ -95,6 +204,7 @@ def dispatch(request, directory=None):
             "path.reveal": {"path"},
             "fileCards.resolve": {"fileRef"},
             "fileCards.reveal": {"fileRef"},
+            "extension.heartbeat": set(),
             "policy.save": {"projectId", "policy", "revision"},
             "approvals.list": set(),
             "approvals.decide": {"id", "decision"},
@@ -139,6 +249,9 @@ def dispatch(request, directory=None):
             if not isinstance(request["id"], str):
                 return error("invalid_request", t("native.note_id", directory=directory))
             data = {"note": store.cancel_note(request["id"])}
+        elif op == "extension.heartbeat":
+            catalog = store.catalog(instance)
+            data = native_workspace_request(catalog, {"op": "extension.heartbeat"}, directory=directory)
         elif op in ("fileCards.resolve", "fileCards.reveal"):
             catalog = store.catalog(instance)
             if not catalog.get("fileCardsSupported"):

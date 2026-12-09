@@ -146,6 +146,7 @@ class TicketlessContractTests(unittest.TestCase):
                     self.assertFalse(write_res["isError"], write_res)
                     self.assertEqual((project / "out.txt").read_text(), "ok")
 
+                    await asyncio.to_thread(native, "extension.heartbeat")
                     read_res = await request("tools/call", name="read_file", arguments={"path": "readme.txt"})
                     self.assertFalse(read_res["isError"], read_res)
                     read_data = json.loads(read_res["content"][0]["text"])

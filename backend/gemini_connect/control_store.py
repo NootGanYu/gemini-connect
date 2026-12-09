@@ -1,6 +1,7 @@
 """Local owner control plane. SQLite write transactions arbitrate every approval decision."""
 
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -14,6 +15,7 @@ from .note_routing import NoteRouting, Problem, stamp
 MODES = {"allow", "ask", "deny"}
 KEYS = {"read", "write", "delete", "push", "power"}
 TTL = 600
+_LEGACY_LINK_CID = re.compile(r"^link-[0-9a-f]{32}$")
 
 
 class Store(NoteRouting):
@@ -139,6 +141,72 @@ class Store(NoteRouting):
             db.execute("DELETE FROM current_links WHERE instance=?", (instance,))
             db.executemany("INSERT OR REPLACE INTO connections VALUES (?,?)", links.items())
             db.executemany("INSERT INTO current_links VALUES (?,?)", ((instance, cid) for cid in links))
+
+    def migrate_legacy_secret_policies(
+        self,
+        target_cid: str,
+        *,
+        preferred_cid: str | None = None,
+        oauth_cids=(),
+    ) -> int:
+        """Merge legacy hashed secret-url (link-*) policies into the stable remote-secret connection ID.
+
+        Preserves existing `target_cid` policies, never touches OAuth `link-*` policies, and keeps
+        `connections` rows intact so historical activity logs remain readable.
+        """
+        oauth_set = set(oauth_cids or ())
+        migrated = 0
+        with self.tx() as db:
+            rows = db.execute(
+                "SELECT p.cid, p.project, p.revision, p.data, c.label "
+                "FROM policies p LEFT JOIN connections c ON c.id = p.cid "
+                "WHERE p.cid <> ?",
+                (target_cid,),
+            ).fetchall()
+            by_project: dict[str, list[sqlite3.Row]] = {}
+            legacy_cids: set[str] = set()
+            for row in rows:
+                cid = row["cid"]
+                label = row["label"] or ""
+                is_preferred = preferred_cid is not None and cid == preferred_cid
+                is_legacy_secret = is_preferred or (
+                    bool(_LEGACY_LINK_CID.fullmatch(cid))
+                    and cid not in oauth_set
+                    and (label.startswith("Gemini 客户端") or not label.startswith("Gemini · "))
+                )
+                if not is_legacy_secret:
+                    continue
+                legacy_cids.add(cid)
+                by_project.setdefault(row["project"], []).append(row)
+
+            for project, candidates in by_project.items():
+                existing = db.execute(
+                    "SELECT 1 FROM policies WHERE cid=? AND project=?",
+                    (target_cid, project),
+                ).fetchone()
+                if not existing:
+                    chosen = max(
+                        candidates,
+                        key=lambda r: (
+                            1 if (preferred_cid is not None and r["cid"] == preferred_cid) else 0,
+                            int(r["revision"]),
+                            r["cid"],
+                        ),
+                    )
+                    try:
+                        policy = json.loads(chosen["data"])
+                    except (ValueError, TypeError):
+                        policy = None
+                    if isinstance(policy, dict):
+                        policy["connectionId"] = target_cid
+                        db.execute(
+                            "INSERT OR REPLACE INTO policies VALUES (?,?,?,?)",
+                            (target_cid, project, max(int(chosen["revision"]), 1), json.dumps(policy)),
+                        )
+                        migrated += 1
+            for cid in legacy_cids:
+                db.execute("DELETE FROM policies WHERE cid=?", (cid,))
+        return migrated
 
     @staticmethod
     def policy(db, cid, project):
