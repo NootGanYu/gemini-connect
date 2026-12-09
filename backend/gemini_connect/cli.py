@@ -473,6 +473,151 @@ def approve(directory, ticket):
     print("Approved. Return to the browser and select Continue.")
 
 
+def _run_cli_integration(directory: Path, args) -> None:
+    from .cli_integration import gemini_cli_status, install_gemini_cli, uninstall_gemini_cli
+
+    action = args.cli_action
+    if action == "install":
+        result = install_gemini_cli(
+            directory,
+            settings_path=args.settings_path,
+            port=args.port,
+            server_name=args.server_name,
+            rotate_token=args.rotate_token,
+        )
+    elif action == "status":
+        result = gemini_cli_status(
+            directory,
+            settings_path=args.settings_path,
+            port=args.port,
+            server_name=args.server_name,
+        )
+    else:
+        result = uninstall_gemini_cli(
+            directory,
+            settings_path=args.settings_path,
+            server_name=args.server_name,
+        )
+
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return
+
+    if action == "install":
+        key = {
+            "installed": "cli_integration.installed",
+            "updated": "cli_integration.updated",
+            "unchanged": "cli_integration.unchanged",
+        }.get(result["action"], "cli_integration.installed")
+        print(
+            t(
+                key,
+                directory=directory,
+                server_name=result["server_name"],
+                endpoint=result["endpoint"],
+                settings_path=result["settings_path"],
+            )
+        )
+    elif action == "uninstall":
+        key = "cli_integration.removed" if result["removed"] else "cli_integration.not_configured"
+        print(
+            t(
+                key,
+                directory=directory,
+                server_name=result["server_name"],
+                settings_path=result["settings_path"],
+            )
+        )
+    else:
+        if result["status"] == "synced":
+            print(
+                t(
+                    "cli_integration.status_synced",
+                    directory=directory,
+                    server_name=result["server_name"],
+                    endpoint=result["endpoint"],
+                    settings_path=result["settings_path"],
+                )
+            )
+        elif result["status"] == "out_of_sync":
+            print(
+                t(
+                    "cli_integration.status_out_of_sync",
+                    directory=directory,
+                    server_name=result["server_name"],
+                    endpoint=result["endpoint"],
+                    settings_path=result["settings_path"],
+                    reasons=", ".join(result.get("reasons") or []),
+                )
+            )
+        else:
+            print(
+                t(
+                    "cli_integration.not_configured",
+                    directory=directory,
+                    server_name=result["server_name"],
+                    settings_path=result["settings_path"],
+                )
+            )
+
+
+def _run_autostart(directory: Path, args, parser) -> None:
+    from .autostart import autostart_status, install_autostart, uninstall_autostart
+
+    action = args.autostart_action
+    if action == "install":
+        result = install_autostart(directory, label=args.label, port=args.port)
+    elif action == "status":
+        result = autostart_status(directory, label=args.label, port=args.port)
+    else:
+        result = uninstall_autostart(directory, label=args.label)
+
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    elif not result["supported"]:
+        print(result["message"])
+        if result.get("docs_hint"):
+            print(result["docs_hint"])
+    elif action == "install":
+        print(
+            t(
+                "autostart.installed",
+                directory=directory,
+                label=result["label"],
+                plist_path=result["plist_path"],
+            )
+        )
+    elif action == "uninstall":
+        key = "autostart.removed" if result["removed"] else "autostart.not_installed"
+        print(
+            t(
+                key,
+                directory=directory,
+                label=result["label"],
+                plist_path=result["plist_path"],
+            )
+        )
+    else:
+        key = {
+            "active": "autostart.status_active",
+            "installed_not_loaded": "autostart.status_installed_not_loaded",
+            "out_of_sync": "autostart.status_out_of_sync",
+            "corrupted": "autostart.status_corrupted",
+            "not_installed": "autostart.not_installed",
+        }.get(result["status"], "autostart.not_installed")
+        print(
+            t(
+                key,
+                directory=directory,
+                label=result["label"],
+                plist_path=result["plist_path"],
+            )
+        )
+
+    if action == "install" and not result["supported"]:
+        parser.exit(1)
+
+
 def terminate(_signal, _frame):
     # Uvicorn re-delivers handled signals after ASGI shutdown. Unwind the
     # outer lock, runtime metadata and tunnel cleanup on SIGTERM too.
@@ -495,6 +640,36 @@ def main(argv=None):
     commands.add_parser("approve", help="Approve the OAuth link code shown in your browser").add_argument("code")
     install = commands.add_parser("install-host", help="Register the user-level browser native host")
     install.add_argument("--chrome-id", action="append", default=[], help="Chromium extension ID; repeat for multiple IDs")
+
+    cli_cmd = commands.add_parser("cli", help="Manage one-click Gemini CLI local MCP integration")
+    cli_sub = cli_cmd.add_subparsers(dest="cli_action", required=True)
+    for sub_name, sub_help in (
+        ("install", "Write or update the local channel entry in Gemini CLI settings.json"),
+        ("status", "Check whether Gemini CLI is configured and synced with the local channel"),
+        ("uninstall", "Remove the gemini-connect entry from Gemini CLI settings.json"),
+    ):
+        sub_parser = cli_sub.add_parser(sub_name, help=sub_help)
+        sub_parser.add_argument("--settings-path", type=Path, default=None, help="Path to Gemini CLI settings.json")
+        sub_parser.add_argument("--server-name", default="gemini-connect", help="MCP server name in settings.json")
+        if sub_name in ("install", "status"):
+            sub_parser.add_argument("--port", type=int, default=None, help="Override local daemon port")
+        if sub_name == "install":
+            sub_parser.add_argument("--rotate-token", action="store_true", help="Rotate the local Bearer token")
+        sub_parser.add_argument("--json", action="store_true", help="Output result as JSON")
+
+    autostart_cmd = commands.add_parser("autostart", help="Manage lightweight background daemon autostart (macOS launchd)")
+    autostart_sub = autostart_cmd.add_subparsers(dest="autostart_action", required=True)
+    for sub_name, sub_help in (
+        ("install", "Install and load background autostart for the local daemon"),
+        ("status", "Check background autostart installation and runtime status"),
+        ("uninstall", "Unload and remove background autostart"),
+    ):
+        sub_parser = autostart_sub.add_parser(sub_name, help=sub_help)
+        sub_parser.add_argument("--label", default="com.geminiconnect.daemon", help="macOS LaunchAgent label")
+        if sub_name in ("install", "status"):
+            sub_parser.add_argument("--port", type=int, default=None, help="Override local daemon port")
+        sub_parser.add_argument("--json", action="store_true", help="Output result as JSON")
+
     desktop = commands.add_parser("desktop", help="Launch the standalone desktop approval companion")
     desktop.add_argument("--no-tray", action="store_true", help="Close directly instead of minimizing to system tray")
     desktop.add_argument("--start-hidden", action="store_true", help="Start minimized in system tray")
@@ -555,6 +730,10 @@ def main(argv=None):
             from .install_host import install as register
 
             register(directory, args.chrome_id)
+        elif args.command == "cli":
+            _run_cli_integration(directory, args)
+        elif args.command == "autostart":
+            _run_autostart(directory, args, parser)
         elif args.command == "desktop":
             from .desktop_ui import run_desktop_companion
 
