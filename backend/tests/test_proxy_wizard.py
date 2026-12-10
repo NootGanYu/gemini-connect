@@ -187,6 +187,9 @@ class _FakeStdout:
     def release(self) -> None:
         self._unblock.set()
 
+    def close(self) -> None:
+        self._unblock.set()
+
 
 class _FakeProc:
     def __init__(self, chunks: list[bytes], *, returncode: int | None = None, block_stdout: bool = False):
@@ -388,7 +391,7 @@ class ReverseProxyTemplateTests(unittest.TestCase):
         self.assertIn("proxy_cache off;", rendered)
         self.assertIn("proxy_read_timeout", rendered)
         self.assertIn("proxy_send_timeout", rendered)
-        self.assertIn("proxy_set_header Host $host;", rendered)
+        self.assertIn("proxy_set_header Host $http_host;", rendered)
         self.assertIn("proxy_set_header X-Forwarded-Proto $scheme;", rendered)
         self.assertIn("proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;", rendered)
 
@@ -768,6 +771,7 @@ class InteractiveAndCliSetupTests(unittest.TestCase):
                 "https://named.example.test",
                 "y",  # enable OAuth 2.1 advanced mode
                 "y",  # probe /healthz
+                "n",  # do not launch a temporary Named Tunnel for the probe
             ])
             lines: list[str] = []
             result = run_interactive_setup(

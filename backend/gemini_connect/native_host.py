@@ -47,6 +47,7 @@ def health(directory):
                 auth_mode = "oauth" if mcp_path in (None, "/mcp") else "secret-url"
             if mcp_path is None:
                 mcp_path = "/mcp" if remote_enabled else ""
+            has_config_file = (directory / "config.json").is_file()
             raw_local = runtime.get("localChannel")
             if isinstance(raw_local, dict):
                 local_channel = {
@@ -54,7 +55,11 @@ def health(directory):
                     "path": raw_local.get("path") or LOCAL_MCP_PATH,
                     "url": raw_local.get("url") or f"http://127.0.0.1:{runtime['port']}{LOCAL_MCP_PATH}",
                     "connectionId": raw_local.get("connectionId") or LOCAL_CONNECTION_ID,
-                    "approvalMode": cfg["local_cli_approval"],
+                    "approvalMode": (
+                        cfg["local_cli_approval"]
+                        if has_config_file
+                        else (raw_local.get("approvalMode") or cfg["local_cli_approval"])
+                    ),
                 }
             else:
                 local_channel = {
@@ -64,7 +69,7 @@ def health(directory):
                     "connectionId": LOCAL_CONNECTION_ID,
                     "approvalMode": cfg["local_cli_approval"],
                 }
-            web_file_cards = cfg["web_file_cards"] if (directory / "config.json").is_file() else (
+            web_file_cards = cfg["web_file_cards"] if has_config_file else (
                 runtime.get("webFileCards") or cfg["web_file_cards"]
             )
             endpoint = f"{runtime['origin']}{mcp_path}" if (remote_enabled and runtime["origin"] and mcp_path) else ""

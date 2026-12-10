@@ -482,7 +482,7 @@ class Permissions:
                 return interrupted
             call_summary = self._call_summary(name, args, scope)
             call_id = self.store.start_tool_call(
-                db, self.instance, scope.project, name, summary=call_summary,
+                db, self.instance, scope.project, name, summary=call_summary, cid=cid,
             )
 
         token = executing_job.set((call_id, approval_id, cid))

@@ -1,6 +1,7 @@
 """Owner command line for local project registration and service startup."""
 import argparse
 import contextlib
+import errno
 import json
 import os
 import re
@@ -302,7 +303,7 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
         remote_enabled = True
     elif explicit_auth is not None or origin_arg:
         remote_enabled = True
-    elif (directory / "config.json").is_file():
+    elif (directory / "config.json").is_file() or (directory / "desktop_prefs.json").is_file():
         remote_enabled = bool(cfg["remote_enabled"])
     else:
         remote_enabled = False
@@ -327,7 +328,7 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
                 winerr = getattr(exc, "winerror", None)
                 errno_val = getattr(exc, "errno", None)
                 is_acces = winerr == 10013
-                is_inuse = winerr == 10048 or errno_val == 98
+                is_inuse = winerr == 10048 or errno_val == errno.EADDRINUSE
                 if not (is_acces or is_inuse):
                     raise
                 if stop_event is not None and stop_event.is_set():
@@ -401,7 +402,11 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
             })
             if on_ready is not None:
                 on_ready(origin, service, mcp_path, auth_mode)
-            if cloudflared:
+            # Only spawn a lifecycle watcher for tunnels this process owns. When an
+            # external tunnel is reused (desktop controller restart / secret
+            # rotation) its watcher already lives in the controller; spawning one
+            # here would leak a daemon thread per restart.
+            if cloudflared and external_tunnel is None:
                 def watch():
                     if hasattr(cloudflared, "wait"):
                         cloudflared.wait()
@@ -635,13 +640,27 @@ def _run_setup(directory: Path, args) -> None:
     from .proxy_wizard import apply_wizard_config, format_setup_summary, run_interactive_setup
 
     if args.mode is None:
-        result = run_interactive_setup(
-            directory,
-            enable_probe=args.probe,
-            local_port=args.port,
-        )
         if args.json:
+            # Keep stdout machine-readable: interactive prompts and summaries go
+            # to stderr so `gemini-connect setup --json` emits exactly one JSON doc.
+            def _stderr_input(prompt: str) -> str:
+                print(prompt, end="", file=sys.stderr, flush=True)
+                return input()
+
+            result = run_interactive_setup(
+                directory,
+                input_fn=_stderr_input,
+                output_fn=lambda line: print(line, file=sys.stderr),
+                enable_probe=args.probe,
+                local_port=args.port,
+            )
             print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            result = run_interactive_setup(
+                directory,
+                enable_probe=args.probe,
+                local_port=args.port,
+            )
         return
 
     auth_mode = args.auth or "secret-url"
@@ -652,19 +671,22 @@ def _run_setup(directory: Path, args) -> None:
     should_start_tunnel = bool(
         args.start_tunnel or (args.mode == "cloudflare_quick" and args.probe is True)
     )
-    result = apply_wizard_config(
-        directory,
-        proxy_mode=args.mode,
-        origin=args.origin or "",
-        tunnel_token=args.tunnel_token or "",
-        remote_auth=auth_mode,
-        secret_token=args.secret,
-        rotate_secret=bool(args.rotate_secret),
-        local_port=args.port,
-        template_kind=args.template,
-        probe=should_probe,
-        start_tunnel=should_start_tunnel,
-    )
+    apply_kwargs = {
+        "proxy_mode": args.mode,
+        "origin": args.origin or "",
+        "tunnel_token": args.tunnel_token or "",
+        "remote_auth": auth_mode,
+        "secret_token": args.secret,
+        "rotate_secret": bool(args.rotate_secret),
+        "template_kind": args.template,
+        "probe": should_probe,
+        "start_tunnel": should_start_tunnel,
+    }
+    # Only forward local_port when explicitly supplied, so omitting --port keeps
+    # the saved value instead of clearing it (X-02 sentinel semantics).
+    if args.port is not None:
+        apply_kwargs["local_port"] = args.port
+    result = apply_wizard_config(directory, **apply_kwargs)
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
     else:

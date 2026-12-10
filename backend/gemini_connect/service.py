@@ -182,7 +182,9 @@ class _DualChannelAuthMiddleware:
             ):
                 return await self._send_plain(scope, receive, send, "Forbidden.", 403)
             provided = _extract_bearer_token(headers)
-            if not provided or not hmac.compare_digest(provided, self._local_token):
+            if not provided or not hmac.compare_digest(
+                provided.encode("utf-8"), self._local_token.encode("utf-8")
+            ):
                 return await self._send_plain(
                     scope, receive, send, "Unauthorized.", 401, {"WWW-Authenticate": "Bearer"}
                 )
@@ -213,7 +215,9 @@ class _DualChannelAuthMiddleware:
                 had_slash = rest.endswith("/")
                 if had_slash:
                     rest = rest[:-1]
-                if "/" in rest or not hmac.compare_digest(rest, self._secret):
+                if "/" in rest or not hmac.compare_digest(
+                    rest.encode("utf-8"), self._secret.encode("utf-8")
+                ):
                     return await self._send_plain(scope, receive, send, "Not found.", 404)
                 forward_scope = scope
                 if had_slash:
@@ -249,11 +253,11 @@ def _create_local_mcp_server(mcp: ProtectedMCP, *, instructions: str) -> LowLeve
 def _resolve_remote_enabled(state: Path, origin: str | None, auth_mode: str | None, secret_token: str | None, explicit: bool | None) -> bool:
     if explicit is not None:
         return bool(explicit)
-    if (state / "config.json").is_file() and auth_mode is None and secret_token is None:
-        return bool(load_config(state)["remote_enabled"])
-    if auth_mode is not None or secret_token is not None:
+    if auth_mode is not None or secret_token is not None or (origin and origin.startswith("https://")):
         return True
-    return bool(origin and origin.startswith("https://"))
+    if (state / "config.json").is_file() or (state / "desktop_prefs.json").is_file():
+        return bool(load_config(state)["remote_enabled"])
+    return False
 
 
 def build_app(

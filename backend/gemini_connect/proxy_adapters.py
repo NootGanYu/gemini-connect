@@ -554,19 +554,28 @@ class CloudflaredTunnelAdapter(TunnelAdapter):
                 tail = b""
                 reported = False
                 stream = proc.stdout
-                if stream is not None:
-                    while True:
-                        chunk = _read_chunk(stream, 4096)
-                        if not chunk:
-                            break
-                        if not reported:
-                            tail = (tail + chunk)[-16384:]
-                            match = TRYCLOUDFLARE_URL_RE.search(tail)
-                            if match:
-                                result.put((match.group().decode("ascii"), None))
-                                reported = True
-                if not reported:
-                    result.put((None, tail[-500:].decode("utf-8", errors="replace")))
+                try:
+                    if stream is not None:
+                        while True:
+                            chunk = _read_chunk(stream, 4096)
+                            if not chunk:
+                                break
+                            if not reported:
+                                tail = (tail + chunk)[-16384:]
+                                match = TRYCLOUDFLARE_URL_RE.search(tail)
+                                if match:
+                                    result.put((match.group().decode("ascii"), None))
+                                    reported = True
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                    if not reported:
+                        result.put((None, tail[-500:].decode("utf-8", errors="replace")))
 
             threading.Thread(target=drain, daemon=True).start()
             deadline = time.monotonic() + max(0.01, float(timeout))
@@ -655,8 +664,8 @@ class CloudflaredTunnelAdapter(TunnelAdapter):
             drain_done = threading.Event()
 
             def drain() -> None:
+                stream = proc.stdout
                 try:
-                    stream = proc.stdout
                     if stream is not None:
                         while True:
                             chunk = _read_chunk(stream, 4096)
@@ -665,7 +674,14 @@ class CloudflaredTunnelAdapter(TunnelAdapter):
                             tail.extend(chunk)
                             if len(tail) > 8192:
                                 del tail[:-8192]
+                except (OSError, ValueError):
+                    pass
                 finally:
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
                     drain_done.set()
 
             threading.Thread(target=drain, daemon=True).start()
@@ -680,6 +696,8 @@ class CloudflaredTunnelAdapter(TunnelAdapter):
                 if proc.poll() is not None:
                     drain_done.wait(timeout=0.2)
                     detail = bytes(tail[-500:]).decode("utf-8", errors="replace").strip()
+                    if cleaned_token and cleaned_token in detail:
+                        detail = detail.replace(cleaned_token, "[REDACTED]")
                     if not detail:
                         detail = t("desktop.named_tunnel_exit_code", directory=directory, code=proc.returncode)
                     raise TunnelStartError(
