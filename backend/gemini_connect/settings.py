@@ -1,6 +1,8 @@
 """Owner configuration and service state live outside the source tree."""
+import ipaddress
 import json
 import os
+import re
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -8,6 +10,7 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 DEFAULT_PORT = 47645
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
 def state_dir():
@@ -89,30 +92,59 @@ def port_number(value=None):
     return port
 
 
+def _validate_origin_host(host: str) -> tuple[str, bool]:
+    """Validate an origin hostname (ASCII DNS labels or IPv4/IPv6 literal).
+
+    Returns (normalized_host, is_ipv6).
+    """
+    if not host or "%" in host:
+        raise ValueError("Use a valid HTTPS origin without path, query, fragment, or credentials.")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        return host, isinstance(ip, ipaddress.IPv6Address)
+    if not host.isascii() or len(host) > 253:
+        raise ValueError("Use a valid HTTPS origin without path, query, fragment, or credentials.")
+    labels = host.split(".")
+    if any(not _DNS_LABEL_RE.fullmatch(label) for label in labels):
+        raise ValueError("Use a valid HTTPS origin without path, query, fragment, or credentials.")
+    return host, False
+
+
 def validate_https_origin(value: str) -> str:
     """Validate and normalize an HTTPS origin without path, query, fragment, or credentials."""
     if not isinstance(value, str):
         raise ValueError("Origin must be a string.")
-    text = value.strip()
-    if not text:
+    if not value or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in value):
         raise ValueError("Use a valid HTTPS origin without path, query, fragment, or credentials.")
-    url = urlsplit(text)
+    url = urlsplit(value)
     if url.scheme != "https" or not url.hostname:
         raise ValueError("Use a valid HTTPS origin without path, query, fragment, or credentials.")
+    if url.netloc.endswith(":"):
+        raise ValueError("Origin contains an invalid port.")
     try:
-        _ = url.port
+        port = url.port
     except ValueError as exc:
         raise ValueError("Origin contains an invalid port.") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Origin contains an invalid port.")
     if url.path not in ("", "/") or url.query or url.fragment or url.username is not None or url.password is not None:
         raise ValueError("Use an HTTPS origin without an additional path, query, fragment, or credentials.")
-    return text[:-1] if url.path == "/" else text
+    host, is_ipv6 = _validate_origin_host(url.hostname)
+    if is_ipv6 and not url.netloc.startswith("["):
+        raise ValueError("Use a valid HTTPS origin without path, query, fragment, or credentials.")
+    host_part = f"[{host}]" if is_ipv6 else host
+    return f"https://{host_part}:{port}" if port is not None else f"https://{host_part}"
 
 
 def validate_origin(value, port):
-    origin = value.rstrip("/") if value else f"http://127.0.0.1:{port}"
-    url = urlsplit(origin)
-    if (url.scheme != "https" and origin != f"http://127.0.0.1:{port}") or (
-        not url.hostname or url.path or url.query or url.fragment or url.username or url.password
-    ):
+    loopback = f"http://127.0.0.1:{port}"
+    if not value:
+        return loopback
+    if not isinstance(value, str):
         raise ValueError("Use an HTTPS origin without an additional path, or the local loopback URL.")
-    return origin
+    if value in (loopback, f"{loopback}/"):
+        return loopback
+    return validate_https_origin(value)

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import closing, contextmanager
 import os
 from pathlib import Path
 import re
@@ -266,6 +266,25 @@ def load_config(directory: Path | str) -> dict[str, Any]:
     return dict(DEFAULT_CONFIG)
 
 
+def safe_config_view(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a sanitized unified config view omitting raw tunnel_token."""
+    has_token = (
+        bool(cfg.get("tunnel_token"))
+        if "tunnel_token" in cfg
+        else bool(cfg.get("has_tunnel_token", False))
+    )
+    return {
+        "local_port": cfg.get("local_port"),
+        "remote_enabled": bool(cfg.get("remote_enabled", False)),
+        "remote_auth": cfg.get("remote_auth", DEFAULT_CONFIG["remote_auth"]),
+        "proxy_mode": cfg.get("proxy_mode", DEFAULT_CONFIG["proxy_mode"]),
+        "origin": cfg.get("origin", ""),
+        "has_tunnel_token": has_token,
+        "web_file_cards": cfg.get("web_file_cards", DEFAULT_CONFIG["web_file_cards"]),
+        "local_cli_approval": cfg.get("local_cli_approval", DEFAULT_CONFIG["local_cli_approval"]),
+    }
+
+
 def save_config(
     directory: Path | str,
     patch_or_config: Mapping[str, Any],
@@ -388,6 +407,38 @@ def _copy_sqlite_non_destructive(src: Path, dst: Path, *, mode: int | None = Non
         staged_out.replace(dst)
 
 
+@contextmanager
+def _migration_lock(directory: Path):
+    """Acquire an exclusive cross-platform file lock dedicated to one-time state migration."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = directory / ".migrate.lock"
+    with lock_path.open("a+") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+
+
 def migrate_legacy_state(
     directory: Path | str,
     *,
@@ -397,6 +448,9 @@ def migrate_legacy_state(
 
     Never modifies or deletes any file in the legacy directory. Skips cleanly
     when the target already has a migration marker or any core state file.
+    Stages all copies in a temporary directory inside `target` under a dedicated
+    migration lock before committing atomically so partial failures never lock
+    out future retries.
     """
     target = Path(directory).expanduser()
     source = Path(legacy_dir).expanduser() if legacy_dir is not None else legacy_state_dir()
@@ -418,35 +472,68 @@ def migrate_legacy_state(
     if not source.is_dir():
         return {"migrated": False, "reason": "legacy_not_found", "source": str(source), "copied": []}
 
-    candidates = [name for name in LEGACY_MIGRATABLE_FILES if (source / name).is_file()]
-    if not candidates:
+    if not any((source / name).is_file() for name in LEGACY_MIGRATABLE_FILES):
         return {"migrated": False, "reason": "legacy_empty", "source": str(source), "copied": []}
 
-    target.mkdir(mode=0o700, parents=True, exist_ok=True)
-    copied: list[str] = []
-    for name in candidates:
-        src_file = source / name
-        dst_file = target / name
-        file_mode = 0o600 if name in SENSITIVE_MIGRATABLE_FILES else None
-        if name in SQLITE_MIGRATABLE_FILES:
-            _copy_sqlite_non_destructive(src_file, dst_file, mode=file_mode)
-        else:
-            _copy_file_atomic(src_file, dst_file, mode=file_mode)
-        copied.append(name)
+    with _migration_lock(target):
+        if marker_path.exists():
+            return {"migrated": False, "reason": "already_migrated", "source": str(source), "copied": []}
 
-    resolved_source = str(source.resolve())
-    write_json(
-        marker_path,
-        {"source": resolved_source, "migratedAt": int(time.time()), "copied": copied},
-        mode=0o600,
-    )
-    return {
-        "migrated": True,
-        "reason": "migrated",
-        "source": resolved_source,
-        "copied": copied,
-        "marker": str(marker_path),
-    }
+        if any((target / name).exists() for name in INITIALIZED_MARKER_FILES):
+            return {"migrated": False, "reason": "target_initialized", "source": str(source), "copied": []}
+
+        if not source.is_dir():
+            return {"migrated": False, "reason": "legacy_not_found", "source": str(source), "copied": []}
+
+        candidates = [name for name in LEGACY_MIGRATABLE_FILES if (source / name).is_file()]
+        if not candidates:
+            return {"migrated": False, "reason": "legacy_empty", "source": str(source), "copied": []}
+
+        copied: list[str] = []
+        moved: list[Path] = []
+        with TemporaryDirectory(dir=target, prefix=".migrate-stage-") as stage_name:
+            stage = Path(stage_name)
+            for name in candidates:
+                src_file = source / name
+                staged_file = stage / name
+                file_mode = 0o600 if name in SENSITIVE_MIGRATABLE_FILES else None
+                if name in SQLITE_MIGRATABLE_FILES:
+                    _copy_sqlite_non_destructive(src_file, staged_file, mode=file_mode)
+                else:
+                    _copy_file_atomic(src_file, staged_file, mode=file_mode)
+                copied.append(name)
+
+            try:
+                for name in copied:
+                    dst_file = target / name
+                    (stage / name).replace(dst_file)
+                    moved.append(dst_file)
+
+                resolved_source = str(source.resolve())
+                write_json(
+                    marker_path,
+                    {"source": resolved_source, "migratedAt": int(time.time()), "copied": copied},
+                    mode=0o600,
+                )
+            except BaseException:
+                for dst_file in moved:
+                    try:
+                        dst_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                try:
+                    marker_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+
+        return {
+            "migrated": True,
+            "reason": "migrated",
+            "source": resolved_source,
+            "copied": copied,
+            "marker": str(marker_path),
+        }
 
 
 def maybe_migrate_legacy_state(directory: Path | str) -> dict[str, Any]:
@@ -494,6 +581,7 @@ __all__ = [
     "migrate_legacy_state",
     "read_local_token",
     "read_secret_url_token",
+    "safe_config_view",
     "save_config",
     "validate_config",
     "validate_https_origin",

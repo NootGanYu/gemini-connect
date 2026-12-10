@@ -146,7 +146,9 @@ def _evaluate_entry(
     auth_header = _extract_auth_header(entry.get("headers"))
     has_auth_header = bool(auth_header and auth_header.startswith("Bearer ") and len(auth_header) > 7)
     if local_token is not None and auth_header is not None:
-        token_in_sync = hmac.compare_digest(auth_header, f"Bearer {local_token}")
+        token_in_sync = hmac.compare_digest(
+            auth_header.encode("utf-8"), f"Bearer {local_token}".encode("utf-8")
+        )
     else:
         token_in_sync = False
 

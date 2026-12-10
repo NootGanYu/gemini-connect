@@ -47,6 +47,7 @@ class Store(NoteRouting):
                 CREATE TABLE IF NOT EXISTS active_tool_calls(
                     instance TEXT NOT NULL, id TEXT NOT NULL, project TEXT NOT NULL,
                     action TEXT NOT NULL, started REAL NOT NULL, summary TEXT,
+                    cid TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(instance,id));
                 CREATE TABLE IF NOT EXISTS local_job_controls(
                     instance TEXT, id TEXT, approval_id TEXT, cid TEXT, requested INTEGER DEFAULT 0,
@@ -66,6 +67,8 @@ class Store(NoteRouting):
                 tcols = {row["name"] for row in db.execute(f"PRAGMA table_info({tbl})").fetchall()}
                 if "summary" not in tcols:
                     db.execute(f"ALTER TABLE {tbl} ADD COLUMN summary TEXT")
+                if tbl == "active_tool_calls" and "cid" not in tcols:
+                    db.execute("ALTER TABLE active_tool_calls ADD COLUMN cid TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def tx(self):
@@ -487,11 +490,11 @@ class Store(NoteRouting):
         self.stale_approvals(db, cid, project, keep=aid)
 
     @staticmethod
-    def start_tool_call(db, instance, project, action, summary=None):
+    def start_tool_call(db, instance, project, action, summary=None, cid=""):
         call_id = uuid.uuid4().hex
         db.execute(
-            "INSERT INTO active_tool_calls(instance,id,project,action,started,summary) VALUES (?,?,?,?,?,?)",
-            (instance, call_id, project, action, time.time(), summary),
+            "INSERT INTO active_tool_calls(instance,id,project,action,started,summary,cid) VALUES (?,?,?,?,?,?,?)",
+            (instance, call_id, project, action, time.time(), summary, cid or ""),
         )
         return call_id
 
@@ -569,6 +572,7 @@ class Store(NoteRouting):
                 "activeCalls": [
                     {
                         "id": row["id"], "action": row["action"], "projectId": row["project"],
+                        "connectionId": row["cid"] or "",
                         "startedAt": stamp(row["started"]),
                         **({"summary": row["summary"]} if row["summary"] else {}),
                         **({"stoppable": True} if row["stoppable"] else {}),

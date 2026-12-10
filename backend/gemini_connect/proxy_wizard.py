@@ -13,6 +13,7 @@ from .config import (
     ensure_secret_url_token,
     load_config,
     read_secret_url_token,
+    safe_config_view,
     save_config,
     validate_token,
 )
@@ -30,6 +31,7 @@ from .proxy_adapters import (
 from .settings import DEFAULT_PORT, port_number, state_dir, validate_https_origin
 
 PROXY_TEMPLATE_KINDS = ("nginx", "caddy")
+_UNSET: Any = object()
 
 
 def _resolve_dir(directory: Path | str | None) -> Path:
@@ -81,7 +83,7 @@ def render_reverse_proxy_template(
             f"        access_log off;\n"
             f"        proxy_pass http://127.0.0.1:{resolved_port};\n"
             f"        proxy_http_version 1.1;\n"
-            f"        proxy_set_header Host $host;\n"
+            f"        proxy_set_header Host $http_host;\n"
             f"        proxy_set_header X-Forwarded-Proto $scheme;\n"
             f"        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
             f"        proxy_set_header Connection \"\";\n"
@@ -96,7 +98,7 @@ def render_reverse_proxy_template(
             f"    location / {{\n"
             f"        proxy_pass http://127.0.0.1:{resolved_port};\n"
             f"        proxy_http_version 1.1;\n"
-            f"        proxy_set_header Host $host;\n"
+            f"        proxy_set_header Host $http_host;\n"
             f"        proxy_set_header X-Forwarded-Proto $scheme;\n"
             f"        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n"
             f"        proxy_set_header Connection \"\";\n"
@@ -120,7 +122,7 @@ def render_reverse_proxy_template(
         f"    reverse_proxy 127.0.0.1:{resolved_port} {{\n"
         f"        # Streamable HTTP: flush responses immediately without buffering.\n"
         f"        flush_interval -1\n"
-        f"        header_up Host {{host}}\n"
+        f"        header_up Host {{http.request.hostport}}\n"
         f"        header_up X-Forwarded-Proto {{scheme}}\n"
         f"        header_up X-Forwarded-For {{remote_host}}\n"
         f"    }}\n"
@@ -201,7 +203,8 @@ def get_wizard_state(
     cf_status = check_cloudflared(tunnel_adapter=tunnel_adapter, platform=platform, directory=state)
     oauth_hint = t("proxy.oauth_pairing_hint", directory=state) if (remote_enabled and auth_mode == "oauth") else ""
     return {
-        "config": cfg,
+        "config": safe_config_view(cfg),
+        "hasTunnelToken": bool(cfg.get("tunnel_token")),
         "effectivePort": effective_port,
         "localMcpUrl": f"http://127.0.0.1:{effective_port}{LOCAL_MCP_PATH}",
         "remoteEnabled": remote_enabled,
@@ -234,7 +237,7 @@ def rotate_remote_secret(
         "mcpPath": f"/mcp/{token}",
         "remoteMcpUrl": remote_url,
         "connectionId": REMOTE_SECRET_CONNECTION_ID,
-        "config": cfg,
+        "config": safe_config_view(cfg),
     }
 
 
@@ -275,7 +278,7 @@ def apply_wizard_config(
     remote_auth: str = "secret-url",
     secret_token: str | None = None,
     rotate_secret: bool = False,
-    local_port: int | None = None,
+    local_port: Any = _UNSET,
     template_kind: str | None = None,
     probe: bool = False,
     start_tunnel: bool = False,
@@ -302,8 +305,11 @@ def apply_wizard_config(
         "proxy_mode": proxy_mode,
         "remote_auth": remote_auth,
     }
-    if local_port is not None:
-        patch["local_port"] = port_number(local_port)
+    if local_port is not _UNSET:
+        if local_port is None or (isinstance(local_port, str) and not local_port.strip()):
+            patch["local_port"] = None
+        else:
+            patch["local_port"] = port_number(local_port)
 
     if proxy_mode == "none":
         patch["remote_enabled"] = False
@@ -399,7 +405,8 @@ def apply_wizard_config(
 
     return {
         "saved": True,
-        "config": saved_cfg,
+        "config": safe_config_view(saved_cfg),
+        "hasTunnelToken": bool(saved_cfg.get("tunnel_token")),
         "effectivePort": effective_port,
         "activeOrigin": active_origin,
         "remoteEnabled": bool(saved_cfg["remote_enabled"]),
@@ -479,6 +486,7 @@ def run_interactive_setup(
     platform: str | None = None,
     enable_probe: bool | None = None,
     local_port: int | None = None,
+    start_tunnel: bool | None = None,
 ) -> dict[str, Any]:
     """Run the interactive step-by-step proxy setup wizard and persist unified configuration."""
     state = _resolve_dir(directory)
@@ -508,7 +516,7 @@ def run_interactive_setup(
         result = apply_wizard_config(
             state,
             proxy_mode="none",
-            local_port=local_port,
+            local_port=local_port if local_port is not None else _UNSET,
         )
         for line in format_setup_summary(result):
             output_fn(line)
@@ -615,7 +623,7 @@ def run_interactive_setup(
 
     should_probe = False
     should_start_tunnel = False
-    if selected_mode in ("self_hosted", "cloudflare_named"):
+    if selected_mode == "self_hosted":
         if enable_probe is not None:
             should_probe = enable_probe
         else:
@@ -624,8 +632,28 @@ def run_interactive_setup(
                 "Run public /healthz connectivity probe now? [Y/n]: ",
                 default=True,
             )
-    elif selected_mode == "cloudflare_quick" and cf_status is not None and cf_status.installed:
+    elif selected_mode == "cloudflare_named":
         if enable_probe is not None:
+            should_probe = enable_probe
+        else:
+            should_probe = _prompt_yes_no(
+                input_fn,
+                "Run public /healthz connectivity probe now? [Y/n]: ",
+                default=True,
+            )
+        if start_tunnel is not None:
+            should_start_tunnel = bool(start_tunnel)
+        elif should_probe and cf_status is not None and cf_status.installed:
+            should_start_tunnel = _prompt_yes_no(
+                input_fn,
+                "Start the Cloudflare Named Tunnel temporarily for this probe? [y/N]: ",
+                default=False,
+            )
+    elif selected_mode == "cloudflare_quick" and cf_status is not None and cf_status.installed:
+        if start_tunnel is True:
+            should_start_tunnel = True
+            should_probe = True if enable_probe is None else enable_probe
+        elif enable_probe is not None:
             should_probe = enable_probe
             should_start_tunnel = enable_probe
         else:
@@ -645,7 +673,7 @@ def run_interactive_setup(
         remote_auth=remote_auth,
         secret_token=custom_secret,
         rotate_secret=rotate_secret,
-        local_port=local_port,
+        local_port=local_port if local_port is not None else _UNSET,
         template_kind=template_kind or None,
         probe=should_probe,
         start_tunnel=should_start_tunnel,

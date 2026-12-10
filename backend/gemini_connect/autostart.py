@@ -226,7 +226,7 @@ class MacOSLaunchdBackend(AutostartBackend):
     def _is_loaded(self) -> bool:
         try:
             res = self._run_launchctl("print", self.service_target)
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return False
         return res.returncode == 0
 
@@ -312,12 +312,12 @@ class MacOSLaunchdBackend(AutostartBackend):
         # Best-effort bootout of any existing service definition before bootstrapping.
         try:
             self._run_launchctl("bootout", self.service_target)
-        except OSError as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             raise ValueError(f"launchctl is unavailable: {exc}") from exc
 
         try:
             boot = self._run_launchctl("bootstrap", self.domain_target, str(self.plist_path))
-        except OSError as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             raise ValueError(f"launchctl bootstrap failed: {exc}") from exc
         if boot.returncode != 0:
             raise ValueError(f"launchctl bootstrap failed ({_format_cmd_error(boot)}).")
@@ -349,11 +349,12 @@ class MacOSLaunchdBackend(AutostartBackend):
         was_loaded = self._is_loaded()
         try:
             self._run_launchctl("bootout", self.service_target)
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             pass
         if existed:
             self.plist_path.unlink(missing_ok=True)
-        removed = existed or was_loaded
+        still_loaded = self._is_loaded()
+        removed = existed or (was_loaded and not still_loaded)
         return {
             "action": "removed" if removed else "not_installed",
             "removed": removed,
@@ -362,15 +363,19 @@ class MacOSLaunchdBackend(AutostartBackend):
             "backend": self.backend_name,
             "label": self.label,
             "installed": False,
-            "loaded": False,
+            "loaded": still_loaded,
             "in_sync": False,
             "plist_path": str(self.plist_path),
             "state_dir": str(self.state_dir),
-            "status": "not_installed",
+            "status": "loaded" if still_loaded else "not_installed",
             "message": (
-                f"Uninstalled macOS LaunchAgent {self.label}."
-                if removed
-                else f"LaunchAgent {self.label} was not installed."
+                f"Removed plist for macOS LaunchAgent {self.label}, but launchd still reports it loaded."
+                if still_loaded
+                else (
+                    f"Uninstalled macOS LaunchAgent {self.label}."
+                    if removed
+                    else f"LaunchAgent {self.label} was not installed."
+                )
             ),
             "docs_hint": None,
         }

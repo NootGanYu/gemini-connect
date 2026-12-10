@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import errno
 import functools
 import http.server
 import inspect
@@ -36,6 +37,7 @@ from .config import (
     WEB_FILE_CARDS_MODES,
     load_config,
     read_secret_url_token,
+    safe_config_view,
     save_config,
     validate_config,
 )
@@ -257,20 +259,6 @@ DEFAULT_DESKTOP_PREFS = {
 _RUNTIME_ONLY_KEYS = frozenset({"noPlugins", "plugins", "enablePower"})
 
 
-def safe_config_view(cfg: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a sanitized unified config view omitting raw tunnel_token."""
-    return {
-        "local_port": cfg.get("local_port"),
-        "remote_enabled": bool(cfg.get("remote_enabled", False)),
-        "remote_auth": cfg.get("remote_auth", DEFAULT_CONFIG["remote_auth"]),
-        "proxy_mode": cfg.get("proxy_mode", DEFAULT_CONFIG["proxy_mode"]),
-        "origin": cfg.get("origin", ""),
-        "has_tunnel_token": bool(cfg.get("tunnel_token")),
-        "web_file_cards": cfg.get("web_file_cards", DEFAULT_CONFIG["web_file_cards"]),
-        "local_cli_approval": cfg.get("local_cli_approval", DEFAULT_CONFIG["local_cli_approval"]),
-    }
-
-
 def config_to_legacy_prefs(cfg: Mapping[str, Any], *, mask_tunnel_token: bool = False) -> dict[str, Any]:
     """Project unified config into the backwards-compatible desktop prefs shape."""
     proxy_mode = cfg.get("proxy_mode", DEFAULT_CONFIG["proxy_mode"])
@@ -470,7 +458,7 @@ def _probe_available_port(preferred_port: int) -> int:
             probe.bind(("127.0.0.1", preferred_port))
             return preferred_port
         except OSError as exc:
-            if getattr(exc, "winerror", None) in (10013, 10048) or getattr(exc, "errno", None) == 98:
+            if getattr(exc, "winerror", None) in (10013, 10048) or getattr(exc, "errno", None) == errno.EADDRINUSE:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as eph:
                     eph.setsockopt(socket.SOL_SOCKET, opt, 1)
                     eph.bind(("127.0.0.1", 0))
@@ -657,12 +645,12 @@ class DesktopServiceController:
                 else "serve"
             )
             needs_tunnel = remote_enabled and proxy_mode in ("cloudflare_quick", "cloudflare_named")
+            deferred_stop: TunnelHandle | None = None
             if not needs_tunnel and self._tunnel_handle is not None:
-                old_handle = self._tunnel_handle
+                deferred_stop = self._tunnel_handle
                 self._tunnel_handle = None
                 self._tunnel_origin = ""
                 self._tunnel_key = None
-                self._stop_tunnel_handle(old_handle)
 
             self._run_seq += 1
             seq = self._run_seq
@@ -676,6 +664,7 @@ class DesktopServiceController:
             self._active_proxy_mode = proxy_mode
             self._active_remote_enabled = remote_enabled
             self._active_auth = auth_mode
+            prior_active_port = self._active_port
             self._active_port = cfg["local_port"] or DEFAULT_PORT
             self._origin = ""
             self._mcp_path = ""
@@ -741,7 +730,21 @@ class DesktopServiceController:
                             and cfg["local_port"] is None
                             and not os.environ.get("GEMINI_CONNECT_PORT")
                         ):
-                            resolved_port = _probe_available_port(resolved_port)
+                            prior_port: int | None = None
+                            with self._lock:
+                                if (
+                                    self._tunnel_handle is not None
+                                    and self._tunnel_handle.is_running()
+                                    and self._tunnel_key is not None
+                                    and self._tunnel_key[0] == proxy_mode
+                                    and prior_active_port
+                                ):
+                                    prior_port = int(prior_active_port)
+                            # A kept tunnel still points at the originally negotiated
+                            # fallback port; reuse it instead of probing a new one.
+                            resolved_port = (
+                                prior_port if prior_port is not None else _probe_available_port(resolved_port)
+                            )
                         args.port = resolved_port
                         with self._lock:
                             if self._run_seq == seq:
@@ -757,6 +760,7 @@ class DesktopServiceController:
                             else ""
                         )
                         tkey = (proxy_mode, resolved_port, token_val, origin_val)
+                        prior_handle: TunnelHandle | None = None
                         with self._lock:
                             reusable = (
                                 self._tunnel_handle is not None
@@ -767,11 +771,12 @@ class DesktopServiceController:
                             if reusable:
                                 active_handle = self._tunnel_handle
                             else:
-                                old_handle = self._tunnel_handle
+                                prior_handle = self._tunnel_handle
                                 self._tunnel_handle = None
                                 self._tunnel_origin = ""
                                 self._tunnel_key = None
-                                self._stop_tunnel_handle(old_handle)
+                        if prior_handle is not None:
+                            self._stop_tunnel_handle(prior_handle)
                         if active_handle is None:
                             adapter = self._effective_tunnel_adapter()
                             if proxy_mode == "cloudflare_named":
@@ -875,7 +880,12 @@ class DesktopServiceController:
 
             self._worker = threading.Thread(target=worker, daemon=True)
             self._worker.start()
-            return {"ok": True, **self.status()}
+            response = {"ok": True, **self.status()}
+        # Tunnel teardown can block for seconds (process kill/reap); never do it
+        # while holding the controller lock, or status/stop calls stall behind it.
+        if deferred_stop is not None:
+            self._stop_tunnel_handle(deferred_stop)
+        return response
 
     def _stop_worker(self, *, keep_tunnel: bool = False) -> dict[str, Any]:
         with self._lock:
@@ -894,13 +904,13 @@ class DesktopServiceController:
         if worker is not None and worker.is_alive():
             worker.join(timeout=8)
         still_alive = worker is not None and worker.is_alive()
+        handoff_handle: TunnelHandle | None = None
         with self._lock:
             if not keep_tunnel and self._tunnel_handle is not None:
-                handle = self._tunnel_handle
+                handoff_handle = self._tunnel_handle
                 self._tunnel_handle = None
                 self._tunnel_origin = ""
                 self._tunnel_key = None
-                self._stop_tunnel_handle(handle)
             if not still_alive:
                 self._lifecycle = "stopped"
                 self._origin = ""
@@ -908,6 +918,8 @@ class DesktopServiceController:
                 self._service = None
                 if not keep_tunnel:
                     self._error = ""
+        if handoff_handle is not None:
+            self._stop_tunnel_handle(handoff_handle)
         if still_alive:
             return {
                 **self.status(),
@@ -933,6 +945,16 @@ class DesktopServiceController:
             next_remote = bool(next_cfg["remote_enabled"]) and next_cfg["proxy_mode"] != "none"
             next_proxy = next_cfg["proxy_mode"] if next_remote else "none"
             next_port = port_number(next_cfg["local_port"])
+            if (
+                next_proxy in ("cloudflare_quick", "cloudflare_named")
+                and next_cfg["local_port"] is None
+                and self._tunnel_handle is not None
+                and self._tunnel_handle.is_running()
+                and self._active_port
+            ):
+                # Under port fallback the live tunnel is bound to _active_port, not
+                # the configured/default port; match that key so it can be kept.
+                next_port = int(self._active_port)
             next_token = next_cfg["tunnel_token"] if next_proxy == "cloudflare_named" else ""
             next_origin = next_cfg["origin"] if next_proxy == "cloudflare_named" else ""
             next_tkey = (next_proxy, next_port, next_token, next_origin)
@@ -1048,6 +1070,24 @@ class DesktopBridgeApi:
         if self._controller is not None:
             return self._controller.platform
         return None
+
+    def _running_active_port(self) -> int | None:
+        """Return the live port (including ephemeral fallback) while the service runs."""
+        if self._controller is None:
+            return None
+        try:
+            status = self._controller.status()
+        except Exception:
+            return None
+        if status.get("lifecycle") not in ("running", "starting"):
+            return None
+        port = status.get("localPort")
+        if port is None:
+            return None
+        try:
+            return int(port)
+        except (TypeError, ValueError):
+            return None
 
     def _safe_cli_status(self, *, port: int | None = None, server_name: str = cli_integration.DEFAULT_SERVER_NAME) -> dict[str, Any]:
         try:
@@ -1193,7 +1233,9 @@ class DesktopBridgeApi:
                 if "mcpPath" in runtime:
                     mcp_path = runtime["mcpPath"]
                 else:
-                    mcp_path = "/mcp" if origin else ""
+                    # `/mcp` is only valid for OAuth; a stopped controller-less
+                    # secret-url deployment must not advertise an invalid path.
+                    mcp_path = "/mcp" if (origin and auth_mode == "oauth") else ""
             mcp_endpoint = f"{origin}{mcp_path}" if (remote_enabled and origin and mcp_path) else ""
             proxy_mode = cfg["proxy_mode"]
             active_port = runtime.get("port") or cfg.get("local_port") or DEFAULT_PORT
@@ -1263,7 +1305,7 @@ class DesktopBridgeApi:
             "startupError": startup_error,
             "managedService": managed_service,
             "cliIntegration": self._safe_cli_status(port=active_port if running else None),
-            "autostart": self._safe_autostart_status(port=cfg.get("local_port")),
+            "autostart": self._safe_autostart_status(port=None),
             "cloudflared": self._safe_cloudflared_status(),
             "permissionPresets": permission_presets_metadata(directory=directory),
         }
@@ -1347,10 +1389,11 @@ class DesktopBridgeApi:
         server_name: str = cli_integration.DEFAULT_SERVER_NAME,
     ) -> dict:
         try:
+            effective_port = port if port is not None else self._running_active_port()
             result = cli_integration.gemini_cli_status(
                 self.directory,
                 settings_path=self._cli_settings_path,
-                port=port,
+                port=effective_port,
                 server_name=server_name,
             )
             return {"ok": True, **result}
@@ -1365,10 +1408,11 @@ class DesktopBridgeApi:
         rotate_token: bool = False,
     ) -> dict:
         try:
+            effective_port = port if port is not None else self._running_active_port()
             result = cli_integration.install_gemini_cli(
                 self.directory,
                 settings_path=self._cli_settings_path,
-                port=port,
+                port=effective_port,
                 server_name=server_name,
                 rotate_token=rotate_token,
             )
@@ -1444,14 +1488,10 @@ class DesktopBridgeApi:
             tunnel_adapter=self._effective_tunnel_adapter(),
             platform=self._effective_platform(),
         )
-        raw_cfg = state.get("config") or {}
-        has_tunnel_token = bool(raw_cfg.get("tunnel_token"))
-        sanitized = {
-            **state,
-            "config": safe_config_view(raw_cfg),
-            "hasTunnelToken": has_tunnel_token,
-        }
-        return {"ok": True, **sanitized}
+        # get_wizard_state already returns a sanitized config view plus a
+        # top-level hasTunnelToken flag; re-deriving from the masked config would
+        # always report False.
+        return {"ok": True, **state}
 
     def render_proxy_template(self, kind: str, origin: str, local_port: int | None = None) -> dict:
         try:
@@ -1512,29 +1552,34 @@ class DesktopBridgeApi:
         if isinstance(secret_token, str) and not secret_token.strip():
             secret_token = None
         rotate_secret = bool(payload.get("rotateSecret", payload.get("rotate_secret", False)))
-        local_port = payload.get("localPort", payload.get("local_port"))
+        has_local_port = "localPort" in payload or "local_port" in payload
+        local_port = payload.get("localPort", payload.get("local_port")) if has_local_port else None
         template_kind = payload.get("templateKind", payload.get("template_kind"))
         probe = bool(payload.get("probe", False))
         start_tunnel = bool(payload.get("startTunnel", payload.get("start_tunnel", False)))
         restart_if_running = bool(payload.get("restartIfRunning", payload.get("restart_if_running", True)))
 
+        apply_kwargs = {
+            "proxy_mode": proxy_mode,
+            "origin": str(origin or ""),
+            "tunnel_token": str(tunnel_token or ""),
+            "remote_auth": str(remote_auth or "secret-url"),
+            "secret_token": secret_token,
+            "rotate_secret": rotate_secret,
+            "template_kind": template_kind,
+            "probe": probe,
+            "start_tunnel": start_tunnel,
+            "probe_adapter": self._effective_probe_adapter(),
+            "tunnel_adapter": self._effective_tunnel_adapter(),
+            "platform": self._effective_platform(),
+        }
+        # Sentinel distinction: absent means "leave saved value untouched";
+        # explicit null/empty means "clear local_port".
+        if has_local_port:
+            apply_kwargs["local_port"] = local_port
+
         try:
-            result = proxy_wizard.apply_wizard_config(
-                self.directory,
-                proxy_mode=proxy_mode,
-                origin=str(origin or ""),
-                tunnel_token=str(tunnel_token or ""),
-                remote_auth=str(remote_auth or "secret-url"),
-                secret_token=secret_token,
-                rotate_secret=rotate_secret,
-                local_port=local_port,
-                template_kind=template_kind,
-                probe=probe,
-                start_tunnel=start_tunnel,
-                probe_adapter=self._effective_probe_adapter(),
-                tunnel_adapter=self._effective_tunnel_adapter(),
-                platform=self._effective_platform(),
-            )
+            result = proxy_wizard.apply_wizard_config(self.directory, **apply_kwargs)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -1545,14 +1590,8 @@ class DesktopBridgeApi:
                 restart_res = self._controller.restart()
                 restarted = bool(restart_res.get("ok"))
 
-        raw_cfg = result.get("config") or {}
-        sanitized = {
-            **result,
-            "config": safe_config_view(raw_cfg),
-            "hasTunnelToken": bool(raw_cfg.get("tunnel_token")),
-            "restarted": restarted,
-        }
-        return {"ok": True, **sanitized}
+        # apply_wizard_config already returns a sanitized config plus hasTunnelToken.
+        return {"ok": True, **result, "restarted": restarted}
 
     def get_permission_presets(self) -> dict:
         return {
