@@ -106,6 +106,11 @@ def resolve_ui_dir(*, directory: Path | None = None) -> Path:
     if len(pkg_dir.parents) >= 2:
         candidates.append(pkg_dir.parents[1] / "extension" / "src")
     candidates.append(pkg_dir / "ui_assets")
+    if directory is not None:
+        # 安装目录形态：<state>/install/ui_assets（macOS/Linux install.sh --desktop）
+        candidates.append(Path(directory) / "install" / "ui_assets")
+        # 状态目录形态：<state>/ui_assets
+        candidates.append(Path(directory) / "ui_assets")
     for candidate in candidates:
         if (candidate / "index.html").is_file() and (candidate / "panel.js").is_file():
             return candidate.resolve()

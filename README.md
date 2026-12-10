@@ -54,16 +54,23 @@ bash scripts/install.sh
 ```
 
 Options:
+- `--desktop` — install Desktop Companion dependencies (`pywebview`, `pystray`, `Pillow`) and sync UI assets & built-in Skill
 - `--godot` — install the optional Godot plugin
 - `--web` — install the optional headless Web inspection plugin (Playwright)
 - `--chrome-id <32-CHAR-ID>` — register the native messaging host for a Chromium-family browser extension
 
 The installer creates an isolated virtualenv (`~/Library/Application Support/Gemini Connect/install/venv` on macOS, `~/.local/share/gemini-connect/venv` on Linux), links `~/.local/bin/gemini-connect`, initializes local state, and registers browser native host manifests.
 
-To use the graphical **Desktop Companion** (`gemini-connect app` / `gemini-connect desktop`) on macOS or Linux, install the optional desktop dependencies into that virtualenv:
+To use the graphical **Desktop Companion** (`gemini-connect app` / `gemini-connect desktop`) on macOS or Linux, run the installer with `--desktop`:
 
 ```bash
-# Example on macOS:
+bash scripts/install.sh --desktop
+```
+
+This installs the `desktop` extra and copies the UI assets and built-in Skill into the installed package (`gemini_connect/ui_assets`), matching the Windows installer, so `gemini-connect desktop` works without setting `GEMINI_CONNECT_UI_DIR`. Alternatively, install the extra manually into the virtualenv:
+
+```bash
+# Example on macOS (dependencies only; then point GEMINI_CONNECT_UI_DIR at extension/src):
 "~/Library/Application Support/Gemini Connect/install/venv/bin/pip" install "./backend[desktop]"
 ```
 

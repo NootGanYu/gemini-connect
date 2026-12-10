@@ -52,16 +52,23 @@ bash scripts/install.sh
 ```
 
 常用参数：
+- `--desktop` — 安装桌面伴侣依赖（`pywebview`、`pystray`、`Pillow`）并同步界面静态资源与内置 Skill
 - `--godot` — 一并安装可选 Godot 插件
 - `--web` — 一并安装可选无头网页巡检插件（Playwright）
 - `--chrome-id <32位扩展ID>` — 为 Chromium 系浏览器扩展注册 Native Messaging Host
 
 安装脚本会创建独立虚拟环境（macOS 位于 `~/Library/Application Support/Gemini Connect/install/venv`，Linux 位于 `~/.local/share/gemini-connect/venv`），软链 `~/.local/bin/gemini-connect`，并自动完成 `init` 与 `install-host`。
 
-如需在 macOS / Linux 上使用图形化 **桌面伴侣**（`gemini-connect app` / `gemini-connect desktop`），可在同一虚拟环境中安装桌面依赖：
+如需在 macOS / Linux 上使用图形化 **桌面伴侣**（`gemini-connect app` / `gemini-connect desktop`），推荐在安装时加上 `--desktop`：
 
 ```bash
-# macOS 示例：
+bash scripts/install.sh --desktop
+```
+
+它会安装 `desktop` 依赖，并把界面静态资源与内置 Skill 复制进安装后的包目录（`gemini_connect/ui_assets`），与 Windows 安装脚本行为一致，因此 `gemini-connect desktop` 无需设置 `GEMINI_CONNECT_UI_DIR` 即可启动。也可以手动为该虚拟环境安装依赖（备选方式）：
+
+```bash
+# macOS 示例（仅安装依赖；之后需将 GEMINI_CONNECT_UI_DIR 指向 extension/src）：
 "~/Library/Application Support/Gemini Connect/install/venv/bin/pip" install "./backend[desktop]"
 ```
 

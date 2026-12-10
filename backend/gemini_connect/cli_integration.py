@@ -246,6 +246,10 @@ def install_gemini_cli(
     top-level settings, other mcpServers entries, and any custom keys/headers on
     the existing server entry. Writes with 0o600 permissions on POSIX to protect
     the local Bearer token. Never returns the plaintext token.
+
+    When ``rotate`` actually replaces the persisted token, ``token_rotated``
+    and ``restart_required`` are true to signal that a running daemon still
+    holds the old token and must be restarted for the new token to take effect.
     """
     name = _validate_server_name(server_name)
     state = _resolve_state_dir(directory)
@@ -253,7 +257,9 @@ def install_gemini_cli(
     expected_endpoint = resolve_local_endpoint(state, port=port, env=env)
 
     existing_data, existed = _read_settings_object(target)
+    previous_token = read_local_token(state)
     token = ensure_local_token(state, rotate=rotate_token)
+    token_rotated = bool(rotate_token and token != previous_token)
 
     data: dict[str, Any] = copy.deepcopy(existing_data) if existing_data is not None else {}
     servers = data.get("mcpServers")
@@ -298,6 +304,8 @@ def install_gemini_cli(
         "action": action,
         "changed": changed,
         "created_file": not existed,
+        "token_rotated": token_rotated,
+        "restart_required": token_rotated,
         "server_name": name,
         "settings_path": str(target),
         "settings_exists": True,

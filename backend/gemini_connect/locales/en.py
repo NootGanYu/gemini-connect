@@ -108,6 +108,7 @@ MESSAGES = {
     "autostart.status_out_of_sync": "Autostart ({label}): installed but out of sync ({plist_path})",
     "cli_integration.installed": "Gemini CLI configured ({server_name}) -> {endpoint} in {settings_path}",
     "cli_integration.not_configured": "Gemini CLI is not configured ({server_name}) in {settings_path}",
+    "cli_integration.restart_required": "The local Bearer token was rotated, but the running daemon still holds the old token (local /mcp requests will return 401). Restart the daemon to apply the new token: run `gemini-connect serve` again, or on macOS run `launchctl kickstart -k gui/$(id -u)/{label}`.",
     "cli_integration.removed": "Removed {server_name} from Gemini CLI settings ({settings_path}).",
     "cli_integration.status_out_of_sync": "Gemini CLI configured ({server_name}) in {settings_path}, but out of sync with {endpoint} ({reasons}).",
     "cli_integration.status_synced": "Gemini CLI configured and in sync ({server_name}) -> {endpoint} in {settings_path}",

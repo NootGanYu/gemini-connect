@@ -17,6 +17,7 @@ from gemini_connect import autostart
 from gemini_connect import cli
 from gemini_connect import cli_integration
 from gemini_connect import config as gc_config
+from gemini_connect.i18n import t
 from gemini_connect.owner_auth import LOCAL_MCP_PATH
 from gemini_connect.settings import DEFAULT_PORT, state_lock
 
@@ -243,6 +244,33 @@ class GeminiCliIntegrationTests(unittest.TestCase):
                 server_name="../evil",
                 env={},
             )
+
+    def test_install_reports_token_rotation_without_leaking_token(self):
+        first = cli_integration.install_gemini_cli(self.state, settings_path=self.settings_path, env={})
+        self.assertFalse(first["token_rotated"])
+        self.assertFalse(first["restart_required"])
+        original_token = gc_config.read_local_token(self.state)
+        self.assertIsNotNone(original_token)
+        self.assertNotIn(original_token, json.dumps(first))
+
+        rotated = cli_integration.install_gemini_cli(
+            self.state,
+            settings_path=self.settings_path,
+            rotate_token=True,
+            env={},
+        )
+        self.assertTrue(rotated["token_rotated"])
+        self.assertTrue(rotated["restart_required"])
+        new_token = gc_config.read_local_token(self.state)
+        self.assertNotEqual(original_token, new_token)
+        self.assertNotIn(original_token, json.dumps(rotated))
+        self.assertNotIn(new_token, json.dumps(rotated))
+
+        # A subsequent plain install keeps the token and does not ask for a restart.
+        unchanged = cli_integration.install_gemini_cli(self.state, settings_path=self.settings_path, env={})
+        self.assertFalse(unchanged["token_rotated"])
+        self.assertFalse(unchanged["restart_required"])
+        self.assertEqual(gc_config.read_local_token(self.state), new_token)
 
 
 class FakeLaunchctlRunner:
@@ -634,6 +662,52 @@ class CliSubcommandTests(unittest.TestCase):
             win_install = json.loads(out)
             self.assertFalse(win_install["supported"])
             self.assertTrue(win_install["docs_hint"])
+
+    def test_cli_install_rotate_warns_on_stderr_and_reports_restart_required_in_json(self):
+        # Non-rotation JSON output always carries restart_required=false.
+        code, out, err = self._run_cli([
+            "cli", "install",
+            "--settings-path", str(self.settings_path),
+            "--json",
+        ])
+        self.assertEqual(code, 0, msg=err)
+        payload = json.loads(out)
+        self.assertFalse(payload["token_rotated"])
+        self.assertFalse(payload["restart_required"])
+
+        # Human-readable rotation: the restart warning goes to stderr, never stdout.
+        code, out, err = self._run_cli([
+            "cli", "install",
+            "--settings-path", str(self.settings_path),
+            "--rotate-token",
+        ])
+        self.assertEqual(code, 0, msg=err)
+        expected_warning = t(
+            "cli_integration.restart_required",
+            directory=self.state,
+            label=autostart.DEFAULT_LAUNCHD_LABEL,
+        )
+        self.assertIn(expected_warning, err)
+        self.assertNotIn(expected_warning, out)
+        self.assertNotIn("401", out)
+        self.assertIn(str(self.settings_path), out)
+
+        # Rotation JSON output exposes restart_required=true without leaking the token.
+        code, out, err = self._run_cli([
+            "cli", "install",
+            "--settings-path", str(self.settings_path),
+            "--rotate-token",
+            "--json",
+        ])
+        self.assertEqual(code, 0, msg=err)
+        rotated_payload = json.loads(out)
+        self.assertTrue(rotated_payload["token_rotated"])
+        self.assertTrue(rotated_payload["restart_required"])
+        rotated_token = gc_config.read_local_token(self.state)
+        self.assertIsNotNone(rotated_token)
+        self.assertNotIn(rotated_token, out)
+        self.assertNotIn(rotated_token, err)
+        self.assertEqual(err, "")
 
     def test_cli_integration_works_while_daemon_holds_state_lock_and_supports_rotate(self):
         with state_lock(self.state):

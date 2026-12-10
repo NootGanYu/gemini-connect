@@ -536,6 +536,18 @@ def _run_cli_integration(directory: Path, args) -> None:
                 settings_path=result["settings_path"],
             )
         )
+        if result.get("restart_required"):
+            from .autostart import DEFAULT_LAUNCHD_LABEL
+
+            print(
+                t(
+                    "cli_integration.restart_required",
+                    directory=directory,
+                    label=DEFAULT_LAUNCHD_LABEL,
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
     elif action == "uninstall":
         key = "cli_integration.removed" if result["removed"] else "cli_integration.not_configured"
         print(

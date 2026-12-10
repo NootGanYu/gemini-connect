@@ -148,6 +148,53 @@ class DesktopUiTests(unittest.TestCase):
         self.assertIsNotNone(skill_dir)
         self.assertTrue((skill_dir / "SKILL.md").is_file())
 
+    def test_resolve_ui_dir_from_install_and_state_ui_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fake_pkg = root / "pkg" / "gemini_connect"
+            fake_pkg.mkdir(parents=True)
+            fake_module = fake_pkg / "desktop_ui.py"
+            fake_module.write_text("", encoding="utf-8")
+
+            with (
+                patch.dict(os.environ, {"GEMINI_CONNECT_UI_DIR": ""}),
+                patch("gemini_connect.desktop_ui.__file__", str(fake_module)),
+            ):
+                # Empty state directory must not resolve.
+                state = root / "state"
+                with self.assertRaises(FileNotFoundError):
+                    resolve_ui_dir(directory=state)
+
+                # Installed package layout: <site-packages>/gemini_connect/ui_assets
+                pkg_assets = fake_pkg / "ui_assets"
+                pkg_assets.mkdir()
+                (pkg_assets / "index.html").write_text("", encoding="utf-8")
+                (pkg_assets / "panel.js").write_text("", encoding="utf-8")
+                self.assertEqual(resolve_ui_dir(directory=root / "empty-state"), pkg_assets.resolve())
+                (pkg_assets / "index.html").unlink()
+                (pkg_assets / "panel.js").unlink()
+                pkg_assets.rmdir()
+
+                # Installed layout: <state>/install/ui_assets
+                install_assets = state / "install" / "ui_assets"
+                install_assets.mkdir(parents=True)
+                (install_assets / "index.html").write_text("", encoding="utf-8")
+                (install_assets / "panel.js").write_text("", encoding="utf-8")
+                self.assertEqual(resolve_ui_dir(directory=state), install_assets.resolve())
+
+                # State layout: <state>/ui_assets
+                state2 = root / "state2"
+                state_assets = state2 / "ui_assets"
+                state_assets.mkdir(parents=True)
+                (state_assets / "index.html").write_text("", encoding="utf-8")
+                (state_assets / "panel.js").write_text("", encoding="utf-8")
+                self.assertEqual(resolve_ui_dir(directory=state2), state_assets.resolve())
+
+                # Both index.html and panel.js are required.
+                (state_assets / "panel.js").unlink()
+                with self.assertRaises(FileNotFoundError):
+                    resolve_ui_dir(directory=state2)
+
     def test_static_server_security_boundaries(self):
         ui_dir = resolve_ui_dir()
         srv = LocalStaticAssetServer(ui_dir)
