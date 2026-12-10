@@ -18,6 +18,7 @@ from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
 from .config import ensure_local_token, load_config
+from .delegation import DelegationBus, add_delegation_tools
 from .file_cards import FILE_CARD_INSTRUCTIONS, FileCards
 from .workspace_admin import WorkspaceAdmin
 from .settings import write_json
@@ -98,7 +99,10 @@ def server_instructions(platform: str | None = None, *, include_file_cards: bool
         "用户插话先保存在本机，等下一次正常调用工具时随结果返回。\n\n"
         "工具返回的顶级 `_owner_messages` 或末尾单独的同名消息块包含来自用户（`owner`）的全局补充或转向指令，请按最新指令调整后续动作。"
         "若同时包含 `interrupted_by_owner: true`，本次调用已被用户叫停，请先响应新指令。"
-        "仅用于访问本机项目文件、Git 与常规开发命令，不得通过本机命令或脚本主动调用、投递或联系其他自主 AI Agent。"
+        "仅用于访问本机项目文件、Git 与常规开发命令；委派任务只能通过 `get_pending_task` 与 `report_task_done` 工具完成，"
+        "不得通过本机脚本或外部通道主动调用、投递或联系其他自主 AI Agent。"
+        "当用户要求你作为委派子代理时，先用 `get_pending_task` 读取任务与 lease_token，执行后用 `report_task_done` 汇报；"
+        "这两个工具不用于普通聊天任务。"
     )
 
 
@@ -433,6 +437,8 @@ def build_app(
         clock=clock,
         heartbeat_ttl=heartbeat_ttl,
     )
+    delegation = DelegationBus(permissions.store, state, projects)
+    add_delegation_tools(mcp, delegation, projects)
     if power:
         if not sys.platform.startswith("linux"):
             raise ValueError("Power control requires Linux logind.")
@@ -507,7 +513,7 @@ def build_app(
 
     async def cleanup():
         while True:
-            for operation in (auth.purge_expired, *extensions.cleanup):
+            for operation in (auth.purge_expired, delegation.expire_stale, *extensions.cleanup):
                 try:
                     await asyncio.to_thread(operation)
                 except OSError:
