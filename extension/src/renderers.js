@@ -723,7 +723,7 @@ export function renderConnectPanel(container, state, handlers) {
   }
   stack.append(serviceCard);
 
-  // 2. 「本机 Gemini CLI（推荐）」卡片
+  // 本机通道审批策略与守护服务自启（原「本机 Gemini CLI」卡片；CLI 接入已移除）
   const localChannel = info?.localChannel || dash?.localChannel || {
     enabled: isRunning,
     running: isRunning,
@@ -733,133 +733,11 @@ export function renderConnectPanel(container, state, handlers) {
     connectionId: "local-cli",
     approvalMode: "delegate_cli",
   };
-  const cliInfo = info?.cliIntegration || null;
   const localApprovalMode = localChannel.approvalMode === "desktop_approval" ? "desktop_approval" : "delegate_cli";
 
-  let localStatusText = isRunning ? t("connect.localStatusReady") : t("connect.localStatusOffline");
-  let localStatusTone = isRunning ? "allow" : "neutral";
-  if (cliInfo) {
-    if (cliInfo.status === "synced") {
-      localStatusText = t("connect.localStatusSynced");
-      localStatusTone = "allow";
-    } else if (cliInfo.status === "out_of_sync") {
-      localStatusText = t("connect.localStatusOutOfSync");
-      localStatusTone = "ask";
-    } else if (cliInfo.status === "error") {
-      localStatusText = t("connect.localStatusError");
-      localStatusTone = "deny";
-    } else {
-      localStatusText = t("connect.localStatusNotConfigured");
-      localStatusTone = "neutral";
-    }
-  }
-
-  const localCard = el("section", {
-    class: "channel-card channel-card-recommended",
-    "data-card": "local-cli",
-  });
-
-  localCard.append(
-    el("div", { class: "channel-head" }, [
-      el("div", {}, [
-        el("div", { class: "channel-title-row" }, [
-          el("h2", { class: "channel-title", text: t("connect.localTitle") }),
-          el("span", { class: "tag", "data-tone": "ask", text: t("connect.recommendedBadge") }),
-        ]),
-        el("p", { class: "channel-desc", text: t("connect.localDesc") }),
-      ]),
-      el("span", {
-        class: "tag",
-        "data-tone": localStatusTone,
-        "data-cli-status": cliInfo?.status || (isRunning ? "ready" : "offline"),
-        text: localStatusText,
-      }),
-    ])
-  );
-
-  // 本机 MCP 地址
-  const localUrl = localChannel.url || `http://127.0.0.1:${activePort}/mcp/local`;
-  const copyLocalBtn = el("button", {
-    type: "button",
-    class: "btn btn-tonal",
-    "data-action": "copy-local-endpoint",
-    text: t("connect.copy"),
-  });
-  copyLocalBtn.addEventListener("click", () => handlers.onCopyText?.(localUrl, t("connect.copyUrlDone")));
-  localCard.append(
-    el("div", { class: "endpoint-block" }, [
-      el("span", { class: "endpoint-label", text: t("connect.localEndpointLabel") }),
-      el("div", { class: "endpoint-row" }, [
-        el("code", { class: "endpoint-code", "data-field": "local-mcp-endpoint", title: localUrl, text: localUrl }),
-        copyLocalBtn,
-      ]),
-    ])
-  );
-
-  // 一键配置 / 卸载（桌面伴侣）或复制命令（扩展侧边栏）
-  if (isDesktop) {
-    const cliBusy = Boolean(state.cliBusy);
-    const cliActions = el("div", { class: "channel-actions" });
-    const installBtn = el("button", {
-      type: "button",
-      class: cliInfo?.status === "synced" ? "btn btn-tonal" : "btn btn-primary",
-      "data-action": "cli-install",
-      disabled: cliBusy,
-      text: cliBusy
-        ? t("connect.localInstalling")
-        : cliInfo?.configured
-          ? t("connect.localResyncBtn")
-          : t("connect.localInstallBtn"),
-    });
-    installBtn.addEventListener("click", () => handlers.onInstallCliIntegration?.());
-    cliActions.append(installBtn);
-
-    if (cliInfo?.configured) {
-      const uninstallBtn = el("button", {
-        type: "button",
-        class: "btn btn-danger",
-        "data-action": "cli-uninstall",
-        disabled: cliBusy,
-        text: cliBusy ? t("connect.localUninstalling") : t("connect.localUninstallBtn"),
-      });
-      uninstallBtn.addEventListener("click", () => handlers.onUninstallCliIntegration?.());
-      cliActions.append(uninstallBtn);
-    }
-    localCard.append(cliActions);
-    if (cliInfo?.settings_path) {
-      localCard.append(
-        el("p", {
-          class: "control-hint mono",
-          text: t("connect.localSettingsPath", { path: cliInfo.settings_path }),
-        })
-      );
-    }
-    if (cliInfo?.error) {
-      localCard.append(el("div", { class: "policy-notice", "data-tone": "error", text: cliInfo.error }));
-    }
-  } else {
-    const cliCmd = "gemini-connect cli install";
-    const copyCliCmdBtn = el("button", {
-      type: "button",
-      class: "btn btn-primary",
-      "data-action": "copy-cli-install-cmd",
-      text: t("connect.copy"),
-    });
-    copyCliCmdBtn.addEventListener("click", () => handlers.onCopyText?.(cliCmd, t("connect.copyCmdDone")));
-    localCard.append(
-      el("div", { class: "endpoint-block" }, [
-        el("span", { class: "endpoint-label", text: t("connect.localCliCmdLabel") }),
-        el("div", { class: "endpoint-row" }, [
-          el("code", { class: "endpoint-code", text: cliCmd }),
-          copyCliCmdBtn,
-        ]),
-      ])
-    );
-  }
-
   // 本机通道审批策略切换（delegate_cli vs desktop_approval）
-  localCard.append(
-    el("div", { class: "control-block" }, [
+  serviceCard.append(
+    el("div", { class: "control-block", "data-section": "local-approval" }, [
       el("span", { class: "control-label", text: t("connect.localApprovalLabel") }),
       renderSegmented({
         ariaLabel: t("connect.localApprovalAria"),
@@ -882,7 +760,7 @@ export function renderConnectPanel(container, state, handlers) {
     ])
   );
 
-  // macOS 开机自启（仅桌面伴侣展示；非 macOS 给出清晰说明）
+  // macOS 开机自启（守护服务，仅桌面伴侣展示；非 macOS 给出清晰说明）
   if (isDesktop && info?.autostart) {
     const auto = info.autostart;
     const autoBlock = el("div", { class: "control-block", "data-section": "autostart" });
@@ -921,9 +799,8 @@ export function renderConnectPanel(container, state, handlers) {
         })
       );
     }
-    localCard.append(autoBlock);
+    serviceCard.append(autoBlock);
   }
-  stack.append(localCard);
 
   // 3. 「远程网页 / 桌面端」卡片
   const remoteEnabled = Boolean(info ? info.remoteEnabled : dash?.remoteEnabled);
@@ -1407,7 +1284,7 @@ export function renderWorkspacesPanel(container, state, handlers) {
   }
   stack.append(wsList);
 
-  // 2. 连接身份切换器（本机 Gemini CLI vs 远程接入）
+  // 2. 连接身份切换器（本机 MCP 通道 vs 远程接入）
   if (connections.length > 0) {
     const connBar = el("div", {
       class: "conn-switcher",

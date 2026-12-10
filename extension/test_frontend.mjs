@@ -3912,28 +3912,20 @@ function makeDoc(...cards) {
     assert.equal(doc.getElementById("panel-activity").hidden, true);
     assert.equal(doc.getElementById("pending-callout").hidden, false, "存在待审批时在接入页应展示顶部提醒胶囊");
 
-    // 本机 CLI 卡片：推荐标识、一键接入、审批策略切换、macOS 自启
+    // 本机 Gemini CLI 卡片已移除；审批策略与开机自启迁移到服务卡片
     const connectPanel = doc.getElementById("panel-connect");
-    const localCard = connectPanel.querySelector('[data-card="local-cli"]');
-    assert.ok(localCard, "接入页应渲染本机 Gemini CLI 推荐卡片");
-    assert.ok(localCard.textContent.includes("推荐"));
-    assert.ok(localCard.textContent.includes("http://127.0.0.1:47645/mcp/local"));
-    assert.equal(localCard.querySelector('[data-cli-status]')?.getAttribute("data-cli-status"), "not_configured");
-
-    // 一键接入 Gemini CLI -> synced -> 卸载 -> not_configured
-    localCard.querySelector('[data-action="cli-install"]').click();
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(
-      connectPanel.querySelector('[data-cli-status]')?.getAttribute("data-cli-status"),
-      "synced",
-      "点击一键接入后 CLI 状态应变为 synced"
+    assert.equal(connectPanel.querySelector('[data-card="local-cli"]'), null, "不应再渲染本机 Gemini CLI 卡片");
+    assert.equal(connectPanel.querySelector('[data-action="cli-install"]'), null, "不应再提供 CLI 接入按钮");
+    assert.equal(connectPanel.querySelector('[data-field="local-mcp-endpoint"]'), null, "不应再展示本机 CLI 接入地址");
+    const serviceCardEl = connectPanel.querySelector('[data-section="service-status"]');
+    assert.ok(serviceCardEl, "应渲染服务状态卡片");
+    assert.ok(
+      serviceCardEl.querySelector('[data-control="local-cli-approval"]'),
+      "服务卡片应保留本机通道审批策略"
     );
-    connectPanel.querySelector('[data-action="cli-uninstall"]').click();
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(
-      connectPanel.querySelector('[data-cli-status]')?.getAttribute("data-cli-status"),
-      "not_configured",
-      "点击卸载接入后 CLI 状态应回到 not_configured"
+    assert.ok(
+      serviceCardEl.querySelector('[data-section="autostart"]'),
+      "服务卡片应保留开机自启"
     );
 
     // 本机通道审批策略切换 delegate_cli -> desktop_approval
@@ -4153,7 +4145,7 @@ function makeDoc(...cards) {
     const remoteBadges = actPanel.querySelectorAll('[data-channel-source="remote"]');
     assert.ok(localBadges.length >= 1, "审计历史应清晰标识本机 CLI 来源");
     assert.ok(remoteBadges.length >= 1, "审计历史应清晰标识远程端来源");
-    assert.ok(localBadges.some((b) => b.textContent.includes("本机 CLI")));
+    assert.ok(localBadges.some((b) => b.textContent.includes("本机通道")));
     assert.ok(remoteBadges.some((b) => b.textContent.includes("远程端")));
 
     // 全局提示无会话编号/作用域残留，可正常发送
@@ -4197,7 +4189,11 @@ function makeDoc(...cards) {
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(extCopied[0], extEndpoint, "扩展侧边栏点击复制必须复制当前有效远程 MCP 地址");
     assert.equal(extConnect.querySelector('[data-section="oauth-pairing"]'), null, "扩展侧边栏默认也不应展示 OAuth 配对区");
-    assert.ok(extConnect.textContent.includes("gemini-connect cli install"), "扩展侧边栏应提供本机 CLI 一键配置命令");
+    assert.equal(
+      extConnect.textContent.includes("gemini-connect cli install"),
+      false,
+      "扩展侧边栏不应再展示已停用的 Gemini CLI 接入命令"
+    );
     assert.ok(extConnect.textContent.includes("gemini-connect setup"), "扩展侧边栏应提供代理向导命令");
 
     // 扩展侧边栏也可通过内嵌表单添加本机目录

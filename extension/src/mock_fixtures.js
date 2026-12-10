@@ -1,8 +1,8 @@
 // 本地设计预览数据与交互式 Mock（仅用于非扩展网页预览与 Seam 3 测试，正式扩展包不打包本文件）
 
 export const SCENARIOS = [
-  { id: "pending", label: "待审批（双通道 · 本机 CLI + 远程）" },
-  { id: "local_only", label: "仅本机 Gemini CLI 模式" },
+  { id: "pending", label: "待审批（双通道 · 本机 MCP 通道 + 远程）" },
+  { id: "local_only", label: "仅本机通道模式" },
   { id: "oauth_mode", label: "远程 OAuth 2.1 高级模式" },
   { id: "single_workspace", label: "单工作区（可添加第二个）" },
   { id: "with_godot_plugin", label: "待审批（已装 Godot 插件）" },
@@ -241,11 +241,11 @@ function buildScenarioState(scenarioId, options = {}) {
 
   const baseConnections = isOAuth
     ? [
-        { id: "local-cli", label: "Local Gemini CLI" },
+        { id: "local-cli", label: "Local MCP channel" },
         { id: "conn_gemini_web", label: "Gemini Web (OAuth)" },
       ]
     : [
-        { id: "local-cli", label: "Local Gemini CLI" },
+        { id: "local-cli", label: "Local MCP channel" },
         { id: "remote-secret", label: "Remote (Secret URL)" },
       ];
 
@@ -372,7 +372,7 @@ function buildScenarioState(scenarioId, options = {}) {
     {
       id: "apr_019e_del",
       connectionId: "local-cli",
-      source: "Local Gemini CLI",
+      source: "Local MCP channel",
       action: "delete_file",
       actionLabel: "删除文件（移入回收站）",
       risk: "high",
@@ -392,13 +392,13 @@ function buildScenarioState(scenarioId, options = {}) {
       id: "act_106",
       approvalId: null,
       connectionId: "local-cli",
-      source: "Local Gemini CLI",
+      source: "Local MCP channel",
       projectId: "acme-web",
       action: "read_file",
       actionLabel: "读取文件",
       status: "succeeded",
       createdAt: isoOffset(-1 * MINUTE),
-      summary: "通过本机 Gemini CLI 读取 /workspace/acme-web/package.json",
+      summary: "通过本机 MCP 通道读取 /workspace/acme-web/package.json",
       log: null,
     },
     {
@@ -431,7 +431,7 @@ function buildScenarioState(scenarioId, options = {}) {
       id: "act_103",
       approvalId: null,
       connectionId: "local-cli",
-      source: "Local Gemini CLI",
+      source: "Local MCP channel",
       projectId: "acme-web",
       action: "search_files",
       actionLabel: "搜索文件与代码",
@@ -1296,7 +1296,7 @@ export class MockWorkbenchBackend {
         id: `act_stop_${Date.now()}`,
         approvalId: null,
         connectionId: found.connectionId || "local-cli",
-        source: found.source || (found.connectionId === "local-cli" ? "Local Gemini CLI" : "Remote"),
+        source: found.source || (found.connectionId === "local-cli" ? "Local MCP channel" : "Remote"),
         projectId: found.projectId || "",
         action: found.action || "run_command",
         actionLabel: found.actionLabel || "运行命令行",
@@ -1334,7 +1334,7 @@ export class MockWorkbenchBackend {
       id: `act_preset_${Date.now()}`,
       approvalId: null,
       connectionId,
-      source: connectionId === "local-cli" ? "Local Gemini CLI" : "Remote (Secret URL)",
+      source: connectionId === "local-cli" ? "Local MCP channel" : "Remote (Secret URL)",
       projectId,
       action: "policy.save",
       actionLabel: "保存权限配置",
@@ -1459,7 +1459,7 @@ export class MockWorkbenchBackend {
       id: `act_pol_${Date.now()}`,
       approvalId: null,
       connectionId: policy.connectionId,
-      source: policy.connectionId === "local-cli" ? "Local Gemini CLI" : "Remote (Secret URL)",
+      source: policy.connectionId === "local-cli" ? "Local MCP channel" : "Remote (Secret URL)",
       projectId,
       action: "policy.save",
       actionLabel: "保存权限配置",
