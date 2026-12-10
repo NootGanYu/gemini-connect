@@ -879,12 +879,20 @@ class DesktopServiceController:
                         self._service = None
 
             self._worker = threading.Thread(target=worker, daemon=True)
-            self._worker.start()
-            response = {"ok": True, **self.status()}
+            start_error: BaseException | None = None
+            try:
+                self._worker.start()
+                response = {"ok": True, **self.status()}
+            except BaseException as exc:  # noqa: BLE001 - cleanup must survive any failure
+                # Defer re-raising until the detached tunnel is stopped outside the lock,
+                # otherwise a status()/Thread.start() failure leaks the old tunnel process.
+                start_error = exc
         # Tunnel teardown can block for seconds (process kill/reap); never do it
         # while holding the controller lock, or status/stop calls stall behind it.
         if deferred_stop is not None:
             self._stop_tunnel_handle(deferred_stop)
+        if start_error is not None:
+            raise start_error
         return response
 
     def _stop_worker(self, *, keep_tunnel: bool = False) -> dict[str, Any]:

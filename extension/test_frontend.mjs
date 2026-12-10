@@ -4835,4 +4835,45 @@ function makeDoc(...cards) {
   }
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat + console_3_views_and_proxy_wizard + r1_frontend_fixes)");
+// 21. Mock 端口校验与真实后端语义对齐（仅接受 1024..65535 整数；null 清空）
+{
+  const mock = new MockWorkbenchBackend("ready", { latencyMs: 0, proxyMode: "self_hosted" });
+  const seed = await mock.saveProxyWizard({
+    proxyMode: "self_hosted",
+    origin: "https://port-validation.example.test",
+    remoteAuth: "secret-url",
+    localPort: 48222,
+  });
+  assert.equal(seed.ok, true, "合法端口 48222 应保存成功");
+  assert.equal(mock.state.desktopMeta.configuredLocalPort, 48222);
+  const dash = mock.state.dashboard;
+  const savedPort = dash?.service?.port;
+  const savedLocalUrl = dash?.localChannel?.url;
+  const savedPayloadCount = mock.savedWizardPayloads.length;
+
+  for (const badPort of ["abc", 0, 70000, -1, 65536, 12.5, "   "]) {
+    const res = await mock.saveProxyWizard({
+      proxyMode: "self_hosted",
+      origin: "https://port-validation.example.test",
+      remoteAuth: "secret-url",
+      localPort: badPort,
+    });
+    assert.equal(res.ok, false, `非法端口 ${JSON.stringify(badPort)} 必须返回 ok:false`);
+    assert.ok(typeof res.error === "string" && res.error.length > 0, `非法端口 ${JSON.stringify(badPort)} 必须携带 error`);
+    assert.equal(mock.state.desktopMeta.configuredLocalPort, 48222, `非法端口 ${JSON.stringify(badPort)} 不得修改已保存配置`);
+    assert.equal(dash?.service?.port, savedPort, `非法端口 ${JSON.stringify(badPort)} 不得修改 dashboard 服务端口`);
+    assert.equal(dash?.localChannel?.url, savedLocalUrl, `非法端口 ${JSON.stringify(badPort)} 不得修改本地通道 URL`);
+    assert.equal(mock.savedWizardPayloads.length, savedPayloadCount, `非法端口 ${JSON.stringify(badPort)} 不得记录为已保存`);
+  }
+
+  const cleared = await mock.saveProxyWizard({
+    proxyMode: "self_hosted",
+    origin: "https://port-validation.example.test",
+    remoteAuth: "secret-url",
+    localPort: null,
+  });
+  assert.equal(cleared.ok, true, "null 端口仍表示显式清空并保存成功");
+  assert.equal(mock.state.desktopMeta.configuredLocalPort, null, "null 清空后 configuredLocalPort 应为 null");
+}
+
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat + console_3_views_and_proxy_wizard + r1_frontend_fixes + r2_mock_port_validation)");

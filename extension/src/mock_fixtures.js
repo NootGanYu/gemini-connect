@@ -1158,12 +1158,15 @@ export class MockWorkbenchBackend {
     const rawLocalPort = Object.prototype.hasOwnProperty.call(payload, "localPort")
       ? payload.localPort
       : payload.local_port;
-    const localPort =
-      rawLocalPort === null || rawLocalPort === "" || rawLocalPort === undefined
-        ? null
-        : Number.isFinite(Number(rawLocalPort))
-          ? Number(rawLocalPort)
-          : null;
+    let localPort = null;
+    if (rawLocalPort !== null && rawLocalPort !== undefined && rawLocalPort !== "") {
+      const numericPort =
+        typeof rawLocalPort === "number" ? rawLocalPort : Number(String(rawLocalPort).trim());
+      if (!Number.isInteger(numericPort) || numericPort < 1024 || numericPort > 65535) {
+        return { ok: false, error: "本地端口必须是 1024 到 65535 之间的整数。" };
+      }
+      localPort = numericPort;
+    }
 
     let persistedOrigin = "";
     if (proxyMode === "cloudflare_named") {

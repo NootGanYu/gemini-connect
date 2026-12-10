@@ -985,5 +985,53 @@ class ServiceRemoteEnabledTests(unittest.TestCase):
             )
 
 
+# ---------------------------------------------------------------------------
+# R2 — detached tunnel must be torn down even if start() finishing raises
+# ---------------------------------------------------------------------------
+
+class DeferredTunnelTeardownTests(unittest.TestCase):
+    def test_detached_tunnel_stopped_outside_lock_when_status_raises(self):
+        adapter = _RecordingTunnelAdapter()
+        runner = _BlockingFakeRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = DesktopServiceController(
+                Path(tmp), runner=runner, tunnel_adapter=adapter, platform="darwin"
+            )
+            # Pre-existing tunnel that start() will detach into deferred_stop.
+            stale = _RecordingTunnelHandle("https://stale.example.test", "cloudflare_quick")
+            ctrl._tunnel_handle = stale
+            ctrl._tunnel_origin = stale.origin
+            ctrl._tunnel_key = ("cloudflare_quick", 47645, "", "")
+
+            observations: list[bool] = []
+            original_stop = ctrl._stop_tunnel_handle
+
+            def wrapped(handle):
+                observations.append(ctrl._lock._is_owned())
+                original_stop(handle)
+
+            ctrl._stop_tunnel_handle = wrapped  # type: ignore[method-assign]
+
+            original_status = ctrl.status
+
+            def failing_status():
+                raise RuntimeError("simulated corrupted runtime.json")
+
+            ctrl.status = failing_status  # type: ignore[method-assign]
+            try:
+                with self.assertRaises(RuntimeError):
+                    ctrl.start({"proxy_mode": "none", "local_port": 48410})
+            finally:
+                ctrl.status = original_status  # type: ignore[method-assign]
+                try:
+                    ctrl.stop()
+                finally:
+                    ctrl._stop_tunnel_handle = original_stop  # type: ignore[method-assign]
+
+            self.assertEqual(stale.stop_calls, 1, "detached tunnel must be stopped exactly once")
+            self.assertIsNone(ctrl._tunnel_handle)
+            self.assertEqual(observations, [False], "teardown must happen outside the lock")
+
+
 if __name__ == "__main__":
     unittest.main()
