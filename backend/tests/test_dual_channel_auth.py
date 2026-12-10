@@ -1026,8 +1026,15 @@ class RuntimeVisibilityAndCliDefaultsTests(unittest.TestCase):
         self.assertEqual(dash["service"]["mcpPath"], f"/mcp/{secret}")
         self.assertEqual(dash["service"]["webFileCards"], "auto")
 
-        # Desktop companion bridge exposes matching fields.
-        api = DesktopBridgeApi(self.state)
+        # Desktop companion bridge exposes matching fields (fully isolated from host settings/launchctl).
+        from gemini_connect.proxy_adapters import CloudflaredTunnelAdapter
+
+        api = DesktopBridgeApi(
+            self.state,
+            cli_settings_path=self.state / "gemini_settings.json",
+            autostart_platform="win32",
+            tunnel_adapter=CloudflaredTunnelAdapter(which_fn=lambda: None),
+        )
         info = api.get_desktop_info()
         self.assertEqual(info["authMode"], "secret-url")
         self.assertEqual(info["mcpPath"], f"/mcp/{secret}")

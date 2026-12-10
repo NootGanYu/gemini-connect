@@ -7,10 +7,16 @@ import struct
 import sys
 
 from . import __version__
-from .config import load_config
+from .config import load_config, save_config
 from .control_store import Problem, Store
 from .i18n import save_ui_lang_pref, t, ui_language_payload
 from .owner_auth import LOCAL_CONNECTION_ID, LOCAL_MCP_PATH
+from .permission_scope import (
+    PERMISSION_PRESETS,
+    expand_permission_preset,
+    infer_permission_preset,
+    permission_presets_metadata,
+)
 from .settings import read_json, state_dir
 
 from .workspace_admin import WorkspaceError, native_add, native_remove, native_workspace_request
@@ -114,6 +120,22 @@ def dashboard(directory, store, instance, service):
         for row in summary["policies"]:
             row["policy"].setdefault("command", "ask")
             row["policy"].setdefault("commandAllowPrefixes", [])
+    plugin_keys = [
+        item["permissionKey"]
+        for item in plugins
+        if isinstance(item, dict) and item.get("permissionKey")
+    ]
+    projects_by_id = catalog_data.get("projects", {}) if isinstance(catalog_data, dict) else {}
+    commands_enabled = bool(capabilities.get("command"))
+    for row in summary["policies"]:
+        proj_spec = projects_by_id.get(row["projectId"], {}) if isinstance(projects_by_id, dict) else {}
+        proj_tasks = proj_spec.get("tasks", {}) if isinstance(proj_spec, dict) else {}
+        row["preset"] = infer_permission_preset(
+            row["policy"],
+            tasks=proj_tasks,
+            plugins=plugin_keys,
+            commands=commands_enabled,
+        )
     cfg = load_config(directory)
     has_config_file = (directory / "config.json").is_file()
     remote_enabled = (
@@ -175,11 +197,13 @@ def dashboard(directory, store, instance, service):
     return {
         "service": service_payload,
         "remoteEnabled": bool(remote_enabled),
+        "proxyMode": cfg["proxy_mode"],
         "authMode": auth_mode,
         "mcpPath": mcp_path,
         "mcpEndpoint": mcp_endpoint,
         "localChannel": local_channel,
         "webFileCards": web_file_cards,
+        "permissionPresets": permission_presets_metadata(directory=directory),
         "projects": projects,
         "registry": registry,
         "enforcement": "active" if store else "not_installed",
@@ -206,6 +230,7 @@ def dispatch(request, directory=None):
             "fileCards.reveal": {"fileRef"},
             "extension.heartbeat": set(),
             "policy.save": {"projectId", "policy", "revision"},
+            "policy.applyPreset": {"projectId", "connectionId", "preset", "revision"},
             "approvals.list": set(),
             "approvals.decide": {"id", "decision"},
             "activity.list": {"cursor"},
@@ -213,6 +238,7 @@ def dispatch(request, directory=None):
             "notes.enqueue": {"text"},
             "notes.cancel": {"id"},
             "prefs.setLanguage": {"lang"},
+            "config.update": set(),
         }
         op = request.get("op")
         if not isinstance(op, str) or op not in fields:
@@ -227,6 +253,11 @@ def dispatch(request, directory=None):
             fields[op] |= set(request) & {"mode", "cid"}
         if op == "approvals.list" and "cursor" in request:
             fields[op] = {"cursor"}
+        if op == "config.update":
+            allowed_updates = set(request) & {"local_cli_approval", "web_file_cards"}
+            if not allowed_updates:
+                return error("invalid_request", t("native.invalid_fields", directory=directory))
+            fields[op] = allowed_updates
         if request.keys() != fields[op] | {"v", "op"}:
             return error("invalid_request", t("native.invalid_fields", directory=directory))
         instance, service = health(directory)
@@ -240,6 +271,16 @@ def dispatch(request, directory=None):
             except ValueError as exc:
                 return error("invalid_request", str(exc))
             data = {"uiLanguage": ui_language_payload(directory)}
+        elif op == "config.update":
+            patch = {k: request[k] for k in ("local_cli_approval", "web_file_cards") if k in request}
+            try:
+                saved_cfg = save_config(directory, patch)
+            except ValueError as exc:
+                return error("invalid_request", str(exc))
+            data = {
+                "localCliApproval": saved_cfg["local_cli_approval"],
+                "webFileCards": saved_cfg["web_file_cards"],
+            }
         elif not store:
             return error("unavailable", t("native.service_unavailable", directory=directory))
         elif op == "notes.enqueue":
@@ -272,11 +313,47 @@ def dispatch(request, directory=None):
             data = native_remove(store.catalog(instance), request, directory=directory)
         elif op == "policy.save":
             catalog = store.catalog(instance)
+            plugin_keys = {item["permissionKey"] for item in catalog.get("plugins", [])}
+            commands_enabled = bool(catalog.get("capabilities", {}).get("command"))
             data = store.save(
                 request["projectId"], request["policy"], request["revision"], catalog["projects"],
-                {item["permissionKey"] for item in catalog.get("plugins", [])},
-                commands=bool(catalog.get("capabilities", {}).get("command")),
+                plugin_keys,
+                commands=commands_enabled,
             )
+            proj_tasks = catalog["projects"][request["projectId"]].get("tasks", {})
+            data["preset"] = infer_permission_preset(
+                data["policy"],
+                tasks=proj_tasks,
+                plugins=plugin_keys,
+                commands=commands_enabled,
+            )
+        elif op == "policy.applyPreset":
+            preset = request["preset"]
+            if not isinstance(preset, str) or preset not in PERMISSION_PRESETS:
+                return error("invalid_preset", t("approval.invalid_preset", directory=directory))
+            catalog = store.catalog(instance)
+            project_id = request["projectId"]
+            if not isinstance(project_id, str) or project_id not in catalog["projects"]:
+                return error("invalid_policy", t("approval.invalid_policy", directory=directory))
+            plugin_keys = {item["permissionKey"] for item in catalog.get("plugins", [])}
+            commands_enabled = bool(catalog.get("capabilities", {}).get("command"))
+            proj_tasks = catalog["projects"][project_id].get("tasks", {})
+            expanded = expand_permission_preset(
+                preset,
+                connection_id=request["connectionId"],
+                tasks=proj_tasks,
+                plugins=plugin_keys,
+                commands=commands_enabled,
+            )
+            data = store.save(
+                project_id,
+                expanded,
+                request["revision"],
+                catalog["projects"],
+                plugin_keys,
+                commands=commands_enabled,
+            )
+            data["preset"] = preset
         elif op == "calls.stop":
             data = store.stop_call(instance, request["id"])
         elif op == "approvals.list":

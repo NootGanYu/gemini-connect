@@ -403,7 +403,11 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
                 on_ready(origin, service, mcp_path, auth_mode)
             if cloudflared:
                 def watch():
-                    cloudflared.wait()
+                    if hasattr(cloudflared, "wait"):
+                        cloudflared.wait()
+                    elif hasattr(cloudflared, "is_running"):
+                        while cloudflared.is_running():
+                            time.sleep(0.05)
                     service.should_exit = True
 
                 threading.Thread(target=watch, daemon=True).start()
@@ -429,28 +433,34 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
 
 
 def run_app(directory, args):
-    """一体化托管模式：由桌面伴侣界面统一控制 serve/tunnel 启动、停止与授权模式。"""
-    from .desktop_ui import ServiceController, SingleInstanceGuard, load_desktop_prefs, run_desktop_companion
+    """一体化托管模式：由桌面伴侣界面统一控制本机与远程服务启动、停止与认证模式。"""
+    from .desktop_ui import DesktopServiceController, SingleInstanceGuard, run_desktop_companion
 
     guard = SingleInstanceGuard(directory)
     if not guard.acquire():
         guard.signal_existing()
         return
 
-    saved = load_desktop_prefs(directory)
-    initial_config = {
-        "mode": args.mode if args.mode is not None else saved["mode"],
-        "authMode": args.auth if args.auth is not None else saved["authMode"],
-        "origin": args.origin if args.origin is not None else saved["origin"],
-        "tunnelToken": args.tunnel_token if args.tunnel_token is not None else saved["tunnelToken"],
-        "port": args.port if args.port is not None else saved["port"],
+    patch = {}
+    if args.mode is not None:
+        patch["mode"] = args.mode
+    if args.auth is not None:
+        patch["remote_auth"] = args.auth
+    if args.origin is not None:
+        patch["origin"] = args.origin
+    if args.tunnel_token is not None:
+        patch["tunnel_token"] = args.tunnel_token
+    if args.port is not None:
+        patch["local_port"] = args.port
+
+    runtime_opts = {
         "noPlugins": bool(args.no_plugins),
         "plugins": list(args.plugin or []),
         "enablePower": bool(args.enable_power),
     }
-    controller = ServiceController(directory, initial_config)
+    controller = DesktopServiceController(directory, {**patch, **runtime_opts})
     if not args.no_autostart:
-        controller.start(initial_config)
+        controller.start(patch if patch else None)
     try:
         run_desktop_companion(
             directory,

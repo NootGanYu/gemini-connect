@@ -92,6 +92,8 @@ class DesktopUiTests(unittest.TestCase):
             run_desktop_companion(directory, controller=controller)
 
     def test_service_errors_follow_saved_language(self):
+        from gemini_connect import config as gc_config
+
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             save_ui_lang_pref(directory, "en")
@@ -101,6 +103,19 @@ class DesktopUiTests(unittest.TestCase):
             controller._worker.is_alive.return_value = True
             api = DesktopBridgeApi(directory, controller=controller)
             self.assertEqual(api.start_service()["error"], "The service is running or starting. Stop it first or select Restart.")
+            self.assertEqual(
+                api.approve_link("")["error"],
+                "OAuth pairing is only available when remote access is enabled with OAuth 2.1 authentication.",
+            )
+            gc_config.save_config(
+                directory,
+                {
+                    "remote_enabled": True,
+                    "remote_auth": "oauth",
+                    "proxy_mode": "self_hosted",
+                    "origin": "https://demo.example.com",
+                },
+            )
             self.assertEqual(api.approve_link("")["error"], "No valid pairing code found. Copy the full code or link from the confirmation page.")
 
             self.assertTrue(api.dispatch({"v": 1, "op": "prefs.setLanguage", "lang": "zh-CN"})["ok"])
@@ -194,7 +209,13 @@ class DesktopUiTests(unittest.TestCase):
             owner_url = asyncio.run(auth.authorize(client, params))
             self.assertEqual(count_pending_links(state), 1)
 
-            api = DesktopBridgeApi(state)
+            api = DesktopBridgeApi(
+                state,
+                cli_settings_path=Path(tmp) / "gemini_settings.json",
+                autostart_platform="win32",
+                tunnel_adapter=_FakeTunnelAdapter(),
+                probe_adapter=_FakeProbeAdapter(),
+            )
             info = api.get_desktop_info()
             self.assertEqual(info["mcpEndpoint"], f"{origin}/mcp")
             self.assertEqual(info["pendingLinks"], 1)
@@ -486,6 +507,8 @@ class DesktopUiTests(unittest.TestCase):
             g3.release()
 
     def test_stop_cancels_quick_tunnel_before_it_reports_an_address(self):
+        from gemini_connect.proxy_adapters import CloudflaredTunnelAdapter
+
         reading_output = threading.Event()
         tunnel_exited = threading.Event()
 
@@ -499,13 +522,15 @@ class DesktopUiTests(unittest.TestCase):
         proc.poll.return_value = None
         proc.terminate.side_effect = tunnel_exited.set
 
+        adapter = CloudflaredTunnelAdapter(
+            which_fn=lambda: "cloudflared",
+            popen_fn=lambda *_args, **_kwargs: proc,
+        )
         with (
             tempfile.TemporaryDirectory() as tmp,
             patch.dict(os.environ, {"GEMINI_CONNECT_TUNNEL_TOKEN": ""}),
-            patch("gemini_connect.cli._find_cloudflared", return_value="cloudflared"),
-            patch("gemini_connect.cli.subprocess.Popen", return_value=proc),
         ):
-            controller = ServiceController(Path(tmp))
+            controller = ServiceController(Path(tmp), tunnel_adapter=adapter)
             try:
                 self.assertTrue(controller.start({"mode": "tunnel", "port": 47645})["ok"])
                 self.assertTrue(reading_output.wait(2))
@@ -542,7 +567,8 @@ class DesktopUiTests(unittest.TestCase):
             fresh_dir = Path(tmp) / "uninitialized" / "state"
             self.assertFalse(fresh_dir.exists())
             save_desktop_prefs(fresh_dir, {"mode": "serve", "authMode": "secret-url", "port": 48000})
-            self.assertTrue((fresh_dir / "desktop_prefs.json").is_file())
+            self.assertTrue((fresh_dir / "config.json").is_file())
+            self.assertFalse((fresh_dir / "desktop_prefs.json").exists())
             tok = ensure_secret_url_token(fresh_dir)
             self.assertGreaterEqual(len(tok), 32)
             self.assertTrue((fresh_dir / "secret_url.json").is_file())
@@ -764,34 +790,21 @@ class DesktopUiTests(unittest.TestCase):
                 admin.remove("missing-ws")
 
     def test_failed_run_cleans_up_created_tunnel_process(self):
-        proc = MagicMock()
-        proc.poll.return_value = None
-        stop_calls = []
-
-        def fake_stop(target):
-            if target is not None:
-                stop_calls.append(target)
+        tunnel_adapter = _FakeTunnelAdapter(quick_origin="https://fail.trycloudflare.com")
 
         def failing_run(*_args, **_kwargs):
             raise OSError(10048, "Address already in use")
 
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            patch.dict(os.environ, {"GEMINI_CONNECT_TUNNEL_TOKEN": ""}),
-            patch("gemini_connect.cli.start_quick_tunnel_process", return_value=("https://fail.trycloudflare.com", proc)),
-            patch("gemini_connect.cli.stop_tunnel_process", side_effect=fake_stop),
-            patch("gemini_connect.cli.run", side_effect=failing_run),
-        ):
-            ctrl = ServiceController(Path(tmp))
-            res = ctrl.start({"mode": "tunnel", "port": 47645})
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = ServiceController(Path(tmp), runner=failing_run, tunnel_adapter=tunnel_adapter)
+            res = ctrl.start({"proxy_mode": "cloudflare_quick", "local_port": 47645})
             self.assertTrue(res["ok"])
-            for _ in range(40):
-                if ctrl.status()["lifecycle"] == "error":
-                    break
-                threading.Event().wait(0.05)
-            self.assertEqual(ctrl.status()["lifecycle"], "error")
-            self.assertEqual(stop_calls, [proc])
-            self.assertIsNone(ctrl._tunnel_proc)
+            st = _wait_for_lifecycle(ctrl, "error")
+            self.assertEqual(st["lifecycle"], "error")
+            self.assertFalse(st["tunnelRunning"])
+            self.assertEqual(len(tunnel_adapter.handles), 1)
+            self.assertEqual(tunnel_adapter.handles[0].stop_calls, 1)
+            self.assertFalse(tunnel_adapter.handles[0].is_running())
 
 
 class PortFallbackTests(unittest.TestCase):
@@ -879,6 +892,946 @@ class PortFallbackTests(unittest.TestCase):
                     self._make_args(port=None),
                     external_tunnel=("https://tunnel.example.com", MagicMock()),
                 )
+
+
+class _FakeTunnelHandle:
+    """In-memory Seam 4 TunnelHandle stub for deterministic offline lifecycle tests."""
+
+    def __init__(self, *, origin: str, mode: str):
+        self._origin = origin
+        self._mode = mode
+        self._running = True
+        self._returncode: int | None = None
+        self.stop_calls = 0
+
+    @property
+    def origin(self) -> str:
+        return self._origin
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    @property
+    def returncode(self) -> int | None:
+        return self._returncode
+
+    def is_running(self) -> bool:
+        return self._running
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+        self._running = False
+        if self._returncode is None:
+            self._returncode = 0
+
+    def crash(self, code: int = 1) -> None:
+        self._returncode = code
+        self._running = False
+
+
+class _FakeTunnelAdapter:
+    """Seam 4 TunnelAdapter stub supporting Quick/Named tunnels, cancellation, and error simulation."""
+
+    def __init__(
+        self,
+        *,
+        installed: bool = True,
+        quick_origin: str = "https://stub-quick.trycloudflare.com",
+        quick_error: Exception | None = None,
+        named_error: Exception | None = None,
+        block_quick_until_stop: bool = False,
+    ):
+        self.installed = installed
+        self.quick_origin = quick_origin
+        self.quick_error = quick_error
+        self.named_error = named_error
+        self.block_quick_until_stop = block_quick_until_stop
+        self.quick_started_event = threading.Event()
+        self.calls: list[tuple] = []
+        self.handles: list[_FakeTunnelHandle] = []
+
+    def detect_cloudflared(self, *, platform=None, directory=None):
+        from gemini_connect.proxy_adapters import CloudflaredStatus, cloudflared_install_hint
+
+        plat = platform or "darwin"
+        if not self.installed:
+            return CloudflaredStatus(
+                installed=False,
+                executable=None,
+                version=None,
+                platform=plat,
+                install_hint=cloudflared_install_hint(plat, directory=directory),
+            )
+        return CloudflaredStatus(
+            installed=True,
+            executable="/opt/stub/cloudflared",
+            version="cloudflared version 2026.1.0",
+            platform=plat,
+            install_hint="",
+        )
+
+    def start_quick_tunnel(self, local_port, *, stop_event=None, timeout=45.0, platform=None, directory=None):
+        from gemini_connect.proxy_adapters import TunnelStartError
+
+        self.calls.append(("quick", local_port))
+        if self.block_quick_until_stop:
+            self.quick_started_event.set()
+            while stop_event is not None and not stop_event.is_set():
+                stop_event.wait(0.02)
+            raise TunnelStartError("cancelled", "Quick Tunnel startup cancelled.")
+        if self.quick_error is not None:
+            raise self.quick_error
+        handle = _FakeTunnelHandle(origin=self.quick_origin, mode="cloudflare_quick")
+        self.handles.append(handle)
+        return handle
+
+    def start_named_tunnel(
+        self,
+        tunnel_token,
+        origin,
+        local_port,
+        *,
+        stop_event=None,
+        startup_wait=1.5,
+        platform=None,
+        directory=None,
+    ):
+        self.calls.append(("named", tunnel_token, origin, local_port))
+        if self.named_error is not None:
+            raise self.named_error
+        handle = _FakeTunnelHandle(origin=origin, mode="cloudflare_named")
+        self.handles.append(handle)
+        return handle
+
+
+class _FakeProbeAdapter:
+    """Seam 4 HealthProbeAdapter stub for deterministic offline /healthz probing."""
+
+    def __init__(self, *, ok: bool = True, status: str = "ok", http_status: int | None = 200, detail: str = "ready"):
+        self.ok = ok
+        self.status = status
+        self.http_status = http_status
+        self.detail = detail
+        self.calls: list[tuple[str, float]] = []
+
+    def probe(self, origin: str, *, timeout: float = 8.0, directory=None):
+        from gemini_connect.proxy_adapters import HealthProbeResult, probe_hint
+        from gemini_connect.settings import validate_https_origin
+
+        normalized = validate_https_origin(origin)
+        self.calls.append((normalized, timeout))
+        return HealthProbeResult(
+            ok=self.ok,
+            status=self.status,
+            url=f"{normalized}/healthz",
+            http_status=self.http_status,
+            detail=self.detail,
+            hint=probe_hint(self.status, http_status=self.http_status, directory=directory),
+            latency_ms=12,
+        )
+
+
+def _wait_for_lifecycle(ctrl, expected: str, *, timeout: float = 2.0) -> dict:
+    deadline = threading.Event()
+    for _ in range(int(timeout / 0.02)):
+        st = ctrl.status()
+        if st["lifecycle"] == expected:
+            return st
+        deadline.wait(0.02)
+    return ctrl.status()
+
+
+class DesktopServiceControllerV2Tests(unittest.TestCase):
+    def _make_fake_runner(self, recorded: list):
+        def fake_run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_tunnel=None):
+            port = args.port or 47645
+            remote_enabled = not getattr(args, "local_only", False)
+            auth_mode = getattr(args, "auth", None) or "secret-url"
+            if external_tunnel is not None:
+                origin = external_tunnel[0]
+            elif remote_enabled and getattr(args, "origin", None):
+                origin = args.origin
+            else:
+                origin = f"http://127.0.0.1:{port}"
+            if remote_enabled:
+                if auth_mode == "secret-url":
+                    secret = ensure_secret_url_token(directory)
+                    mcp_path = f"/mcp/{secret}"
+                else:
+                    mcp_path = "/mcp"
+            else:
+                mcp_path = ""
+            recorded.append({
+                "mode": mode,
+                "local_only": bool(getattr(args, "local_only", False)),
+                "auth": auth_mode,
+                "origin": origin,
+                "mcp_path": mcp_path,
+                "port": port,
+                "external_tunnel": external_tunnel is not None,
+            })
+
+            class DummySvc:
+                should_exit = False
+
+            svc = DummySvc()
+            if on_ready:
+                on_ready(origin, svc, mcp_path, auth_mode)
+            while not stop_event.is_set() and not svc.should_exit:
+                stop_event.wait(0.02)
+
+        return fake_run
+
+    def test_unified_config_interop_with_cli_and_legacy_prefs_upgrade(self):
+        from gemini_connect import config as gc_config
+        from gemini_connect.desktop_ui import DesktopServiceController
+        from gemini_connect.proxy_wizard import apply_wizard_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            # 1) Legacy desktop_prefs.json is read cleanly when config.json does not exist yet.
+            write_json(
+                state / "desktop_prefs.json",
+                {"mode": "serve", "authMode": "secret-url", "origin": "https://legacy.example.com", "port": 48123},
+            )
+            ctrl = DesktopServiceController(state)
+            st0 = ctrl.status()
+            self.assertEqual(st0["proxyMode"], "self_hosted")
+            self.assertEqual(st0["config"]["origin"], "https://legacy.example.com")
+            self.assertEqual(st0["config"]["local_port"], 48123)
+
+            # 2) CLI wizard writes config.json -> controller immediately sees new config without re-instantiation.
+            apply_wizard_config(
+                state,
+                proxy_mode="self_hosted",
+                origin="https://cli-updated.example.com",
+                remote_auth="secret-url",
+                local_port=48222,
+            )
+            st1 = ctrl.status()
+            self.assertEqual(st1["config"]["origin"], "https://cli-updated.example.com")
+            self.assertEqual(st1["config"]["local_port"], 48222)
+            self.assertTrue((state / "config.json").is_file())
+
+            # 3) Desktop controller start with config patch writes unified config.json -> CLI sees it immediately.
+            recorded = []
+            ctrl2 = DesktopServiceController(state, runner=self._make_fake_runner(recorded))
+            res = ctrl2.start({"proxy_mode": "none", "local_port": 48333})
+            self.assertTrue(res["ok"], res)
+            st2 = _wait_for_lifecycle(ctrl2, "running")
+            try:
+                self.assertFalse(st2["remoteEnabled"])
+                self.assertEqual(st2["proxyMode"], "none")
+                self.assertEqual(st2["mcpEndpoint"], "")
+                self.assertEqual(st2["localChannel"]["url"], "http://127.0.0.1:48333/mcp/local")
+                self.assertTrue(st2["localChannel"]["running"])
+                disk_cfg = gc_config.load_config(state)
+                self.assertEqual(disk_cfg["proxy_mode"], "none")
+                self.assertFalse(disk_cfg["remote_enabled"])
+                self.assertEqual(disk_cfg["local_port"], 48333)
+            finally:
+                ctrl2.stop()
+
+    def test_dual_channel_quick_named_self_hosted_and_tunnel_abnormal_exit(self):
+        from gemini_connect.desktop_ui import DesktopServiceController
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            recorded = []
+            tunnel_adapter = _FakeTunnelAdapter(quick_origin="https://quick-demo.trycloudflare.com")
+            ctrl = DesktopServiceController(
+                state,
+                runner=self._make_fake_runner(recorded),
+                tunnel_adapter=tunnel_adapter,
+            )
+
+            # A) Quick Tunnel (default remote_auth=secret-url)
+            res = ctrl.start({"proxy_mode": "cloudflare_quick", "local_port": 48400})
+            self.assertTrue(res["ok"], res)
+            st = _wait_for_lifecycle(ctrl, "running")
+            self.assertTrue(st["remoteEnabled"])
+            self.assertEqual(st["proxyMode"], "cloudflare_quick")
+            self.assertEqual(st["authMode"], "secret-url")
+            self.assertEqual(st["origin"], "https://quick-demo.trycloudflare.com")
+            self.assertTrue(st["mcpEndpoint"].startswith("https://quick-demo.trycloudflare.com/mcp/"))
+            self.assertEqual(st["localChannel"]["url"], "http://127.0.0.1:48400/mcp/local")
+            self.assertTrue(st["tunnelRunning"])
+            self.assertEqual(len(tunnel_adapter.handles), 1)
+            quick_handle = tunnel_adapter.handles[0]
+
+            # B) Simulate abnormal tunnel exit -> service stops & lifecycle becomes "error"
+            quick_handle.crash(code=2)
+            st_err = _wait_for_lifecycle(ctrl, "error")
+            self.assertEqual(st_err["lifecycle"], "error")
+            self.assertIn("2", st_err["error"])
+            self.assertFalse(st_err["tunnelRunning"])
+
+            # C) Named Tunnel
+            res_named = ctrl.start({
+                "proxy_mode": "cloudflare_named",
+                "origin": "https://named.example.com",
+                "tunnel_token": "cf-named-token-123",
+                "local_port": 48401,
+            })
+            self.assertTrue(res_named["ok"], res_named)
+            st_named = _wait_for_lifecycle(ctrl, "running")
+            self.assertEqual(st_named["origin"], "https://named.example.com")
+            self.assertEqual(st_named["proxyMode"], "cloudflare_named")
+            self.assertTrue(st_named["tunnelRunning"])
+            named_handle = tunnel_adapter.handles[-1]
+
+            # D) Switch to self_hosted via restart -> old named tunnel must be stopped cleanly
+            res_self = ctrl.restart({
+                "proxy_mode": "self_hosted",
+                "origin": "https://vps.example.com",
+                "local_port": 48402,
+            })
+            self.assertTrue(res_self["ok"], res_self)
+            st_self = _wait_for_lifecycle(ctrl, "running")
+            self.assertFalse(named_handle.is_running())
+            self.assertEqual(named_handle.stop_calls, 1)
+            self.assertEqual(st_self["proxyMode"], "self_hosted")
+            self.assertEqual(st_self["origin"], "https://vps.example.com")
+            self.assertFalse(st_self["tunnelRunning"])
+            self.assertTrue(ctrl.stop()["ok"])
+
+    def test_rotate_secret_preserves_remote_secret_workspace_policies_and_restarts(self):
+        from gemini_connect.desktop_ui import DesktopServiceController
+        from gemini_connect.owner_auth import REMOTE_SECRET_CONNECTION_ID
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            proj = state / "demo-proj"
+            proj.mkdir()
+            write_json(
+                state / "projects.json",
+                {"default": "demo", "projects": {"demo": {"root": str(proj), "instructions": [], "tasks": {}}}},
+            )
+            store = Store(state / "control.sqlite3")
+            store.sync_links("https://rot.example.com", {REMOTE_SECRET_CONNECTION_ID: "Remote"})
+            policy = {
+                "connectionId": REMOTE_SECRET_CONNECTION_ID,
+                "read": "allow",
+                "write": "ask",
+                "delete": "deny",
+                "push": "deny",
+                "power": "deny",
+                "tasks": {},
+                "plugins": {},
+            }
+            store.save("demo", policy, 0, {"demo": {"root": str(proj), "tasks": {}}}, set())
+
+            recorded = []
+            tunnel_adapter = _FakeTunnelAdapter(quick_origin="https://keep-url.trycloudflare.com")
+            ctrl = DesktopServiceController(
+                state,
+                runner=self._make_fake_runner(recorded),
+                tunnel_adapter=tunnel_adapter,
+            )
+            ctrl.start({"proxy_mode": "cloudflare_quick", "local_port": 48410})
+            st1 = _wait_for_lifecycle(ctrl, "running")
+            try:
+                old_endpoint = st1["mcpEndpoint"]
+                rot = ctrl.rotate_secret()
+                self.assertTrue(rot["ok"], rot)
+                self.assertTrue(rot["restarted"])
+                self.assertEqual(rot["connectionId"], REMOTE_SECRET_CONNECTION_ID)
+                st2 = _wait_for_lifecycle(ctrl, "running")
+                self.assertNotEqual(st2["mcpEndpoint"], old_endpoint)
+                # Tunnel handle is reused on secret rotation so trycloudflare URL stays stable.
+                self.assertEqual(len(tunnel_adapter.handles), 1)
+                self.assertTrue(tunnel_adapter.handles[0].is_running())
+                # Existing remote-secret workspace policy is completely preserved.
+                with store.tx() as db:
+                    rev, saved_policy = store.policy(db, REMOTE_SECRET_CONNECTION_ID, "demo")
+                self.assertEqual(rev, 1)
+                self.assertEqual(saved_policy["read"], "allow")
+                self.assertEqual(saved_policy["write"], "ask")
+
+                # Custom 256-bit secret rotation also works.
+                custom = "CustomSecretToken_0123456789abcdef0123456789"
+                rot_custom = ctrl.rotate_secret(custom_token=custom)
+                self.assertTrue(rot_custom["ok"], rot_custom)
+                st3 = _wait_for_lifecycle(ctrl, "running")
+                self.assertEqual(st3["mcpPath"], f"/mcp/{custom}")
+            finally:
+                ctrl.stop()
+
+
+class DesktopBridgeApiV2Tests(unittest.TestCase):
+    def _make_fake_launchctl(self):
+        loaded: set[str] = set()
+        commands: list[list[str]] = []
+
+        def runner(argv):
+            import subprocess
+
+            cmd = list(argv)
+            commands.append(cmd)
+            if len(cmd) >= 3 and cmd[0] == "launchctl":
+                sub = cmd[1]
+                if sub == "bootstrap":
+                    plist = Path(cmd[3])
+                    label = plist.stem
+                    loaded.add(f"{cmd[2]}/{label}")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if sub == "bootout":
+                    loaded.discard(cmd[2])
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if sub == "print":
+                    rc = 0 if cmd[2] in loaded else 113
+                    return subprocess.CompletedProcess(cmd, rc, "loaded" if rc == 0 else "", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        return runner, commands, loaded
+
+    def _make_fake_runner(self, recorded: list):
+        def fake_run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_tunnel=None):
+            port = args.port or 47645
+            remote_enabled = not getattr(args, "local_only", False)
+            auth_mode = getattr(args, "auth", None) or "secret-url"
+            if external_tunnel is not None:
+                origin = external_tunnel[0]
+            elif remote_enabled and getattr(args, "origin", None):
+                origin = args.origin
+            else:
+                origin = f"http://127.0.0.1:{port}"
+            if remote_enabled:
+                if auth_mode == "secret-url":
+                    secret = ensure_secret_url_token(directory)
+                    mcp_path = f"/mcp/{secret}"
+                else:
+                    mcp_path = "/mcp"
+            else:
+                mcp_path = ""
+            recorded.append({
+                "mode": mode,
+                "local_only": bool(getattr(args, "local_only", False)),
+                "auth": auth_mode,
+                "origin": origin,
+                "mcp_path": mcp_path,
+                "port": port,
+            })
+
+            class DummySvc:
+                should_exit = False
+
+            svc = DummySvc()
+            if on_ready:
+                on_ready(origin, svc, mcp_path, auth_mode)
+            while not stop_event.is_set() and not svc.should_exit:
+                stop_event.wait(0.02)
+
+        return fake_run
+
+    def test_get_desktop_info_dual_channel_minimal_exposure_and_integrations(self):
+        from gemini_connect import config as gc_config
+        from gemini_connect.desktop_ui import DesktopServiceController
+        from gemini_connect.owner_auth import LOCAL_CONNECTION_ID, REMOTE_SECRET_CONNECTION_ID
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            cli_settings = root / "gemini" / "settings.json"
+            launch_agents = root / "LaunchAgents"
+            launchctl, _, _ = self._make_fake_launchctl()
+            tunnel_adapter = _FakeTunnelAdapter()
+            probe_adapter = _FakeProbeAdapter()
+            recorded = []
+
+            local_tok = gc_config.ensure_local_token(state)
+            ctrl = DesktopServiceController(
+                state,
+                runner=self._make_fake_runner(recorded),
+                tunnel_adapter=tunnel_adapter,
+                probe_adapter=probe_adapter,
+                platform="darwin",
+            )
+            api = DesktopBridgeApi(
+                state,
+                controller=ctrl,
+                cli_settings_path=cli_settings,
+                autostart_platform="darwin",
+                autostart_launch_agents_dir=launch_agents,
+                autostart_runner=launchctl,
+                autostart_executable="/opt/stub/gemini-connect",
+                tunnel_adapter=tunnel_adapter,
+                probe_adapter=probe_adapter,
+                platform="darwin",
+            )
+
+            # 1) Local-only running state
+            self.assertTrue(api.start_service({"proxy_mode": "none", "local_port": 48500})["ok"])
+            _wait_for_lifecycle(ctrl, "running")
+            try:
+                info = api.get_desktop_info()
+                self.assertEqual(info["lifecycle"], "running")
+                self.assertFalse(info["remoteEnabled"])
+                self.assertEqual(info["proxyMode"], "none")
+                self.assertEqual(info["localChannel"]["url"], "http://127.0.0.1:48500/mcp/local")
+                self.assertEqual(info["localChannel"]["connectionId"], LOCAL_CONNECTION_ID)
+                self.assertEqual(info["localChannel"]["approvalMode"], "delegate_cli")
+                self.assertTrue(info["localChannel"]["running"])
+                self.assertFalse(info["remoteChannel"]["enabled"])
+                self.assertFalse(info["remoteChannel"]["running"])
+                self.assertFalse(info["remoteChannel"]["hasTunnelToken"])
+                self.assertFalse(info["remoteChannel"]["hasSecretToken"])
+                self.assertFalse(info["remoteChannel"]["oauthPairingAllowed"])
+                self.assertEqual(info["webFileCards"], "auto")
+                self.assertEqual(info["cliIntegration"]["status"], "not_configured")
+                self.assertEqual(info["autostart"]["status"], "not_installed")
+                self.assertTrue(info["cloudflared"]["installed"])
+                self.assertEqual([p["id"] for p in info["permissionPresets"]], ["readonly", "standard", "full_trust"])
+
+                # 2) Switch to Named Tunnel with secret token -> raw tunnel_token & local_token never leaked!
+                raw_tunnel_token = "cf-super-secret-tunnel-token-999"
+                self.assertTrue(
+                    api.restart_service({
+                        "proxy_mode": "cloudflare_named",
+                        "origin": "https://named-info.example.com",
+                        "tunnel_token": raw_tunnel_token,
+                        "local_port": 48500,
+                    })["ok"]
+                )
+                _wait_for_lifecycle(ctrl, "running")
+                info2 = api.get_desktop_info()
+                self.assertTrue(info2["remoteEnabled"])
+                self.assertEqual(info2["remoteChannel"]["proxyMode"], "cloudflare_named")
+                self.assertEqual(info2["remoteChannel"]["origin"], "https://named-info.example.com")
+                self.assertEqual(info2["remoteChannel"]["authMode"], "secret-url")
+                self.assertEqual(info2["remoteChannel"]["connectionId"], REMOTE_SECRET_CONNECTION_ID)
+                self.assertTrue(info2["remoteChannel"]["hasTunnelToken"])
+                self.assertTrue(info2["remoteChannel"]["hasSecretToken"])
+                self.assertTrue(info2["remoteChannel"]["mcpEndpoint"].startswith("https://named-info.example.com/mcp/"))
+                self.assertFalse(info2["remoteChannel"]["oauthPairingAllowed"])
+                serialized = json.dumps(info2)
+                self.assertNotIn(raw_tunnel_token, serialized)
+                self.assertNotIn(local_tok, serialized)
+            finally:
+                ctrl.stop()
+
+    def test_config_toggles_and_secret_rotation_bridge(self):
+        from gemini_connect import config as gc_config
+        from gemini_connect.desktop_ui import DesktopServiceController
+        from gemini_connect.owner_auth import REMOTE_SECRET_CONNECTION_ID
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            launchctl, _, _ = self._make_fake_launchctl()
+            recorded = []
+            ctrl = DesktopServiceController(state, runner=self._make_fake_runner(recorded))
+            api = DesktopBridgeApi(
+                state,
+                controller=ctrl,
+                cli_settings_path=root / "settings.json",
+                autostart_platform="darwin",
+                autostart_launch_agents_dir=root / "LaunchAgents",
+                autostart_runner=launchctl,
+                tunnel_adapter=_FakeTunnelAdapter(),
+                probe_adapter=_FakeProbeAdapter(),
+            )
+
+            # Local CLI approval toggle
+            r1 = api.set_local_cli_approval("desktop_approval")
+            self.assertTrue(r1["ok"], r1)
+            self.assertEqual(r1["localCliApproval"], "desktop_approval")
+            self.assertEqual(gc_config.load_config(state)["local_cli_approval"], "desktop_approval")
+            self.assertFalse(api.set_local_cli_approval("bogus")["ok"])
+
+            # Web file cards toggle
+            r2 = api.set_web_file_cards("off")
+            self.assertTrue(r2["ok"], r2)
+            self.assertEqual(r2["webFileCards"], "off")
+            self.assertEqual(gc_config.load_config(state)["web_file_cards"], "off")
+            self.assertFalse(api.set_web_file_cards("invalid")["ok"])
+
+            # Rotate remote secret (auto + custom + invalid)
+            self.assertTrue(
+                api.start_service({
+                    "proxy_mode": "self_hosted",
+                    "origin": "https://rot-api.example.com",
+                    "local_port": 48510,
+                })["ok"]
+            )
+            _wait_for_lifecycle(ctrl, "running")
+            try:
+                old_ep = api.get_desktop_info()["mcpEndpoint"]
+                rot = api.rotate_remote_secret()
+                self.assertTrue(rot["ok"], rot)
+                self.assertEqual(rot["connectionId"], REMOTE_SECRET_CONNECTION_ID)
+                self.assertTrue(rot["restarted"])
+                _wait_for_lifecycle(ctrl, "running")
+                new_ep = api.get_desktop_info()["mcpEndpoint"]
+                self.assertNotEqual(new_ep, old_ep)
+
+                custom = "MyCustomBridgeSecretToken_0123456789abcdef"
+                rot2 = api.rotate_remote_secret(custom_token=custom)
+                self.assertTrue(rot2["ok"], rot2)
+                _wait_for_lifecycle(ctrl, "running")
+                self.assertEqual(api.get_desktop_info()["mcpEndpoint"], f"https://rot-api.example.com/mcp/{custom}")
+
+                self.assertFalse(api.rotate_remote_secret(custom_token="too-short")["ok"])
+            finally:
+                ctrl.stop()
+
+    def test_cli_integration_and_autostart_bridges_isolated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            cli_settings = root / "gemini" / "settings.json"
+            cli_settings.parent.mkdir(parents=True)
+            cli_settings.write_text(
+                json.dumps({"theme": "dark", "mcpServers": {"other": {"httpUrl": "http://127.0.0.1:9999/mcp"}}}),
+                encoding="utf-8",
+            )
+            launch_agents = root / "LaunchAgents"
+            launchctl, commands, _ = self._make_fake_launchctl()
+
+            api = DesktopBridgeApi(
+                state,
+                cli_settings_path=cli_settings,
+                autostart_platform="darwin",
+                autostart_launch_agents_dir=launch_agents,
+                autostart_runner=launchctl,
+                autostart_executable="/opt/stub/gemini-connect",
+                tunnel_adapter=_FakeTunnelAdapter(),
+                probe_adapter=_FakeProbeAdapter(),
+            )
+
+            # Gemini CLI bridge: status -> install -> status -> uninstall
+            st0 = api.get_cli_integration_status()
+            self.assertTrue(st0["ok"])
+            self.assertFalse(st0["configured"])
+
+            inst = api.install_cli_integration()
+            self.assertTrue(inst["ok"], inst)
+            self.assertEqual(inst["action"], "installed")
+            self.assertTrue(inst["in_sync"])
+            # Never return raw Bearer token in API response
+            from gemini_connect.config import read_local_token
+
+            tok = read_local_token(state)
+            self.assertIsNotNone(tok)
+            self.assertNotIn(tok, json.dumps(inst))
+
+            written = json.loads(cli_settings.read_text(encoding="utf-8"))
+            self.assertEqual(written["theme"], "dark")
+            self.assertIn("other", written["mcpServers"])
+            self.assertIn("gemini-connect", written["mcpServers"])
+
+            st1 = api.get_cli_integration_status()
+            self.assertTrue(st1["ok"])
+            self.assertEqual(st1["status"], "synced")
+
+            uninst = api.uninstall_cli_integration()
+            self.assertTrue(uninst["ok"], uninst)
+            self.assertTrue(uninst["removed"])
+            written_after = json.loads(cli_settings.read_text(encoding="utf-8"))
+            self.assertNotIn("gemini-connect", written_after["mcpServers"])
+            self.assertIn("other", written_after["mcpServers"])
+
+            # macOS autostart bridge: status -> install -> status -> uninstall
+            as0 = api.get_autostart_status()
+            self.assertTrue(as0["ok"])
+            self.assertTrue(as0["supported"])
+            self.assertFalse(as0["installed"])
+
+            as_inst = api.install_autostart()
+            self.assertTrue(as_inst["ok"], as_inst)
+            self.assertTrue(as_inst["installed"])
+            self.assertTrue(as_inst["loaded"])
+            self.assertTrue(Path(as_inst["plist_path"]).is_file())
+            self.assertTrue(any(c[0] == "launchctl" and c[1] == "bootstrap" for c in commands))
+
+            as1 = api.get_autostart_status()
+            self.assertEqual(as1["status"], "active")
+
+            as_un = api.uninstall_autostart()
+            self.assertTrue(as_un["ok"], as_un)
+            self.assertTrue(as_un["removed"])
+            self.assertFalse(Path(as_inst["plist_path"]).exists())
+
+            # Windows autostart bridge returns explicit unsupported + docs_hint
+            win_api = DesktopBridgeApi(
+                state,
+                cli_settings_path=cli_settings,
+                autostart_platform="win32",
+                tunnel_adapter=_FakeTunnelAdapter(),
+                probe_adapter=_FakeProbeAdapter(),
+            )
+            win_st = win_api.get_autostart_status()
+            self.assertTrue(win_st["ok"])
+            self.assertFalse(win_st["supported"])
+            self.assertTrue(bool(win_st["docs_hint"]))
+            win_inst = win_api.install_autostart()
+            self.assertFalse(win_inst["ok"])
+            self.assertFalse(win_inst["supported"])
+            self.assertTrue(bool(win_inst["docs_hint"]))
+
+    def test_proxy_wizard_bridge_templates_cloudflared_probe_and_save(self):
+        from gemini_connect import config as gc_config
+        from gemini_connect.desktop_ui import DesktopServiceController
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            launchctl, _, _ = self._make_fake_launchctl()
+            recorded = []
+            tunnel_adapter = _FakeTunnelAdapter(installed=True)
+            probe_ok = _FakeProbeAdapter(ok=True, status="ok", http_status=200)
+            ctrl = DesktopServiceController(
+                state,
+                runner=self._make_fake_runner(recorded),
+                tunnel_adapter=tunnel_adapter,
+                probe_adapter=probe_ok,
+                platform="darwin",
+            )
+            api = DesktopBridgeApi(
+                state,
+                controller=ctrl,
+                cli_settings_path=root / "settings.json",
+                autostart_platform="darwin",
+                autostart_launch_agents_dir=root / "LaunchAgents",
+                autostart_runner=launchctl,
+                tunnel_adapter=tunnel_adapter,
+                probe_adapter=probe_ok,
+                platform="darwin",
+            )
+
+            # Templates
+            nginx = api.render_proxy_template("nginx", "https://mcp.example.com", 48600)
+            self.assertTrue(nginx["ok"], nginx)
+            self.assertIn("access_log off;", nginx["template"])
+            self.assertIn("127.0.0.1:48600", nginx["template"])
+
+            caddy = api.render_proxy_template("caddy", "https://mcp.example.com", 48600)
+            self.assertTrue(caddy["ok"], caddy)
+            self.assertIn("log_skip /mcp/*", caddy["template"])
+
+            self.assertFalse(api.render_proxy_template("apache", "https://mcp.example.com")["ok"])
+            self.assertFalse(api.render_proxy_template("nginx", "http://insecure.example.com")["ok"])
+
+            # cloudflared detection + public /healthz probe
+            cf = api.check_cloudflared()
+            self.assertTrue(cf["ok"])
+            self.assertTrue(cf["installed"])
+
+            pr = api.probe_proxy_origin("https://mcp.example.com")
+            self.assertTrue(pr["ok"])
+            self.assertEqual(pr["status"], "ok")
+            self.assertEqual(pr["url"], "https://mcp.example.com/healthz")
+
+            bad_pr = api.probe_proxy_origin("http://not-https.example.com")
+            self.assertFalse(bad_pr["ok"])
+            self.assertEqual(bad_pr["status"], "invalid_origin")
+
+            # Failing probe adapter returns structured hint
+            failing_api = DesktopBridgeApi(
+                state,
+                cli_settings_path=root / "settings.json",
+                autostart_platform="darwin",
+                autostart_launch_agents_dir=root / "LaunchAgents",
+                autostart_runner=launchctl,
+                tunnel_adapter=_FakeTunnelAdapter(installed=False),
+                probe_adapter=_FakeProbeAdapter(ok=False, status="bad_gateway", http_status=502, detail="HTTP 502"),
+                platform="darwin",
+            )
+            fail_cf = failing_api.check_cloudflared()
+            self.assertTrue(fail_cf["ok"])
+            self.assertFalse(fail_cf["installed"])
+            self.assertIn("brew install cloudflared", fail_cf["installHint"])
+            fail_pr = failing_api.probe_proxy_origin("https://mcp.example.com")
+            self.assertFalse(fail_pr["ok"])
+            self.assertEqual(fail_pr["status"], "bad_gateway")
+            self.assertTrue(bool(fail_pr["hint"]))
+
+            # Start service in local-only mode, then save Named Tunnel via wizard -> persists & restarts
+            self.assertTrue(api.start_service({"proxy_mode": "none", "local_port": 48600})["ok"])
+            _wait_for_lifecycle(ctrl, "running")
+            try:
+                saved = api.save_proxy_wizard({
+                    "proxyMode": "cloudflare_named",
+                    "origin": "https://named-wiz.example.com",
+                    "tunnelToken": "cf-wizard-secret-tok",
+                    "remoteAuth": "secret-url",
+                    "localPort": 48600,
+                    "probe": True,
+                })
+                self.assertTrue(saved["ok"], saved)
+                self.assertTrue(saved["restarted"])
+                self.assertTrue(saved["probe"]["ok"])
+                self.assertTrue(saved["hasTunnelToken"])
+                self.assertNotIn("cf-wizard-secret-tok", json.dumps(saved))
+                _wait_for_lifecycle(ctrl, "running")
+                self.assertEqual(gc_config.load_config(state)["tunnel_token"], "cf-wizard-secret-tok")
+
+                # Wizard state reflects saved config without exposing raw tunnel_token
+                wstate = api.get_proxy_wizard_state()
+                self.assertTrue(wstate["ok"])
+                self.assertEqual(wstate["proxyMode"], "cloudflare_named")
+                self.assertTrue(wstate["hasTunnelToken"])
+                self.assertNotIn("cf-wizard-secret-tok", json.dumps(wstate))
+
+                # Updating origin without re-entering tunnelToken preserves saved tunnel_token!
+                saved2 = api.save_proxy_wizard({
+                    "proxyMode": "cloudflare_named",
+                    "origin": "https://named-wiz2.example.com",
+                    "remoteAuth": "secret-url",
+                })
+                self.assertTrue(saved2["ok"], saved2)
+                self.assertEqual(gc_config.load_config(state)["tunnel_token"], "cf-wizard-secret-tok")
+                self.assertEqual(gc_config.load_config(state)["origin"], "https://named-wiz2.example.com")
+            finally:
+                ctrl.stop()
+
+    def test_oauth_pairing_gate_only_allowed_in_oauth_mode(self):
+        from gemini_connect import config as gc_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            origin = "https://oauth-gate.example.com"
+            launchctl, _, _ = self._make_fake_launchctl()
+            api = DesktopBridgeApi(
+                state,
+                cli_settings_path=root / "settings.json",
+                autostart_platform="darwin",
+                autostart_launch_agents_dir=root / "LaunchAgents",
+                autostart_runner=launchctl,
+                tunnel_adapter=_FakeTunnelAdapter(),
+                probe_adapter=_FakeProbeAdapter(),
+            )
+
+            # Prepare a real pending OAuth ticket in owner.sqlite3
+            auth = OwnerAuth(state / "owner.sqlite3", origin, "registered project permissions")
+            client = OAuthClientInformationFull(
+                client_id="client-gate",
+                redirect_uris=["https://oauth-redirect.googleusercontent.com/r/gate"],
+            )
+            params = AuthorizationParams(
+                state="st-gate",
+                scopes=[SCOPE],
+                code_challenge="challenge",
+                redirect_uri="https://oauth-redirect.googleusercontent.com/r/gate",
+                redirect_uri_provided_explicitly=True,
+                resource=origin + "/mcp",
+            )
+            owner_url = asyncio.run(auth.authorize(client, params))
+
+            # 1) Local-only mode -> rejected
+            gc_config.save_config(state, {"remote_enabled": False, "proxy_mode": "none", "remote_auth": "secret-url"})
+            r_local = api.approve_link(owner_url)
+            self.assertFalse(r_local["ok"])
+            self.assertEqual(r_local["code"], "oauth_disabled")
+            self.assertEqual(count_pending_links(state), 1)
+
+            # 2) Remote secret-url mode -> rejected
+            gc_config.save_config(
+                state,
+                {"remote_enabled": True, "proxy_mode": "self_hosted", "origin": origin, "remote_auth": "secret-url"},
+            )
+            write_json(
+                state / "runtime.json",
+                {
+                    "port": 47645,
+                    "origin": origin,
+                    "nonce": "n-sec",
+                    "remoteEnabled": True,
+                    "authMode": "secret-url",
+                    "mcpPath": f"/mcp/{ensure_secret_url_token(state)}",
+                },
+            )
+            r_sec = api.approve_link(owner_url)
+            self.assertFalse(r_sec["ok"])
+            self.assertEqual(r_sec["code"], "oauth_disabled")
+            self.assertEqual(api.get_desktop_info()["pendingLinks"], 0)
+            self.assertEqual(count_pending_links(state), 1)
+
+            # 3) Remote OAuth mode -> allowed & approves pending link
+            gc_config.save_config(
+                state,
+                {"remote_enabled": True, "proxy_mode": "self_hosted", "origin": origin, "remote_auth": "oauth"},
+            )
+            write_json(
+                state / "runtime.json",
+                {
+                    "port": 47645,
+                    "origin": origin,
+                    "nonce": "n-oa",
+                    "remoteEnabled": True,
+                    "authMode": "oauth",
+                    "mcpPath": "/mcp",
+                },
+            )
+            info_oa = api.get_desktop_info()
+            self.assertTrue(info_oa["remoteChannel"]["oauthPairingAllowed"])
+            self.assertEqual(info_oa["pendingLinks"], 1)
+            r_oa = api.approve_link(owner_url)
+            self.assertTrue(r_oa["ok"], r_oa)
+            self.assertEqual(count_pending_links(state), 0)
+
+    def test_permission_presets_bridge_offline_and_online(self):
+        from gemini_connect.owner_auth import REMOTE_SECRET_CONNECTION_ID
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            proj = root / "demo"
+            proj.mkdir()
+            projects_map = {"demo": {"root": str(proj), "instructions": [], "tasks": {"build": {"argv": ["make"]}}}}
+            write_json(state / "projects.json", {"default": "demo", "projects": projects_map})
+            launchctl, _, _ = self._make_fake_launchctl()
+            api = DesktopBridgeApi(
+                state,
+                cli_settings_path=root / "settings.json",
+                autostart_platform="darwin",
+                autostart_launch_agents_dir=root / "LaunchAgents",
+                autostart_runner=launchctl,
+                tunnel_adapter=_FakeTunnelAdapter(),
+                probe_adapter=_FakeProbeAdapter(),
+            )
+
+            presets = api.get_permission_presets()
+            self.assertTrue(presets["ok"])
+            self.assertEqual([p["id"] for p in presets["presets"]], ["readonly", "standard", "full_trust"])
+
+            # 1) Offline preset save directly writes to control.sqlite3
+            with patch("gemini_connect.native_host.health", return_value=(None, {})):
+                off = api.apply_permission_preset("demo", "standard", connection_id=REMOTE_SECRET_CONNECTION_ID)
+            self.assertTrue(off["ok"], off)
+            self.assertEqual(off["preset"], "standard")
+            self.assertEqual(off["revision"], 1)
+            self.assertEqual(off["policy"]["read"], "allow")
+            self.assertEqual(off["policy"]["write"], "ask")
+            self.assertEqual(off["policy"]["tasks"], {"build": "ask"})
+
+            # 2) Online preset save routes via native_host.dispatch("policy.applyPreset")
+            origin = "https://preset-bridge.example.com"
+            store = Store(state / "control.sqlite3", note_instance=origin)
+            store.register_catalog(
+                origin,
+                {"default": "demo", "projects": projects_map, "plugins": [], "capabilities": {"command": True}},
+                {REMOTE_SECRET_CONNECTION_ID: "Remote"},
+            )
+            store.sync_links(origin, {REMOTE_SECRET_CONNECTION_ID: "Remote"})
+            with patch("gemini_connect.native_host.health", return_value=(origin, {})):
+                on = api.apply_permission_preset("demo", "full_trust", connection_id=REMOTE_SECRET_CONNECTION_ID)
+                self.assertTrue(on["ok"], on)
+                self.assertEqual(on["preset"], "full_trust")
+                self.assertEqual(on["revision"], 2)
+                dash = api.dispatch({"v": 1, "op": "dashboard.get"})["data"]
+                self.assertEqual(dash["policies"][0]["preset"], "full_trust")
+
+                bad = api.apply_permission_preset("demo", "not-a-preset", connection_id=REMOTE_SECRET_CONNECTION_ID)
+                self.assertFalse(bad["ok"])
 
 
 if __name__ == "__main__":
