@@ -211,6 +211,10 @@ PROBE_JS = f"""
   const deny = /^(don't allow|do not allow|deny|decline|reject|\\u4e0d\\u5141\\u8bb8|\\u62d2\\u7edd|\\u62d2\\u7d55)$/;
   const allowButton = buttons.find((el) => allow.test(buttonText(el)));
   const denyButton = buttons.find((el) => deny.test(buttonText(el)));
+  const approvalCards = [...document.querySelectorAll(
+    'remy-confirmation-card-v2, gem-banner.remy-confirmation-card-v2'
+  )];
+  const approvalCard = approvalCards.some((el) => /let gemini use|choose to let gemini|\\u8ba9 gemini \\u4f7f\\u7528|\\u5141\\u8bb8 gemini/i.test(el.textContent || ''));
   const login = location.href.includes('accounts.google.com') || location.href.includes('servicelogin');
   const loginCta = [...document.querySelectorAll('button,a')].some((el) => isVisible(el)
     && /^(sign in|\\u767b\\u5f55|\\u767b\\u5165)$/.test(buttonText(el)));
@@ -238,7 +242,7 @@ PROBE_JS = f"""
     input_empty: inputs.length > 0 && (inputs[0].innerText || '').trim().length === 0,
     send_enabled: sendButtons.some((el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true'),
     generating: stopButtons.length > 0,
-    approval_card: !!(allowButton && denyButton),
+    approval_card: !!(approvalCard || (allowButton && denyButton)),
     captcha_required: captcha,
     rate_limited: rate,
     task_button: !!taskButton,
