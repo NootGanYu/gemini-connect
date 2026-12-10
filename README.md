@@ -156,6 +156,7 @@ Use the unified **Proxy Setup Wizard** to expose the Remote Channel safely to **
   gemini-connect setup
   ```
 - **Desktop Companion:** Open **Connect → Remote Web / Desktop → Proxy Setup Wizard**.
+- **Scripted / automation mode:** `gemini-connect setup --json` writes exactly one JSON document to stdout (interactive prompts go to stderr). The raw tunnel token is never echoed back — use `hasTunnelToken` / `config.has_tunnel_token` to detect whether one is stored. Omitting `--port` keeps the previously saved port.
 
 ### Supported Proxy Modes
 

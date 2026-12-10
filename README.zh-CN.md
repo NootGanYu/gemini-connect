@@ -154,6 +154,7 @@ gemini-connect cli uninstall                # 仅移除 gemini-connect 条目
   gemini-connect setup
   ```
 - **桌面伴侣图形向导：** 打开 **「接入」→「远程网页 / 桌面端」→ 启动/编辑代理配置向导**。
+- **脚本 / 自动化模式：** `gemini-connect setup --json` 在 stdout 只输出一份 JSON 文档（交互提示全部走 stderr）。原始隧道 Token 不会被回显，可用 `hasTunnelToken` / `config.has_tunnel_token` 判断是否已保存；省略 `--port` 时保留此前保存的端口。
 
 ### 三种代理方案
 
