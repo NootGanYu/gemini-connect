@@ -104,6 +104,12 @@ function normalizePolicy(raw, connectionId, project, installedPlugins = [], with
   return normalized;
 }
 
+function formatConfiguredPort(raw) {
+  if (raw === null || raw === undefined || raw === "") return "";
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? String(Math.trunc(num)) : "";
+}
+
 function createEmptyWizardState() {
   return {
     open: false,
@@ -112,6 +118,7 @@ function createEmptyWizardState() {
     tunnelToken: "",
     hasTunnelToken: false,
     localPort: "",
+    effectivePort: null,
     templateKind: "nginx",
     templateText: "",
     templateLoading: false,
@@ -212,6 +219,7 @@ export function createConsoleController({
   let countdownTimer = null;
   let toastTimer = null;
   let unsubLang = null;
+  let templateReqSeq = 0;
 
   function showToast(message, tone = "info") {
     const toast = $("toast");
@@ -484,21 +492,35 @@ export function createConsoleController({
 
   function renderAll() {
     const activeEl = doc.activeElement;
-    const keepNoteFocus = activeEl?.dataset?.noteInput === "1";
-    const selStart = keepNoteFocus ? activeEl.selectionStart : null;
-    const selEnd = keepNoteFocus ? activeEl.selectionEnd : null;
-
-    updateHeaderAndBanners();
     const connectEl = $("panel-connect");
     const workspacesEl = $("panel-workspaces");
     const activityEl = $("panel-activity");
+    const panelEls = [connectEl, workspacesEl, activityEl].filter(Boolean);
+    const activePanel = activeEl ? panelEls.find((p) => p === activeEl || p.contains?.(activeEl)) : null;
+    const keepNoteFocus =
+      activeEl?.dataset?.noteInput === "1" || activeEl?.getAttribute?.("data-note-input") === "1";
+    const activeDataField =
+      !keepNoteFocus && activePanel
+        ? activeEl?.getAttribute?.("data-field") || activeEl?.dataset?.field || ""
+        : "";
+    const keepSelector = keepNoteFocus
+      ? '[data-note-input="1"]'
+      : activeDataField && /^[a-zA-Z0-9_-]+$/.test(activeDataField)
+        ? `[data-field="${activeDataField}"]`
+        : "";
+    const selStart =
+      keepSelector && typeof activeEl?.selectionStart === "number" ? activeEl.selectionStart : null;
+    const selEnd =
+      keepSelector && typeof activeEl?.selectionEnd === "number" ? activeEl.selectionEnd : null;
+
+    updateHeaderAndBanners();
     if (connectEl) renderConnectPanel(connectEl, state, handlers);
     if (workspacesEl) renderWorkspacesPanel(workspacesEl, state, handlers);
     if (activityEl) renderActivityHubPanel(activityEl, state, handlers);
     renderWizard();
 
-    if (keepNoteFocus) {
-      const nextInput = doc.querySelector('[data-note-input="1"]');
+    if (keepSelector && (!activePanel || !activePanel.hidden)) {
+      const nextInput = activePanel?.querySelector?.(keepSelector) ?? doc.querySelector?.(keepSelector);
       if (nextInput && !nextInput.disabled) {
         nextInput.focus?.();
         if (selStart !== null && selEnd !== null) {
@@ -583,23 +605,29 @@ export function createConsoleController({
   async function refreshWizardTemplate() {
     const wiz = state.wizard;
     if (!wiz.open || wiz.proxyMode !== "self_hosted") return;
+    const seq = ++templateReqSeq;
     const targetOrigin = (wiz.origin || "").trim() || "https://mcp.example.com";
-    const parsedPort = wiz.localPort ? Number.parseInt(String(wiz.localPort), 10) : null;
+    const rawPort = String(wiz.localPort ?? "").trim();
+    const parsedPort = rawPort ? Number.parseInt(rawPort, 10) : null;
+    const previewPort = Number.isFinite(parsedPort)
+      ? parsedPort
+      : Number.isFinite(Number(wiz.effectivePort)) && Number(wiz.effectivePort) > 0
+        ? Number(wiz.effectivePort)
+        : null;
     wiz.templateLoading = true;
     wiz.templateError = "";
     renderWizard();
+    const isCurrent = () =>
+      seq === templateReqSeq && state.wizard === wiz && state.wizard.open && state.wizard.proxyMode === "self_hosted";
     try {
       const fn = backend.renderProxyTemplate;
       if (typeof fn !== "function") {
+        if (!isCurrent()) return;
         wiz.templateText = "";
         wiz.templateError = t("wizard.templateNeedOrigin");
       } else {
-        const res = await fn.call(
-          backend,
-          wiz.templateKind,
-          targetOrigin,
-          Number.isFinite(parsedPort) ? parsedPort : null
-        );
+        const res = await fn.call(backend, wiz.templateKind, targetOrigin, previewPort);
+        if (!isCurrent()) return;
         if (res?.ok && res.template) {
           wiz.templateText = res.template;
           wiz.templateError = "";
@@ -609,11 +637,14 @@ export function createConsoleController({
         }
       }
     } catch (err) {
+      if (!isCurrent()) return;
       wiz.templateText = "";
       wiz.templateError = err?.message || t("wizard.templateNeedOrigin");
     } finally {
-      wiz.templateLoading = false;
-      renderWizard();
+      if (isCurrent()) {
+        wiz.templateLoading = false;
+        renderWizard();
+      }
     }
   }
 
@@ -625,7 +656,12 @@ export function createConsoleController({
       wiz.proxyMode = info.proxyMode || info.config?.proxy_mode || "none";
       wiz.origin = info.config?.origin || info.origin || "";
       wiz.hasTunnelToken = Boolean(info.remoteChannel?.hasTunnelToken || info.config?.has_tunnel_token);
-      wiz.localPort = info.config?.local_port ? String(info.config.local_port) : "";
+      wiz.localPort = formatConfiguredPort(info.config?.local_port);
+      const fallbackEffPort = info.localChannel?.port ?? state.dashboard?.service?.port;
+      wiz.effectivePort =
+        fallbackEffPort != null && Number.isFinite(Number(fallbackEffPort)) && Number(fallbackEffPort) > 0
+          ? Number(fallbackEffPort)
+          : null;
       wiz.remoteAuth = info.authMode || info.config?.remote_auth || "secret-url";
       wiz.cloudflared = info.cloudflared || null;
       wiz.advancedOpen = false;
@@ -636,11 +672,16 @@ export function createConsoleController({
     if (typeof backend.getProxyWizardState === "function") {
       try {
         const res = await backend.getProxyWizardState();
-        if (res?.ok) {
+        if (res?.ok && state.wizard === wiz && state.wizard.open) {
           state.wizard.proxyMode = res.proxyMode || res.config?.proxy_mode || state.wizard.proxyMode;
           state.wizard.origin = res.origin || res.config?.origin || state.wizard.origin;
           state.wizard.hasTunnelToken = Boolean(res.hasTunnelToken || res.config?.has_tunnel_token);
-          state.wizard.localPort = res.effectivePort ? String(res.effectivePort) : state.wizard.localPort;
+          if (res.config && Object.prototype.hasOwnProperty.call(res.config, "local_port")) {
+            state.wizard.localPort = formatConfiguredPort(res.config.local_port);
+          }
+          if (res.effectivePort != null && Number.isFinite(Number(res.effectivePort)) && Number(res.effectivePort) > 0) {
+            state.wizard.effectivePort = Number(res.effectivePort);
+          }
           state.wizard.remoteAuth = res.remoteAuth || res.config?.remote_auth || "secret-url";
           state.wizard.cloudflared = res.cloudflared || state.wizard.cloudflared;
           renderWizard();
@@ -648,12 +689,13 @@ export function createConsoleController({
       } catch {}
     }
 
-    if (state.wizard.proxyMode === "self_hosted") {
+    if (state.wizard === wiz && state.wizard.open && state.wizard.proxyMode === "self_hosted") {
       await refreshWizardTemplate();
     }
   }
 
   function closeProxyWizard() {
+    templateReqSeq += 1;
     state.wizard = createEmptyWizardState();
     renderWizard();
   }
@@ -1004,7 +1046,9 @@ export function createConsoleController({
     },
 
     async onWizardModeChange(mode) {
+      templateReqSeq += 1;
       state.wizard.proxyMode = mode;
+      state.wizard.templateLoading = false;
       state.wizard.error = "";
       state.wizard.probeResult = null;
       renderWizard();
@@ -1091,7 +1135,8 @@ export function createConsoleController({
     async onWizardSave() {
       if (state.wizard.saving || typeof backend.saveProxyWizard !== "function") return;
       const wiz = state.wizard;
-      const parsedPort = wiz.localPort ? Number.parseInt(String(wiz.localPort), 10) : null;
+      const rawPort = String(wiz.localPort ?? "").trim();
+      const parsedPort = rawPort ? Number.parseInt(rawPort, 10) : null;
       const payload = {
         proxyMode: wiz.proxyMode,
         origin: String(wiz.origin ?? "").trim(),

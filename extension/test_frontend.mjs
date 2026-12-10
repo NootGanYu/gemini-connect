@@ -3887,6 +3887,7 @@ function makeDoc(...cards) {
           projectId: "acme-web",
           action: "run_command",
           summary: "pytest -q",
+          stoppable: true,
         },
       ],
     });
@@ -4238,4 +4239,600 @@ function makeDoc(...cards) {
   }
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat + console_3_views_and_proxy_wizard)");
+// ============================================================================
+// 20. Round 1 前端缺陷回归（F-01 / F-05 / F-06 / F-07 / F-16 / F-19 / F-20f）
+// ============================================================================
+{
+  setUiLangPref("zh-CN", { persistLocal: false, silent: true });
+
+  // 20A (F-01): 页面任意点击不得终止扩展心跳，仅 pagehide/beforeunload 停止心跳
+  {
+    const composer = new MockElement("div", { "data-gemini-connect-composer": "1" });
+    composer._rect = { left: 260, top: 640, width: 760, height: 96, right: 1020, bottom: 736 };
+    const doc = makeDoc(composer);
+    const pageBtn = new MockElement("button", {}, "Other page button");
+    doc.body.append(pageBtn);
+    doc.hidden = false;
+    const winListeners = new Map();
+    globalThis.document = doc;
+    globalThis.location = { origin: "https://gemini.google.com", pathname: "/app/f01" };
+    globalThis.window = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      location: globalThis.location,
+      addEventListener(type, fn) {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        winListeners.get(type)?.delete(fn);
+      },
+    };
+
+    let hbCount = 0;
+    const ov = mountGeminiConnectOverlay({
+      shadowMode: "open",
+      heartbeatIntervalMs: 30,
+      transport: {
+        mode: "extension",
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.2.0", port: 47645 },
+          enforcement: "active",
+          webFileCards: "auto",
+          capabilities: { fileCards: true },
+          connections: [{ id: "remote-secret", label: "Remote (Secret URL)" }],
+          projects: [{ id: "demo", path: "/tmp/demo", isDefault: true, tasks: [] }],
+          plugins: [],
+          policies: [],
+          pendingCount: 0,
+          activeCalls: [],
+          ownerNotes: [],
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+        sendHeartbeat: async () => {
+          hbCount += 1;
+          return { active: true, ttlSeconds: 60.0, webFileCards: "auto" };
+        },
+      },
+    });
+    try {
+      assert.equal(hbCount, 1, "挂载应立即发送 1 次心跳");
+      // 模拟点击页面任意非浮层区域
+      for (const fn of [...(doc._listeners.get("click") ?? [])]) {
+        fn({ type: "click", target: pageBtn });
+      }
+      const afterClick = hbCount;
+      await new Promise((r) => setTimeout(r, 95));
+      assert.ok(hbCount >= afterClick + 2, `F-01: 页面点击后心跳定时器必须继续运行，实际增量=${hbCount - afterClick}`);
+
+      // pagehide 时应停止心跳
+      for (const fn of [...(winListeners.get("pagehide") ?? [])]) fn({ type: "pagehide" });
+      const afterHide = hbCount;
+      await new Promise((r) => setTimeout(r, 85));
+      assert.equal(hbCount, afterHide, "F-01: pagehide 事件触发后应停止心跳");
+    } finally {
+      ov.destroy();
+    }
+  }
+
+  // 20B (F-16): getFileCardsEnabled() 返回 false 时挂载不误发心跳；destroy() 后异步解析不误启定时器
+  {
+    const composer = new MockElement("div", { "data-gemini-connect-composer": "1" });
+    composer._rect = { left: 260, top: 640, width: 760, height: 96, right: 1020, bottom: 736 };
+    const doc = makeDoc(composer);
+    doc.hidden = false;
+    globalThis.document = doc;
+    globalThis.location = { origin: "https://gemini.google.com", pathname: "/app/f16" };
+    globalThis.window = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      location: globalThis.location,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+
+    let hbDisabledCount = 0;
+    const ovDisabled = mountGeminiConnectOverlay({
+      shadowMode: "open",
+      heartbeatIntervalMs: 30,
+      transport: {
+        mode: "extension",
+        getFileCardsEnabled: async () => false,
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.2.0", port: 47645 },
+          enforcement: "active",
+          webFileCards: "auto",
+          capabilities: { fileCards: true },
+          connections: [{ id: "remote-secret", label: "Remote" }],
+          projects: [{ id: "demo", path: "/tmp/demo", isDefault: true, tasks: [] }],
+          plugins: [],
+          policies: [],
+          pendingCount: 0,
+          activeCalls: [],
+          ownerNotes: [],
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+        sendHeartbeat: async () => {
+          hbDisabledCount += 1;
+          return { active: true };
+        },
+      },
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(hbDisabledCount, 0, "F-16: getFileCardsEnabled() 返回 false 时挂载不得发送任何心跳");
+    } finally {
+      ovDisabled.destroy();
+    }
+
+    // destroy() 后再 resolve(true) 也不得误启心跳
+    let resolveDeferred;
+    let hbDestroyedCount = 0;
+    const ovDestroyed = mountGeminiConnectOverlay({
+      shadowMode: "open",
+      heartbeatIntervalMs: 30,
+      transport: {
+        mode: "extension",
+        getFileCardsEnabled: () => new Promise((r) => { resolveDeferred = r; }),
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.2.0", port: 47645 },
+          enforcement: "active",
+          webFileCards: "auto",
+          capabilities: { fileCards: true },
+          connections: [{ id: "remote-secret", label: "Remote" }],
+          projects: [{ id: "demo", path: "/tmp/demo", isDefault: true, tasks: [] }],
+          plugins: [],
+          policies: [],
+          pendingCount: 0,
+          activeCalls: [],
+          ownerNotes: [],
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+        sendHeartbeat: async () => {
+          hbDestroyedCount += 1;
+          return { active: true };
+        },
+      },
+    });
+    ovDestroyed.destroy();
+    resolveDeferred(true);
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(hbDestroyedCount, 0, "F-16: destroy() 后 getFileCardsEnabled 解析不得启动心跳");
+
+    // 用户手动关闭文件卡片后，迟到的 getFileCardsEnabled()=true 不得重新开启心跳
+    let resolveManual;
+    let hbManualCount = 0;
+    const ovManual = mountGeminiConnectOverlay({
+      shadowMode: "open",
+      heartbeatIntervalMs: 30,
+      transport: {
+        mode: "extension",
+        getFileCardsEnabled: () => new Promise((r) => { resolveManual = r; }),
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.2.0", port: 47645 },
+          enforcement: "active",
+          webFileCards: "auto",
+          capabilities: { fileCards: true },
+          connections: [{ id: "remote-secret", label: "Remote" }],
+          projects: [{ id: "demo", path: "/tmp/demo", isDefault: true, tasks: [] }],
+          plugins: [],
+          policies: [],
+          pendingCount: 0,
+          activeCalls: [],
+          ownerNotes: [],
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+        setFileCardsEnabled: async () => ({ ok: true }),
+        sendHeartbeat: async () => {
+          hbManualCount += 1;
+          return { active: true };
+        },
+      },
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 30));
+      const manualBottom = doc.querySelector('[data-gemini-connect-host="bottom"]')._shadow;
+      const fcToggle = manualBottom.querySelector('[data-action="toggle-file-cards"]');
+      assert.ok(fcToggle, "F-16: 底栏应存在文件卡片开关");
+      fcToggle.click();
+      resolveManual(true);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(hbManualCount, 0, "F-16: 用户手动关闭后异步返回 true 不得覆盖偏好重新开启心跳");
+    } finally {
+      ovManual.destroy();
+    }
+
+    // getFileCardsEnabled() 返回 true 时在解析后正常发心跳并续报
+    let hbEnabledCount = 0;
+    const ovEnabled = mountGeminiConnectOverlay({
+      shadowMode: "open",
+      heartbeatIntervalMs: 30,
+      transport: {
+        mode: "extension",
+        getFileCardsEnabled: async () => true,
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.2.0", port: 47645 },
+          enforcement: "active",
+          webFileCards: "auto",
+          capabilities: { fileCards: true },
+          connections: [{ id: "remote-secret", label: "Remote" }],
+          projects: [{ id: "demo", path: "/tmp/demo", isDefault: true, tasks: [] }],
+          plugins: [],
+          policies: [],
+          pendingCount: 0,
+          activeCalls: [],
+          ownerNotes: [],
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+        sendHeartbeat: async () => {
+          hbEnabledCount += 1;
+          return { active: true };
+        },
+      },
+    });
+    try {
+      assert.equal(hbEnabledCount, 0, "F-16: getFileCardsEnabled 尚未解析前不应同步发心跳");
+      await new Promise((r) => setTimeout(r, 85));
+      assert.ok(hbEnabledCount >= 2, `F-16: getFileCardsEnabled 返回 true 后应正常发送并续报心跳，实际=${hbEnabledCount}`);
+    } finally {
+      ovEnabled.destroy();
+    }
+  }
+
+  // 20C (F-05): 双通道下灵动岛优先选择远程连接（不误选 local-cli），且 OAuth 未配对远程连接时正确显示配对引导
+  {
+    const composer = new MockElement("div", { "data-gemini-connect-composer": "1" });
+    composer._rect = { left: 260, top: 640, width: 760, height: 96, right: 1020, bottom: 736 };
+    const doc = makeDoc(composer);
+    doc.hidden = false;
+    globalThis.document = doc;
+    globalThis.location = { origin: "https://gemini.google.com", pathname: "/app/f05-dual" };
+    globalThis.window = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      location: globalThis.location,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+
+    const savedPolicies = [];
+    const ovDual = mountGeminiConnectOverlay({
+      shadowMode: "open",
+      transport: {
+        mode: "demo",
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.2.0", port: 47645, origin: "https://mcp.example.com", remoteEnabled: true, authMode: "secret-url" },
+          enforcement: "active",
+          remoteEnabled: true,
+          authMode: "secret-url",
+          connections: [
+            { id: "local-cli", label: "Local Gemini CLI" },
+            { id: "remote-secret", label: "Remote (Secret URL)" },
+          ],
+          projects: [{ id: "acme", path: "/workspace/acme", tasks: [], isDefault: true }],
+          policies: [
+            {
+              projectId: "acme",
+              revision: 1,
+              policy: { connectionId: "local-cli", read: "allow", write: "allow", delete: "allow", push: "allow", power: "allow", command: "allow", commandAllowPrefixes: [], tasks: {}, plugins: {} },
+            },
+            {
+              projectId: "acme",
+              revision: 2,
+              policy: { connectionId: "remote-secret", read: "allow", write: "ask", delete: "ask", push: "deny", power: "deny", command: "ask", commandAllowPrefixes: [], tasks: {}, plugins: {} },
+            },
+          ],
+          plugins: [],
+          pendingCount: 0,
+          activeCalls: [],
+          ownerNotes: [],
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+        saveProjectPolicy: async (projectId, policy, rev) => {
+          savedPolicies.push({ projectId, connectionId: policy.connectionId, rev });
+          return { revision: rev + 1, policy };
+        },
+      },
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 35));
+      const bottomShadow = doc.querySelector('[data-gemini-connect-host="bottom"]')._shadow;
+      const topShadow = doc.querySelector('[data-gemini-connect-host="top"]')._shadow;
+      bottomShadow.querySelector('[data-action="open-settings"]').click();
+      await new Promise((r) => setTimeout(r, 20));
+      const modeCards = topShadow.querySelectorAll(".gc-mode-card");
+      assert.ok(modeCards.length >= 2, "双通道下设置抽屉应展示权限模式卡片");
+      // 当前 remote-secret 是审批模式，不应误读 local-cli 的全放行策略
+      assert.equal(modeCards[0].getAttribute("aria-checked"), "true", "F-05: 应读取 remote-secret（审批模式）而非 local-cli（全放行）");
+      // 点击切到审批模式触发保存 -> 必须写入 remote-secret 而非 local-cli
+      modeCards[1].click();
+      const riskLabel = topShadow.querySelector(".gc-risk-check");
+      const riskCheck = riskLabel?.children.find((child) => child.tagName === "INPUT") ?? null;
+      assert.ok(riskCheck, "点击全放行应弹出风险确认");
+      riskCheck.checked = true;
+      riskCheck.dispatchEvent({ type: "change" });
+      const confirmBtn = [...topShadow.querySelectorAll("button")].find((b) => b.className.includes("gc-btn-danger"));
+      confirmBtn.click();
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(savedPolicies.length, 1, "应调用 savePolicy");
+      assert.equal(savedPolicies[0].connectionId, "remote-secret", "F-05: 灵动岛保存策略必须针对 remote-secret 而非 local-cli");
+    } finally {
+      ovDual.destroy();
+    }
+
+    // OAuth 模式但仅有 local-cli（尚无远程连接）-> 必须显示配对引导
+    const docOAuth = makeDoc(composer);
+    docOAuth.hidden = false;
+    globalThis.document = docOAuth;
+    const ovOAuth = mountGeminiConnectOverlay({
+      shadowMode: "open",
+      transport: {
+        mode: "demo",
+        getDashboard: async () => ({
+          service: { state: "ready", version: "0.2.0", port: 47645, origin: "https://mcp.example.com", remoteEnabled: true, authMode: "oauth", mcpPath: "/mcp", mcpEndpoint: "https://mcp.example.com/mcp" },
+          enforcement: "active",
+          remoteEnabled: true,
+          authMode: "oauth",
+          mcpPath: "/mcp",
+          mcpEndpoint: "https://mcp.example.com/mcp",
+          connections: [{ id: "local-cli", label: "Local Gemini CLI" }],
+          projects: [{ id: "acme", path: "/workspace/acme", tasks: [], isDefault: true }],
+          policies: [],
+          plugins: [],
+          pendingCount: 0,
+          activeCalls: [],
+          ownerNotes: [],
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+      },
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 35));
+      const bottomShadow = docOAuth.querySelector('[data-gemini-connect-host="bottom"]')._shadow;
+      const topShadow = docOAuth.querySelector('[data-gemini-connect-host="top"]')._shadow;
+      const pairBtn = [...bottomShadow.querySelectorAll("button")].find((b) => b.textContent.includes("配对"));
+      assert.ok(pairBtn, "F-05: OAuth 模式仅有 local-cli 时底栏必须显示配对引导按钮");
+      pairBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(topShadow.querySelector(".gc-setup"), "F-05: 点击配对引导应展示 OAuth 配对步骤而非直接进入 local-cli 策略编辑");
+      assert.ok(topShadow.textContent.includes("https://mcp.example.com/mcp"), "F-05: 配对步骤应包含远程 MCP 端点地址");
+    } finally {
+      ovOAuth.destroy();
+    }
+  }
+
+  // 20D (F-06): renderActivityHubPanel 仅对 stoppable 调用渲染强停按钮，且空 connectionId 中性兜底不误标远程端
+  {
+    const container = new MockElement("div");
+    renderActivityHubPanel(
+      container,
+      {
+        dashboard: {
+          service: { state: "ready", version: "0.2.0", port: 47645 },
+          enforcement: "active",
+          connections: [
+            { id: "local-cli", label: "Local Gemini CLI" },
+            { id: "remote-secret", label: "Remote (Secret URL)" },
+          ],
+          projects: [{ id: "acme", path: "/workspace/acme", tasks: [] }],
+          activeCalls: [
+            { id: "c_stop", stoppable: true, connectionId: "local-cli", action: "run_command", summary: "pytest -q" },
+            { id: "c_nostop", stoppable: false, connectionId: "remote-secret", action: "read_file", summary: "README.md" },
+            { id: "c_unknown", stoppable: false, action: "search_files", summary: "foo" },
+          ],
+          ownerNotes: [],
+        },
+        approvals: [],
+        approvalsUnsupported: false,
+        approvalsError: null,
+        approvalFilter: "pending",
+        decidingIds: new Set(),
+        allowChoiceById: new Map(),
+        allowMenuItemId: null,
+        stoppingCallIds: new Set(),
+        activities: [],
+        activityUnsupported: false,
+        activityError: null,
+        expandedActivityIds: new Set(),
+        activityNextCursor: null,
+        loadingMoreActivity: false,
+      },
+      {}
+    );
+    const callCards = container.querySelectorAll(".running-call-card");
+    const cardById = (id) => callCards.find((c) => c.getAttribute("data-call-id") === id) ?? null;
+    const stopCard = cardById("c_stop");
+    const noStopCard = cardById("c_nostop");
+    const unknownCard = cardById("c_unknown");
+    assert.ok(stopCard?.querySelector('[data-action="stop-call"]'), "F-06: stoppable=true 的调用必须渲染强停按钮");
+    assert.equal(stopCard?.querySelector('[data-channel-source]')?.getAttribute("data-channel-source"), "local", "F-06: local-cli 应标为 local");
+    assert.equal(noStopCard?.querySelector('[data-action="stop-call"]'), null, "F-06: stoppable=false 的调用不得渲染强停按钮");
+    assert.equal(noStopCard?.querySelector('[data-channel-source]')?.getAttribute("data-channel-source"), "remote", "F-06: remote-secret 应标为 remote");
+    assert.equal(unknownCard?.querySelector('[data-action="stop-call"]'), null, "F-06: 非 stoppable 调用不得渲染强停按钮");
+    assert.equal(unknownCard?.querySelector('[data-channel-source]')?.getAttribute("data-channel-source"), "unknown", "F-06: 缺失 connectionId 应中性兜底为 unknown 而非误标 remote");
+    assert.equal(unknownCard?.textContent.includes("远程端"), false, "F-06: 缺失 connectionId 不得显示「远程端」");
+  }
+
+  // 20E (F-07 / F-19 / F-20f): 代理向导不写死端口 + renderAll 焦点恢复 + 模板乱序丢弃
+  {
+    function makeConsoleDoc20() {
+      const doc = makeDoc();
+      const shell = doc.createElement("div");
+      shell.className = "shell";
+      const addNode = (tag, id, attrs = {}) => {
+        const n = doc.createElement(tag);
+        n.setAttribute("id", id);
+        for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+        shell.append(n);
+        return n;
+      };
+      addNode("span", "service-pill", { "data-state": "loading" });
+      addNode("span", "service-label");
+      addNode("button", "pin-toggle", { hidden: "true" });
+      addNode("button", "lang-toggle").append(addNode("span", "lang-label"));
+      addNode("button", "theme-toggle").append(addNode("svg", "theme-icon"));
+      addNode("button", "refresh-btn");
+      const previewBar = addNode("section", "preview-bar");
+      previewBar.hidden = true;
+      previewBar.append(addNode("select", "scenario-select"));
+      const banner = addNode("div", "global-banner");
+      banner.hidden = true;
+      addNode("button", "tab-connect", { role: "tab", "aria-selected": "true" });
+      addNode("button", "tab-workspaces", { role: "tab", "aria-selected": "false" });
+      const tabAct = addNode("button", "tab-activity", { role: "tab", "aria-selected": "false" });
+      const badgeAct = addNode("span", "badge-activity");
+      badgeAct.hidden = true;
+      tabAct.append(badgeAct);
+      const callout = addNode("button", "pending-callout");
+      callout.hidden = true;
+      callout.append(addNode("span", "pending-callout-text"));
+      addNode("section", "panel-connect", { role: "tabpanel" });
+      const pWs = addNode("section", "panel-workspaces", { role: "tabpanel" });
+      pWs.hidden = true;
+      const pAct = addNode("section", "panel-activity", { role: "tabpanel" });
+      pAct.hidden = true;
+      const wizModal = addNode("div", "wizard-modal");
+      wizModal.hidden = true;
+      const toast = addNode("div", "toast");
+      toast.hidden = true;
+      doc.body.append(shell);
+      globalThis.document = doc;
+      return doc;
+    }
+
+    // F-07: effectivePort 不覆盖 localPort，保存空端口传 localPort: null，支持设置后再清空回 null
+    const doc = makeConsoleDoc20();
+    const mock = new MockWorkbenchBackend("ready", { latencyMs: 0, authMode: "oauth", proxyMode: "self_hosted" });
+    const ctrl = createConsoleController({
+      doc,
+      backend: mock,
+      isDesktop: true,
+      isLive: true,
+      enableTimers: false,
+    });
+    await ctrl.refreshAll(true);
+
+    await ctrl.openProxyWizard();
+    assert.equal(ctrl.state.wizard.localPort, "", "F-07: config.local_port 为 null 时打开向导 localPort 必须为空字符串而非 effectivePort");
+    assert.equal(ctrl.state.wizard.effectivePort, 47645, "F-07: effectivePort 应独立保存作 placeholder 与模板预览");
+    const wizHost = doc.getElementById("wizard-modal");
+    const portInput = wizHost.querySelector('[data-wizard-field="local-port"]');
+    assert.equal(portInput?.value, "", "F-07: 端口输入框初始值不得被 47645 填死");
+    assert.ok(portInput?.getAttribute("placeholder")?.includes("47645"), "F-07: 端口输入框 placeholder 应提示 effectivePort");
+
+    // 直接保存 -> payload.localPort 必须为 null
+    await ctrl.handlers.onWizardSave();
+    assert.equal(mock.savedWizardPayloads.at(-1)?.localPort, null, "F-07: 端口框为空保存时必须显式传 localPort: null");
+
+    // 设置自定义端口 48123 -> 保存 -> 再打开应回填 "48123" -> 清空再保存应传 null 且回退 config.local_port === null
+    await ctrl.openProxyWizard();
+    ctrl.handlers.onWizardFieldChange("localPort", "48123");
+    await ctrl.handlers.onWizardSave();
+    assert.equal(mock.savedWizardPayloads.at(-1)?.localPort, 48123);
+    await ctrl.openProxyWizard();
+    assert.equal(ctrl.state.wizard.localPort, "48123", "F-07: 已显式配置端口时应回填 config.local_port");
+    ctrl.handlers.onWizardFieldChange("localPort", "");
+    await ctrl.handlers.onWizardSave();
+    assert.equal(mock.savedWizardPayloads.at(-1)?.localPort, null, "F-07: 清空端口框保存后必须传 localPort: null");
+    const wizStateAfterClear = await mock.getProxyWizardState();
+    assert.equal(wizStateAfterClear.config.local_port, null, "F-07: mock 保存 localPort: null 后 config.local_port 应清空回 null");
+
+    // F-19: renderAll() 刷新时保留 oauth-pair-input 与 ws-add-path 焦点及光标选区
+    const origFocus = MockElement.prototype.focus;
+    let focusedDataField = "";
+    let restoredRange = null;
+    MockElement.prototype.focus = function () {
+      focusedDataField = this.getAttribute?.("data-field") || "";
+    };
+    MockElement.prototype.setSelectionRange = function (s, e) {
+      restoredRange = [s, e];
+    };
+    try {
+      const pairInput = doc.getElementById("panel-connect").querySelector('[data-field="oauth-pair-input"]');
+      assert.ok(pairInput, "OAuth 模式下应存在 oauth-pair-input");
+      pairInput.selectionStart = 3;
+      pairInput.selectionEnd = 6;
+      doc.activeElement = pairInput;
+      ctrl.renderAll();
+      assert.equal(focusedDataField, "oauth-pair-input", "F-19: renderAll 应恢复 oauth-pair-input 焦点");
+      assert.deepEqual(restoredRange, [3, 6], "F-19: renderAll 应恢复 oauth-pair-input 光标选区");
+
+      focusedDataField = "";
+      restoredRange = null;
+      ctrl.setActiveTab("workspaces");
+      ctrl.state.addWorkspaceOpen = true;
+      ctrl.renderAll();
+      const wsPathInput = doc.getElementById("panel-workspaces").querySelector('[data-field="ws-add-path"]');
+      assert.ok(wsPathInput, "展开添加工作区表单后应存在 ws-add-path");
+      wsPathInput.selectionStart = 2;
+      wsPathInput.selectionEnd = 5;
+      doc.activeElement = wsPathInput;
+      ctrl.renderAll();
+      assert.equal(focusedDataField, "ws-add-path", "F-19: renderAll 应恢复 ws-add-path 焦点");
+      assert.deepEqual(restoredRange, [2, 5], "F-19: renderAll 应恢复 ws-add-path 光标选区");
+    } finally {
+      MockElement.prototype.focus = origFocus;
+      delete MockElement.prototype.setSelectionRange;
+      doc.activeElement = null;
+    }
+
+    // F-20f: refreshWizardTemplate() 乱序返回丢弃旧响应，关闭向导后也不回写
+    const pendingTmplReqs = [];
+    const origRenderTmpl = mock.renderProxyTemplate.bind(mock);
+    mock.renderProxyTemplate = (kind, origin, port) =>
+      new Promise((resolve) => {
+        pendingTmplReqs.push({ kind, origin, port, resolve });
+      });
+    try {
+      const openPromise = ctrl.openProxyWizard();
+      // 等待 openProxyWizard 完成 getProxyWizardState 并发出第 1 个模板请求（nginx）
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(pendingTmplReqs.length, 1, "应发起第 1 次模板请求");
+      // 立即切换为 caddy 发起第 2 次模板请求
+      const switchPromise = ctrl.handlers.onWizardTemplateKindChange("caddy");
+      assert.equal(pendingTmplReqs.length, 2, "应发起第 2 次模板请求");
+      // 第 2 次先返回
+      pendingTmplReqs[1].resolve({ ok: true, template: "CADDY_LATEST_TEMPLATE" });
+      await switchPromise;
+      assert.equal(ctrl.state.wizard.templateText, "CADDY_LATEST_TEMPLATE");
+      // 第 1 次迟到返回 -> 必须被丢弃，不能覆盖最新模板
+      pendingTmplReqs[0].resolve({ ok: true, template: "NGINX_STALE_TEMPLATE" });
+      await openPromise;
+      assert.equal(ctrl.state.wizard.templateText, "CADDY_LATEST_TEMPLATE", "F-20f: 迟到的旧模板响应必须被丢弃，不得覆盖最新模板");
+
+      // 再发第 3 次请求，随后在返回前关闭向导 -> 返回后不得回写状态
+      const req3Promise = ctrl.handlers.onWizardTemplateKindChange("nginx");
+      assert.equal(pendingTmplReqs.length, 3);
+      ctrl.closeProxyWizard();
+      pendingTmplReqs[2].resolve({ ok: true, template: "AFTER_CLOSE_STALE" });
+      await req3Promise;
+      assert.equal(ctrl.state.wizard.open, false);
+      assert.equal(ctrl.state.wizard.templateText, "", "F-20f: 向导关闭后迟到模板响应不得回写");
+
+      // 重新打开后切换为非 self_hosted 模式 -> 旧模板响应也不得写回
+      const reopenPromise = ctrl.openProxyWizard();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(pendingTmplReqs.length, 4, "重新打开 self_hosted 向导应发起新的模板请求");
+      const modeChangePromise = ctrl.handlers.onWizardModeChange("none");
+      pendingTmplReqs[3].resolve({ ok: true, template: "MODE_CHANGE_STALE" });
+      await modeChangePromise;
+      await reopenPromise;
+      assert.equal(ctrl.state.wizard.proxyMode, "none");
+      assert.equal(ctrl.state.wizard.templateText, "", "F-20f: 切换代理模式后迟到的旧模板响应不得回写");
+      assert.equal(ctrl.state.wizard.templateLoading, false, "F-20f: 切换代理模式后不得残留 loading");
+    } finally {
+      mock.renderProxyTemplate = origRenderTmpl;
+    }
+
+    ctrl.destroy();
+  }
+}
+
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat + console_3_views_and_proxy_wizard + r1_frontend_fixes)");

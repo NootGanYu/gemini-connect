@@ -130,7 +130,7 @@ gemini-connect cli install --rotate-token   # 轮换本机令牌并同步写入 
 gemini-connect cli uninstall                # 仅移除 gemini-connect 条目
 ```
 
-以上子命令均支持 `--settings-path`、`--server-name`、`--port` 与 `--json`。
+以上子命令均支持 `--settings-path`、`--server-name` 与 `--json`；`--port` 仅适用于 `install` 与 `status`（`uninstall` 不支持 `--port`）。
 
 ### 3. 本机通道审批策略（`delegate_cli` vs `desktop_approval`）
 

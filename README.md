@@ -132,7 +132,7 @@ gemini-connect cli install --rotate-token   # Rotate local Bearer token & update
 gemini-connect cli uninstall                # Remove only the gemini-connect entry
 ```
 
-All `cli` subcommands also support `--settings-path`, `--server-name`, `--port`, and `--json`.
+All `cli` subcommands support `--settings-path`, `--server-name`, and `--json`; `--port` is supported by `install` and `status` (`uninstall` does not take `--port`).
 
 ### 3. Local Approval Strategy (`delegate_cli` vs `desktop_approval`)
 

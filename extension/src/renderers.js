@@ -445,7 +445,15 @@ function formatConnectionDisplay(conn) {
 }
 
 function renderSourceBadge(connectionId) {
-  const isLocal = isLocalChannelId(connectionId);
+  const cid = typeof connectionId === "string" ? connectionId.trim() : "";
+  if (!cid) {
+    return el("span", {
+      class: "source-badge",
+      "data-channel-source": "unknown",
+      text: t("activity.sourceUnknown"),
+    });
+  }
+  const isLocal = isLocalChannelId(cid);
   return el("span", {
     class: "source-badge",
     "data-channel-source": isLocal ? "local" : "remote",
@@ -2171,7 +2179,7 @@ export function renderActivityHubPanel(container, state, handlers) {
   }
   stack.append(approvalsSection);
 
-  // 2. 运行中调用一键强停（Active Calls）
+  // 2. 运行中调用（Active Calls，仅对 stoppable 调用提供强停按钮）
   const activeCalls = Array.isArray(dash?.activeCalls) ? dash.activeCalls.filter((c) => c?.id) : [];
   if (activeCalls.length > 0) {
     const runningSection = el("section", { class: "hub-section", "data-section": "running-calls" }, [
@@ -2181,16 +2189,19 @@ export function renderActivityHubPanel(container, state, handlers) {
       }),
     ]);
     for (const call of activeCalls) {
-      const stopping = Boolean(state.stoppingCallIds?.has(call.id));
-      const stopBtn = el("button", {
-        type: "button",
-        class: "btn btn-danger-solid",
-        "data-action": "stop-call",
-        "data-call-id": call.id,
-        disabled: stopping,
-        text: stopping ? t("activityHub.stoppingCall") : t("activityHub.stopCallBtn"),
-      });
-      stopBtn.addEventListener("click", () => handlers.onStopCall?.(call.id));
+      let stopBtn = null;
+      if (Boolean(call.stoppable)) {
+        const stopping = Boolean(state.stoppingCallIds?.has(call.id));
+        stopBtn = el("button", {
+          type: "button",
+          class: "btn btn-danger-solid",
+          "data-action": "stop-call",
+          "data-call-id": call.id,
+          disabled: stopping,
+          text: stopping ? t("activityHub.stoppingCall") : t("activityHub.stopCallBtn"),
+        });
+        stopBtn.addEventListener("click", () => handlers.onStopCall?.(call.id));
+      }
       runningSection.append(
         el("div", { class: "running-call-card", "data-call-id": call.id }, [
           el("div", { class: "running-call-info" }, [
@@ -2418,13 +2429,18 @@ export function renderProxyWizardModal(container, state, handlers) {
       );
     }
 
+    const effectivePortNum = Number(wiz.effectivePort);
+    const portPlaceholder =
+      Number.isFinite(effectivePortNum) && effectivePortNum > 0
+        ? t("wizard.portPlaceholder").replace("47645", String(effectivePortNum))
+        : t("wizard.portPlaceholder");
     const portInput = el("input", {
       type: "number",
       class: "text-input",
       "data-wizard-field": "local-port",
       min: "1024",
       max: "65535",
-      placeholder: t("wizard.portPlaceholder"),
+      placeholder: portPlaceholder,
       value: wiz.localPort ? String(wiz.localPort) : "",
     });
     portInput.addEventListener("input", () => handlers.onWizardFieldChange?.("localPort", portInput.value));

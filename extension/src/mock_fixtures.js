@@ -458,6 +458,7 @@ function buildScenarioState(scenarioId, options = {}) {
     alwaysOnTop: false,
     skillDir: "/tmp/gemini-connect-skill",
     startupError: "",
+    configuredLocalPort: options.configuredLocalPort ?? null,
     secretToken,
     hasTunnelToken: proxyMode === "cloudflare_named",
     tunnelToken: proxyMode === "cloudflare_named" ? "cf-token-saved" : "",
@@ -884,7 +885,7 @@ export class MockWorkbenchBackend {
       },
       webFileCards: dash?.webFileCards || "auto",
       config: {
-        local_port: localPort,
+        local_port: meta.configuredLocalPort ?? null,
         remote_enabled: remoteEnabled,
         remote_auth: authMode,
         proxy_mode: dash?.proxyMode || "none",
@@ -1069,7 +1070,7 @@ export class MockWorkbenchBackend {
       remoteMcpUrl: dash?.mcpEndpoint || "",
       cloudflared: meta.cloudflared,
       config: {
-        local_port: port,
+        local_port: meta.configuredLocalPort ?? null,
         remote_enabled: Boolean(dash?.remoteEnabled),
         remote_auth: dash?.authMode || "secret-url",
         proxy_mode: dash?.proxyMode || "none",
@@ -1151,7 +1152,18 @@ export class MockWorkbenchBackend {
     const rawTunnelToken = String(payload.tunnelToken ?? payload.tunnel_token ?? "").trim();
     const rawSecret = String(payload.secretToken ?? payload.secret_token ?? "").trim();
     const rotateSecret = Boolean(payload.rotateSecret ?? payload.rotate_secret);
-    const localPort = payload.localPort ?? payload.local_port;
+    const hasLocalPort =
+      Object.prototype.hasOwnProperty.call(payload, "localPort") ||
+      Object.prototype.hasOwnProperty.call(payload, "local_port");
+    const rawLocalPort = Object.prototype.hasOwnProperty.call(payload, "localPort")
+      ? payload.localPort
+      : payload.local_port;
+    const localPort =
+      rawLocalPort === null || rawLocalPort === "" || rawLocalPort === undefined
+        ? null
+        : Number.isFinite(Number(rawLocalPort))
+          ? Number(rawLocalPort)
+          : null;
 
     let persistedOrigin = "";
     if (proxyMode === "cloudflare_named") {
@@ -1195,17 +1207,21 @@ export class MockWorkbenchBackend {
     }
 
     const remoteEnabled = proxyMode !== "none";
+    if (hasLocalPort) {
+      meta.configuredLocalPort = localPort;
+    }
+    const effectivePort = localPort ?? 47645;
     if (dash) {
       dash.proxyMode = proxyMode;
       dash.remoteEnabled = remoteEnabled;
       dash.authMode = remoteAuth;
       if (dash.service) {
         dash.service.origin = persistedOrigin;
-        if (localPort) dash.service.port = Number(localPort);
+        if (hasLocalPort) dash.service.port = effectivePort;
       }
-      if (dash.localChannel && localPort) {
-        dash.localChannel.port = Number(localPort);
-        dash.localChannel.url = `http://127.0.0.1:${Number(localPort)}/mcp/local`;
+      if (dash.localChannel && hasLocalPort) {
+        dash.localChannel.port = effectivePort;
+        dash.localChannel.url = `http://127.0.0.1:${effectivePort}/mcp/local`;
       }
     }
     this._syncRemoteEndpoints();

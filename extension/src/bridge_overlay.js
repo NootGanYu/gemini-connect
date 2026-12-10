@@ -4894,25 +4894,39 @@ export function mountGeminiConnectOverlay({
     });
   }
 
+  let fileCardsPrefResolved = typeof transport.getFileCardsEnabled !== "function";
+  let fileCardsPrefTouched = false;
   let unsubFileCardsStorage = null;
   if (typeof transport.getFileCardsEnabled === "function") {
     Promise.resolve(transport.getFileCardsEnabled())
       .then((enabled) => {
+        fileCardsPrefResolved = true;
         if (destroyed) return;
-        const nextVal = enabled !== false;
-        if (nextVal !== state.fileCardsEnabled) {
-          state.fileCardsEnabled = nextVal;
-          if (!nextVal) {
-            stopHeartbeat();
-            clearFileCards();
-          } else {
+        if (fileCardsPrefTouched) {
+          if (state.fileCardsEnabled && !document.hidden) {
             startHeartbeat({ immediate: true });
-            scanFileCardBlocks();
           }
-          renderBottom();
+          return;
         }
+        const nextVal = enabled !== false;
+        const changed = nextVal !== state.fileCardsEnabled;
+        state.fileCardsEnabled = nextVal;
+        if (!nextVal) {
+          stopHeartbeat();
+          clearFileCards();
+        } else {
+          startHeartbeat({ immediate: true });
+          scanFileCardBlocks();
+        }
+        if (changed) renderBottom();
       })
-      .catch(() => {});
+      .catch(() => {
+        fileCardsPrefResolved = true;
+        if (destroyed) return;
+        if (state.fileCardsEnabled && !document.hidden) {
+          startHeartbeat({ immediate: true });
+        }
+      });
   } else if (transport.mode !== "extension") {
     try {
       const stored = localStorage.getItem("gemini_connect_file_cards_enabled_v1");
@@ -4922,6 +4936,8 @@ export function mountGeminiConnectOverlay({
   if (typeof transport.onFileCardsEnabledChange === "function") {
     unsubFileCardsStorage = transport.onFileCardsEnabledChange((nextVal) => {
       if (destroyed) return;
+      fileCardsPrefTouched = true;
+      fileCardsPrefResolved = true;
       const enabled = nextVal !== false;
       if (enabled === state.fileCardsEnabled) return;
       state.fileCardsEnabled = enabled;
@@ -5126,6 +5142,7 @@ export function mountGeminiConnectOverlay({
     if (
       destroyed ||
       document.hidden ||
+      !fileCardsPrefResolved ||
       !state.fileCardsEnabled ||
       typeof transport.sendHeartbeat !== "function"
     ) {
@@ -5460,6 +5477,8 @@ export function mountGeminiConnectOverlay({
   }
 
   function setFileCardsEnabled(enabled, { notify = false } = {}) {
+    fileCardsPrefTouched = true;
+    fileCardsPrefResolved = true;
     const nextVal = Boolean(enabled);
     state.fileCardsEnabled = nextVal;
     if (typeof transport.setFileCardsEnabled === "function") {
@@ -6843,13 +6862,32 @@ export function mountGeminiConnectOverlay({
     trackRaf = requestAnimationFrame(tick);
   }
 
+  function getRemoteConnections(dash) {
+    const list = Array.isArray(dash?.connections) ? dash.connections : [];
+    return list.filter((c) => c && c.id && c.id !== "local-cli");
+  }
+
+  function needsRemotePairing(dash) {
+    if (!dash || dash.enforcement !== "active") return false;
+    const remoteConns = getRemoteConnections(dash);
+    if (remoteConns.length > 0) return false;
+    const authMode = dash.authMode ?? dash.service?.authMode;
+    const remoteEnabled = dash.remoteEnabled ?? dash.service?.remoteEnabled;
+    if (remoteEnabled !== undefined || authMode !== undefined) {
+      return Boolean(remoteEnabled) && authMode === "oauth";
+    }
+    return (dash.connections?.length ?? 0) === 0;
+  }
+
   function syncPolicySelection(forceReset = false) {
     const dash = state.dashboard;
     if (!dash) return;
-    if (dash.connections.length === 0) {
+    const remoteConns = getRemoteConnections(dash);
+    if (remoteConns.length === 0) {
       state.selectedConnectionId = dash.enforcement === "active" ? "" : "preview";
-    } else if (!dash.connections.some((c) => c.id === state.selectedConnectionId)) {
-      state.selectedConnectionId = dash.connections[0].id;
+    } else if (!remoteConns.some((c) => c.id === state.selectedConnectionId)) {
+      const preferred = remoteConns.find((c) => c.id === "remote-secret") ?? remoteConns[0];
+      state.selectedConnectionId = preferred.id;
     }
     if (dash.projects.length === 0) {
       state.selectedProjectId = "";
@@ -7615,7 +7653,8 @@ export function mountGeminiConnectOverlay({
   function renderSetupGuideContent() {
     const dash = state.dashboard;
     const svcReady = !state.transportError && dash?.service?.state === "ready";
-    const needsPair = svcReady && dash?.enforcement === "active" && (dash?.connections?.length ?? 0) === 0;
+    const needsPair = svcReady && needsRemotePairing(dash);
+    const hasNoRemoteConn = svcReady && getRemoteConnections(dash).length === 0;
     const isOfflineOnly = !state.transportError && !svcReady;
     const isChromium = transport.browserKind === "chromium";
     const extId = transport.extensionId || "";
@@ -7627,7 +7666,7 @@ export function mountGeminiConnectOverlay({
     let introText;
     let statusHint;
 
-    if (needsPair) {
+    if (needsPair || hasNoRemoteConn) {
       const origin = dash?.service?.origin || "";
       const mcpEndpoint = dash?.mcpEndpoint || dash?.service?.mcpEndpoint || "";
       const hasPublicOrigin = /^https:\/\//i.test(mcpEndpoint || origin);
@@ -7751,10 +7790,7 @@ export function mountGeminiConnectOverlay({
     const animateDrawer = state.drawerTab !== state.lastAnimatedDrawerTab;
     state.lastAnimatedDrawerTab = state.drawerTab;
     const svcReady = !state.transportError && state.dashboard?.service?.state === "ready";
-    const needsPair =
-      svcReady &&
-      state.dashboard?.enforcement === "active" &&
-      (state.dashboard?.connections?.length ?? 0) === 0;
+    const needsPair = svcReady && needsRemotePairing(state.dashboard);
     // 若原先打开着安装/配对引导抽屉，重新检测后已在线且已配对，则自动无缝切到权限设置
     if (state.drawerTab === "setup" && svcReady && !needsPair) {
       state.drawerTab = "settings";
@@ -8017,7 +8053,7 @@ export function mountGeminiConnectOverlay({
         } else {
           body.append(el("div", { class: "gc-empty", text: tr("overlay.noProjectHint", { path: sampleProjectPath() }) }));
         }
-      } else if (!notInstalled && dash.connections.length === 0) {
+      } else if (!notInstalled && (needsPair || getRemoteConnections(dash).length === 0)) {
         body.append(renderSetupGuideContent());
       } else if (state.riskConfirm) {
         // 统一的风险勾选确认页（打钩后才可点确认）
@@ -8185,9 +8221,10 @@ export function mountGeminiConnectOverlay({
         if (state.moreSettingsOpen) {
           const adv = el("div", { class: "gc-advanced-wrap" });
 
-          if (dash.connections.length > 1) {
+          const remoteConns = getRemoteConnections(dash);
+          if (remoteConns.length > 1) {
             const connSel = el("select", { class: "gc-select", "aria-label": tr("overlay.connIdentityAria") });
-            for (const c of dash.connections) {
+            for (const c of remoteConns) {
               const opt = el("option", { value: c.id, text: c.label || c.id });
               if (c.id === state.selectedConnectionId) opt.selected = true;
               connSel.append(opt);
@@ -9358,10 +9395,7 @@ export function mountGeminiConnectOverlay({
       }
     }
 
-    const needsPair =
-      svcState === "ready" &&
-      dash?.enforcement === "active" &&
-      (dash?.connections?.length ?? 0) === 0;
+    const needsPair = svcState === "ready" && needsRemotePairing(dash);
 
     if (svcState === "error" || svcState === "offline" || needsPair) {
       const guideBtn = el(
@@ -10436,12 +10470,15 @@ export function mountGeminiConnectOverlay({
     scheduleTrack(640, true);
     if (!document.hidden) startHeartbeat({ immediate: true });
   };
-  const onPageHide = () => {
-    stopHeartbeat();
+  const persistCurrentDockState = () => {
     const rect = shuttleState.active
       ? { left: shuttleState.cx - shuttleState.w / 2, top: shuttleState.y, width: shuttleState.w }
       : lastStableRect || snapshotBottomRect();
     persistDockState(rect, lastIsHomeMode, true);
+  };
+  const onPageHide = () => {
+    stopHeartbeat();
+    persistCurrentDockState();
   };
   const onTransitionEnd = () => syncAnchors(false);
   const onPageClick = (event) => {
@@ -10462,7 +10499,7 @@ export function mountGeminiConnectOverlay({
       }
     }
     // 提前刷新停泊坐标接力（防止点击 <a> 发起新对话触发跨文档重载时丢掉起飞位置）
-    onPageHide();
+    persistCurrentDockState();
     if (state.allowMenuItemId || state.projectMenuOpen) {
       state.allowMenuItemId = null;
       state.projectMenuOpen = false;
@@ -10652,7 +10689,9 @@ export function mountGeminiConnectOverlay({
   scheduleTrack(600);
   refreshAll(true, false);
   scanWebConsent();
-  startHeartbeat({ immediate: true });
+  if (fileCardsPrefResolved) {
+    startHeartbeat({ immediate: true });
+  }
   if (typeof transport.checkUpdate === "function" || transport.mode === "extension") {
     const initialDelay = typeof transport.checkUpdate === "function" && transport.mode !== "extension" ? 0 : 2400;
     updateCheckTimer = setTimeout(() => {

@@ -2505,6 +2505,11 @@ button:disabled {
   color: var(--cobalt-soft-ink);
 }
 
+.source-badge[data-channel-source="unknown"] {
+  background: var(--surface-subtle, rgba(128, 128, 128, 0.12));
+  color: var(--ink-muted);
+}
+
 .compact-empty {
   background: var(--surface);
   border: 1px solid var(--border);
