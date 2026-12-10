@@ -271,9 +271,12 @@ def named_tunnel(token, origin, port):
         stop_tunnel_process(proc)
 
 
-def _resolve_tunnel_context(mode, args, port):
-    origin_arg = getattr(args, "origin", None) or os.environ.get("GEMINI_CONNECT_ORIGIN")
-    token_arg = getattr(args, "tunnel_token", None) or os.environ.get("GEMINI_CONNECT_TUNNEL_TOKEN")
+def _resolve_tunnel_context(mode, args, port, cfg=None):
+    cfg = cfg or {}
+    cfg_origin = cfg.get("origin") if cfg.get("remote_enabled") else None
+    cfg_token = cfg.get("tunnel_token") if cfg.get("proxy_mode") == "cloudflare_named" else None
+    origin_arg = getattr(args, "origin", None) or os.environ.get("GEMINI_CONNECT_ORIGIN") or cfg_origin
+    token_arg = getattr(args, "tunnel_token", None) or os.environ.get("GEMINI_CONNECT_TUNNEL_TOKEN") or cfg_token
     if mode == "tunnel":
         if token_arg:
             return named_tunnel(token_arg, origin_arg, port)
@@ -349,7 +352,7 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
             else (
                 contextlib.nullcontext((f"http://127.0.0.1:{port}", None))
                 if not remote_enabled
-                else _resolve_tunnel_context(run_mode, args, port)
+                else _resolve_tunnel_context(run_mode, args, port, cfg=cfg)
             )
         )
         with tunnel as (origin, cloudflared):
@@ -618,6 +621,47 @@ def _run_autostart(directory: Path, args, parser) -> None:
         parser.exit(1)
 
 
+def _run_setup(directory: Path, args) -> None:
+    from .proxy_wizard import apply_wizard_config, format_setup_summary, run_interactive_setup
+
+    if args.mode is None:
+        result = run_interactive_setup(
+            directory,
+            enable_probe=args.probe,
+            local_port=args.port,
+        )
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        return
+
+    auth_mode = args.auth or "secret-url"
+    if args.probe is not None:
+        should_probe = args.probe
+    else:
+        should_probe = args.mode in ("self_hosted", "cloudflare_named")
+    should_start_tunnel = bool(
+        args.start_tunnel or (args.mode == "cloudflare_quick" and args.probe is True)
+    )
+    result = apply_wizard_config(
+        directory,
+        proxy_mode=args.mode,
+        origin=args.origin or "",
+        tunnel_token=args.tunnel_token or "",
+        remote_auth=auth_mode,
+        secret_token=args.secret,
+        rotate_secret=bool(args.rotate_secret),
+        local_port=args.port,
+        template_kind=args.template,
+        probe=should_probe,
+        start_tunnel=should_start_tunnel,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        for line in format_setup_summary(result):
+            print(line)
+
+
 def terminate(_signal, _frame):
     # Uvicorn re-delivers handled signals after ASGI shutdown. Unwind the
     # outer lock, runtime metadata and tunnel cleanup on SIGTERM too.
@@ -669,6 +713,44 @@ def main(argv=None):
         if sub_name in ("install", "status"):
             sub_parser.add_argument("--port", type=int, default=None, help="Override local daemon port")
         sub_parser.add_argument("--json", action="store_true", help="Output result as JSON")
+
+    setup_cmd = commands.add_parser(
+        "setup",
+        help="Interactive or non-interactive proxy setup wizard (Cloudflare Tunnel or self-hosted Nginx/Caddy)",
+    )
+    setup_cmd.add_argument(
+        "--mode",
+        choices=("none", "cloudflare_quick", "cloudflare_named", "self_hosted"),
+        default=None,
+        help="Configure non-interactively with the chosen proxy mode (omit for interactive wizard)",
+    )
+    setup_cmd.add_argument("--origin", default=None, help="Public HTTPS origin (required for cloudflare_named and self_hosted)")
+    setup_cmd.add_argument("--tunnel-token", default=None, help="Cloudflare Named Tunnel token")
+    secret_group = setup_cmd.add_mutually_exclusive_group()
+    secret_group.add_argument("--secret", default=None, help="Paste a custom 256-bit (>=32 char) secret URL token")
+    secret_group.add_argument("--rotate-secret", action="store_true", help="Rotate the 256-bit secret URL token")
+    setup_cmd.add_argument(
+        "--auth",
+        choices=("secret-url", "oauth"),
+        default=None,
+        help="Remote authentication mode (default: secret-url; optional advanced: oauth)",
+    )
+    setup_cmd.add_argument("--port", type=int, default=None, help="Preferred local daemon port to save in unified config")
+    setup_cmd.add_argument(
+        "--template",
+        choices=("nginx", "caddy"),
+        default=None,
+        help="Render a minimal Nginx or Caddy reverse-proxy config template (self_hosted mode)",
+    )
+    probe_group = setup_cmd.add_mutually_exclusive_group()
+    probe_group.add_argument("--probe", dest="probe", action="store_true", default=None, help="Run public /healthz connectivity probe")
+    probe_group.add_argument("--no-probe", dest="probe", action="store_false", help="Skip public /healthz connectivity probe")
+    setup_cmd.add_argument(
+        "--start-tunnel",
+        action="store_true",
+        help="Launch a temporary tunnel during setup verification (cloudflare_quick / cloudflare_named)",
+    )
+    setup_cmd.add_argument("--json", action="store_true", help="Output structured JSON result")
 
     desktop = commands.add_parser("desktop", help="Launch the standalone desktop approval companion")
     desktop.add_argument("--no-tray", action="store_true", help="Close directly instead of minimizing to system tray")
@@ -734,6 +816,8 @@ def main(argv=None):
             _run_cli_integration(directory, args)
         elif args.command == "autostart":
             _run_autostart(directory, args, parser)
+        elif args.command == "setup":
+            _run_setup(directory, args)
         elif args.command == "desktop":
             from .desktop_ui import run_desktop_companion
 

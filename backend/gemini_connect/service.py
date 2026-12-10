@@ -446,11 +446,22 @@ def build_app(
     async def health(request):
         # The native host reads this nonce from state readable by the local owner only.
         if request.headers.get("x-gemini-connect-check") != nonce:
-            return PlainTextResponse("ready\n", headers={"Cache-Control": "no-store"})
-        return PlainTextResponse("ready\n", headers={
-            "Cache-Control": "no-store", "X-Gemini-Connect-Enforcement": "v1",
-            "X-Gemini-Connect-Catalog": effective_origin,
-        })
+            return PlainTextResponse(
+                "ready\n",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Gemini-Connect-Service": "gemini-connect",
+                },
+            )
+        return PlainTextResponse(
+            "ready\n",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Gemini-Connect-Service": "gemini-connect",
+                "X-Gemini-Connect-Enforcement": "v1",
+                "X-Gemini-Connect-Catalog": effective_origin,
+            },
+        )
 
     app = mcp.streamable_http_app()
     if not effective_remote:
