@@ -18,9 +18,11 @@ const transport = {
   listActivity: (cursor = null) => mock.listActivity(cursor),
   addWorkspace: (path, name = "", makeDefault = false) => mock.addWorkspace(path, name, makeDefault),
   revealPath: (path, projectId = null) => mock.revealPath(path, projectId),
+  resolveFileCard: (fileRef) => mock.resolveFileCard(fileRef),
+  revealFileCard: (fileRef) => mock.revealFileCard(fileRef),
+  sendHeartbeat: () => mock.sendHeartbeat(),
   enqueueNote: (text, mode = "note", cid = "*") => mock.enqueueNote(text, mode, cid),
   cancelNote: (id) => mock.cancelNote(id),
-  setSessionMode: (cid, path, mode) => mock.setSessionMode(cid, path, mode),
 };
 
 const overlay = mountGeminiConnectOverlay({

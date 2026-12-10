@@ -117,10 +117,24 @@ async function request(op, fields = {}) {
   return reply.data;
 }
 
+// ============================================================
+// 控制面 Native Messaging v1（扩展侧边栏与桌面伴侣共用）
+// ============================================================
+
 export const getDashboard = () => request("dashboard.get");
 
 export const saveProjectPolicy = (projectId, policy, revision) =>
   request("policy.save", { projectId, policy, revision });
+
+export const applyPermissionPreset = (projectId, connectionId, preset, revision) =>
+  request("policy.applyPreset", { projectId, connectionId, preset, revision });
+
+export const updateConfig = (patch = {}) => {
+  const payload = {};
+  if (patch.local_cli_approval !== undefined) payload.local_cli_approval = patch.local_cli_approval;
+  if (patch.web_file_cards !== undefined) payload.web_file_cards = patch.web_file_cards;
+  return request("config.update", payload);
+};
 
 export async function listApprovals() {
   const items = [];
@@ -139,14 +153,28 @@ export const listActivity = (cursor = null) => request("activity.list", { cursor
 
 export const revealPath = (path, projectId = null) => request("path.reveal", { path, projectId });
 
-export const resolveFileCard = (fileRef, chatPath) =>
-  request("fileCards.resolve", { fileRef, chatPath });
+export const resolveFileCard = (fileRef) => request("fileCards.resolve", { fileRef });
 
-export const revealFileCard = (fileRef, chatPath) =>
-  request("fileCards.reveal", { fileRef, chatPath });
+export const revealFileCard = (fileRef) => request("fileCards.reveal", { fileRef });
 
-export const addWorkspace = (path, name = "", makeDefault = false) =>
-  request("projects.add", { path, name, makeDefault });
+export const sendExtensionHeartbeat = () => request("extension.heartbeat");
+
+export async function addWorkspace(path, name = "", makeDefault = false) {
+  const cleaned = String(path ?? "").trim();
+  if (isDesktopApp() && !name && !makeDefault) {
+    const api = await waitForDesktopApi();
+    if (typeof api.add_folder_path === "function") {
+      const reply = await api.add_folder_path(cleaned);
+      if (!reply?.ok) {
+        throw Object.assign(new Error(reply?.error || "添加工作区失败。"), {
+          code: reply?.code || "add_failed",
+        });
+      }
+      return reply;
+    }
+  }
+  return request("projects.add", { path: cleaned, name, makeDefault });
+}
 
 export async function removeWorkspace(projectId) {
   const pid = String(projectId ?? "").trim();
@@ -167,28 +195,22 @@ export async function removeWorkspace(projectId) {
 
 export const stopCall = (id) => request("calls.stop", { id });
 
-export const enqueueNote = (text, mode = "note", cid = "*", options = {}) =>
+export const enqueueNote = (text, mode = "note", cid = "*") =>
   request("notes.enqueue", {
     text,
     mode,
     cid,
-    ...(options?.sessionPath ? { sessionPath: options.sessionPath } : {}),
-    ...(options?.scope ? { scope: options.scope } : {}),
-    ...(options?.from ? { from: options.from } : {}),
   });
 
 export const cancelNote = (id) => request("notes.cancel", { id });
 
-export const chatTicket = (cid, path, draftToken, lookupOnly = false) =>
-  request("session.ticket", { cid, path, lookupOnly, ...(draftToken ? { draftToken } : {}) });
-
-export const setSessionMode = (cid, path, mode) =>
-  request("session.mode", { cid, path, mode });
-
 export const setLanguage = (lang) =>
   request("prefs.setLanguage", { lang: String(lang ?? "auto") });
 
-// 以下为独立桌面伴侣专属桥接调用（浏览器扩展环境不使用）
+// ============================================================
+// 独立桌面伴侣专属桥接调用（window.pywebview.api）
+// ============================================================
+
 export async function getDesktopInfo() {
   const api = await waitForDesktopApi();
   return api.get_desktop_info();
@@ -202,6 +224,11 @@ export async function approveLink(rawCode) {
 export async function pickFolderAndAdd() {
   const api = await waitForDesktopApi();
   return api.pick_folder_and_add();
+}
+
+export async function addFolderPath(folderPath) {
+  const api = await waitForDesktopApi();
+  return api.add_folder_path(String(folderPath ?? ""));
 }
 
 export async function copyDesktopText(text) {
@@ -219,7 +246,7 @@ export async function openSkillFolder() {
   return api.open_skill_folder();
 }
 
-export async function startDesktopService(config) {
+export async function startDesktopService(config = null) {
   const api = await waitForDesktopApi();
   return api.start_service(config ?? null);
 }
@@ -229,12 +256,85 @@ export async function stopDesktopService() {
   return api.stop_service();
 }
 
-export async function restartDesktopService(config) {
+export async function restartDesktopService(config = null) {
   const api = await waitForDesktopApi();
   return api.restart_service(config ?? null);
 }
 
-export async function rotateSecretUrl() {
+export async function setLocalCliApproval(mode) {
   const api = await waitForDesktopApi();
-  return api.rotate_secret_url();
+  return api.set_local_cli_approval(String(mode ?? "delegate_cli"));
+}
+
+export async function setWebFileCards(mode) {
+  const api = await waitForDesktopApi();
+  return api.set_web_file_cards(String(mode ?? "auto"));
+}
+
+export async function rotateRemoteSecret(customToken = null) {
+  const api = await waitForDesktopApi();
+  const fn = typeof api.rotate_remote_secret === "function" ? api.rotate_remote_secret : api.rotate_secret_url;
+  return customToken ? fn.call(api, String(customToken)) : fn.call(api);
+}
+
+export const rotateSecretUrl = rotateRemoteSecret;
+
+export async function getCliIntegrationStatus() {
+  const api = await waitForDesktopApi();
+  return api.get_cli_integration_status();
+}
+
+export async function installCliIntegration() {
+  const api = await waitForDesktopApi();
+  return api.install_cli_integration();
+}
+
+export async function uninstallCliIntegration() {
+  const api = await waitForDesktopApi();
+  return api.uninstall_cli_integration();
+}
+
+export async function getAutostartStatus() {
+  const api = await waitForDesktopApi();
+  return api.get_autostart_status();
+}
+
+export async function installAutostart() {
+  const api = await waitForDesktopApi();
+  return api.install_autostart();
+}
+
+export async function uninstallAutostart() {
+  const api = await waitForDesktopApi();
+  return api.uninstall_autostart();
+}
+
+export async function getProxyWizardState() {
+  const api = await waitForDesktopApi();
+  return api.get_proxy_wizard_state();
+}
+
+export async function renderProxyTemplate(kind, origin, localPort = null) {
+  const api = await waitForDesktopApi();
+  return api.render_proxy_template(String(kind ?? "nginx"), String(origin ?? ""), localPort ?? null);
+}
+
+export async function checkCloudflared() {
+  const api = await waitForDesktopApi();
+  return api.check_cloudflared();
+}
+
+export async function probeProxyOrigin(origin, timeout = 8.0) {
+  const api = await waitForDesktopApi();
+  return api.probe_proxy_origin(String(origin ?? ""), timeout);
+}
+
+export async function saveProxyWizard(payload) {
+  const api = await waitForDesktopApi();
+  return api.save_proxy_wizard(payload ?? {});
+}
+
+export async function getPermissionPresets() {
+  const api = await waitForDesktopApi();
+  return api.get_permission_presets();
 }

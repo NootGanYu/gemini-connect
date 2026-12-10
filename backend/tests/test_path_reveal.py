@@ -22,7 +22,7 @@ class RevealTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.workspace = self.root / "demo"
         self.workspace.mkdir()
         self.state = self.root / "state"
@@ -76,28 +76,42 @@ class RevealTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await self.frame("path.reveal",path=str(self.outside)))["ok"])
             self.assertEqual((await self.frame("path.reveal",path=str(self.state)))["error"]["code"], "invalid_path")
 
-    async def test_file_cards_require_tool_reference_and_matching_chat(self):
-        chat = {"path": "/app/test-chat"}
+    async def test_file_cards_are_instance_scoped_and_enforce_reveal_safety(self):
         sibling = self.workspace / "wrong.txt"
         sibling.touch()
         output = {"results": [{"ok": True, "path": str(self.file)}, {"ok": False, "path": str(sibling)}]}
-        self.cards.publish("read_project_files", output, chat)
+        self.cards.publish("read_project_files", output)
         (card,) = output["file_cards"]
         self.assertEqual(card["path"], str(self.file))
         opening, version, payload, closing = output["file_card_reply"]["block"].splitlines()
         self.assertEqual((opening, version, closing), ("```text", "GC_FILES_V1", "```"))
         self.assertEqual(json.loads(payload), {"files": [{"label": self.file.name, "fileRef": card["fileRef"]}]})
 
-        async def frame(op, ref=card["fileRef"], path=chat["path"]):
-            return await self.frame(op, fileRef=ref, chatPath=path)
+        # Cross-instance fileRef must be rejected.
+        other_cards = FileCards(self.cards.store, "other-instance")
+        other_output = {"path": str(sibling)}
+        other_cards.publish("read_file", other_output)
+        (other_card,) = other_output["file_cards"]
+        self.assertIsNone(self.cards.path_for(other_card["fileRef"]))
+        self.assertIsNone(other_cards.path_for(card["fileRef"]))
+
+        async def frame(op, ref=card["fileRef"], **extra):
+            return await self.frame(op, fileRef=ref, **extra)
 
         with patch.object(native_host, "desktop_available", return_value=True), patch.object(
                 native_host, "show_target", side_effect=lambda target, **_: dict(target, revealed=True)) as show:
             self.assertTrue((await self.frame("dashboard.get"))["data"]["capabilities"]["fileCards"])
+            # Works without chatPath, and tolerates legacy callers that still include chatPath.
             self.assertEqual((await frame("fileCards.resolve"))["data"], {"path": str(self.file), "kind": "file"})
-            for ref, path in [(card["fileRef"], "/app/other"), ("gbf_" + "0" * 32, chat["path"]),
-                              (str(sibling), chat["path"])]:
-                self.assertEqual((await frame("fileCards.resolve", ref, path))["error"]["code"], "not_found")
+            self.assertEqual((await frame("fileCards.resolve", chatPath="/app/legacy"))["data"],
+                             {"path": str(self.file), "kind": "file"})
+            for ref in (other_card["fileRef"], "gbf_" + "0" * 32, str(sibling)):
+                self.assertEqual((await frame("fileCards.resolve", ref))["error"]["code"], "not_found")
+            # Outside-workspace target published to store is still blocked by resolve_reveal containment.
+            outside_output = {"path": str(self.outside)}
+            self.cards.publish("read_file", outside_output)
+            self.assertEqual((await frame("fileCards.resolve", outside_output["file_cards"][0]["fileRef"]))["error"]["code"],
+                             "outside_workspace")
             show.assert_not_called()
             self.assertTrue((await frame("fileCards.reveal"))["data"]["revealed"])
             show.assert_called_once()
@@ -212,3 +226,38 @@ class RevealTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(failure.exception.code, "unavailable")
             self.assertEqual(com.CoInitializeEx.call_count, 4)
             self.assertEqual(com.CoUninitialize.call_count, 4)
+
+    def test_macos_desktop_available_and_finder_reveal(self):
+        with patch.object(path_reveal.sys, "platform", "darwin"):
+            with patch.object(path_reveal.shutil, "which", return_value="/usr/bin/open"):
+                self.assertTrue(path_reveal.desktop_available())
+            with patch.object(path_reveal.shutil, "which", return_value=None), patch.object(
+                path_reveal.Path, "is_file", return_value=False
+            ):
+                self.assertFalse(path_reveal.desktop_available())
+            with patch.object(path_reveal.shutil, "which", return_value="/usr/bin/open"), patch.object(
+                path_reveal.subprocess, "Popen"
+            ) as launch:
+                res_file = path_reveal.show_target({"path": str(self.file), "kind": "file"})
+                self.assertEqual(res_file, {"path": str(self.file), "kind": "file", "revealed": True})
+                self.assertEqual(launch.call_args.args[0], ["/usr/bin/open", "-R", str(self.file)])
+                self.assertTrue(launch.call_args.kwargs.get("start_new_session"))
+
+                res_dir = path_reveal.show_target({"path": str(self.workspace), "kind": "directory"})
+                self.assertEqual(res_dir, {"path": str(self.workspace), "kind": "directory", "revealed": True})
+                self.assertEqual(launch.call_args.args[0], ["/usr/bin/open", "-R", str(self.workspace)])
+
+    async def test_resolve_target_normalizes_symlinked_workspace_root(self):
+        if os.name == "nt":
+            self.skipTest("POSIX symlink test")
+        alias = self.root / "alias-demo"
+        alias.symlink_to(self.workspace)
+        registry = self.state / "projects.json"
+        config = {
+            "projects": {"demo": {"root": str(alias), "tasks": {}, "instructions": []}},
+            "default": "demo",
+        }
+        write_json(registry, config)
+        projects = Projects(registry, alias, self.state)
+        resolved = path_reveal.resolve_target(self.file.name, "demo", projects, directory=self.state)
+        self.assertEqual(resolved, {"path": str(self.file), "kind": "file"})

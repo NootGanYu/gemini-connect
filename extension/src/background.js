@@ -4,7 +4,6 @@
 import {
   addWorkspace,
   cancelNote,
-  chatTicket,
   removeWorkspace,
   resolveFileCard,
   revealFileCard,
@@ -15,8 +14,8 @@ import {
   listActivity,
   listApprovals,
   saveProjectPolicy,
+  sendExtensionHeartbeat,
   setLanguage,
-  setSessionMode,
   stopCall,
 } from "./api.js";
 
@@ -212,9 +211,11 @@ async function handleOperation(message, sender) {
     case "path.reveal":
       return revealPath(message.path, message.projectId);
     case "fileCards.resolve":
-      return resolveFileCard(message.fileRef, message.chatPath);
+      return resolveFileCard(message.fileRef);
     case "fileCards.reveal":
-      return revealFileCard(message.fileRef, message.chatPath);
+      return revealFileCard(message.fileRef);
+    case "extension.heartbeat":
+      return sendExtensionHeartbeat();
     case "projects.add":
       return addWorkspace(message.path, message.name, message.makeDefault);
     case "projects.remove":
@@ -230,17 +231,9 @@ async function handleOperation(message, sender) {
     case "calls.stop":
       return stopCall(message.id);
     case "notes.enqueue":
-      return enqueueNote(message.text, message.mode ?? "note", message.cid ?? "*", {
-        sessionPath: message.sessionPath,
-        scope: message.scope,
-        from: message.from,
-      });
+      return enqueueNote(message.text, message.mode ?? "note", message.cid ?? "*");
     case "notes.cancel":
       return cancelNote(message.id);
-    case "session.ticket":
-      return chatTicket(message.cid, message.path, message.draftToken, message.lookupOnly);
-    case "session.mode":
-      return setSessionMode(message.cid, message.path, message.mode);
     case "prefs.setLanguage":
       return setLanguage(message.lang);
     case "update.check":

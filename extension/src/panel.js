@@ -1,32 +1,6 @@
-// Gemini Connect 侧栏主控逻辑（Firefox sidebar_action 与 Chrome/Edge sidePanel 通用）
+// Gemini Connect 3 视图主控制台主控逻辑（桌面伴侣与扩展侧边栏同构复用）
 
-import {
-  IS_DESKTOP,
-  IS_LIVE,
-  approveLink,
-  cancelNote,
-  copyDesktopText,
-  decideApproval,
-  enqueueNote,
-  getDashboard,
-  getDesktopInfo,
-  getPreviewScenario,
-  getPreviewScenarios,
-  listActivity,
-  listApprovals,
-  openSkillFolder,
-  pickFolderAndAdd,
-  removeWorkspace,
-  restartDesktopService,
-  rotateSecretUrl,
-  saveProjectPolicy,
-  setAlwaysOnTop,
-  setLanguage,
-  setPreviewScenario,
-  startDesktopService,
-  stopCall,
-  stopDesktopService,
-} from "./client.js";
+import * as defaultClient from "./client.js";
 import {
   applyDomI18n,
   getLang,
@@ -39,142 +13,15 @@ import {
 } from "./i18n.js";
 import {
   formatRemaining,
-  renderActivityPanel,
-  renderApprovalsPanel,
-  renderOverviewPanel,
-  renderPermissionsPanel,
+  renderActivityHubPanel,
+  renderConnectPanel,
+  renderProxyWizardModal,
+  renderWorkspacesPanel,
 } from "./renderers.js";
 
-const $ = (id) => document.getElementById(id);
-
-const TABS = ["approvals", "permissions", "overview", "activity"];
+export const TABS = Object.freeze(["connect", "workspaces", "activity"]);
 const THEME_CYCLE = ["auto", "light", "dark"];
-const THEME_LABELS = { auto: "自动", light: "浅色", dark: "深色" };
 const LANG_CYCLE = ["auto", "en", "zh-CN"];
-
-function renderLangButton() {
-  const btn = $("lang-toggle");
-  const label = $("lang-label");
-  if (!btn || !label) return;
-  const pref = getLangPref();
-  const shortText = t(`lang.short.${pref}`);
-  const currentName = pref === "auto" ? `${t("lang.auto")} (${t(`lang.short.${getLang()}`)})` : pref === "en" ? "English" : "简体中文";
-  label.textContent = shortText;
-  btn.title = t("lang.toggleTitle", { current: currentName });
-}
-
-const state = {
-  activeTab: "approvals",
-  theme: "auto",
-  loading: false,
-  transportError: null,
-  transportCode: null,
-  dashboard: null,
-
-  approvals: [],
-  approvalsUnsupported: false,
-  approvalsError: null,
-  approvalFilter: "pending",
-  decidingIds: new Set(),
-  allowChoiceById: new Map(),
-  allowMenuItemId: null,
-
-  activities: [],
-  activityNextCursor: null,
-  activityUnsupported: false,
-  activityError: null,
-  loadingMoreActivity: false,
-  expandedActivityIds: new Set(),
-
-  selectedConnectionId: "",
-  selectedProjectId: "",
-  removingProjectConfirmId: null,
-  removingProjectId: null,
-  moreSettingsOpen: false,
-  riskConfirm: null,
-  policyDraft: null,
-  policyBaseline: null,
-  policyRevision: 0,
-  policyDirty: false,
-  policySaveState: "idle",
-  policySaveMessage: "",
-  policySaveCode: null,
-
-  noteDraft: "",
-  noteMode: "note",
-  noteCid: "*",
-  noteSubmitting: false,
-  cancellingNoteIds: new Set(),
-
-  desktopInfo: null,
-  alwaysOnTop: false,
-  desktopBarCollapsed: false,
-  desktopFormInitialized: false,
-  desktopFormDirty: false,
-  desktopForm: {
-    mode: "tunnel",
-    authMode: "oauth",
-    origin: "",
-    tunnelToken: "",
-    port: "",
-  },
-  desktopServiceBusy: false,
-};
-
-let pollTimer = null;
-let liveSyncTimer = null;
-let countdownTimer = null;
-let toastTimer = null;
-
-function showToast(message, tone = "info") {
-  const toast = $("toast");
-  toast.textContent = message;
-  toast.dataset.tone = tone;
-  toast.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    toast.hidden = true;
-  }, 3200);
-}
-
-function applyTheme(theme) {
-  state.theme = theme;
-  if (theme === "auto") {
-    document.documentElement.removeAttribute("data-theme");
-  } else {
-    document.documentElement.setAttribute("data-theme", theme);
-  }
-  const label = t(`theme.${theme}`);
-  const btn = $("theme-toggle");
-  if (btn) {
-    btn.title = t("topbar.themeTitle", { theme: label });
-    btn.setAttribute("aria-label", t("topbar.themeTitle", { theme: label }));
-  }
-  const icon = $("theme-icon");
-  if (icon) {
-    icon.replaceChildren();
-    const ns = "http://www.w3.org/2000/svg";
-    const add = (tag, attrs) => {
-      const node = document.createElementNS(ns, tag);
-      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
-      icon.append(node);
-    };
-    if (theme === "dark") {
-      add("path", { d: "M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z" });
-    } else if (theme === "light") {
-      add("circle", { cx: "12", cy: "12", r: "4" });
-      add("path", {
-        d: "M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41",
-      });
-    } else {
-      add("circle", { cx: "12", cy: "12", r: "8" });
-      add("path", { d: "M12 4a8 8 0 0 1 0 16Z", fill: "currentColor", stroke: "none" });
-    }
-  }
-  try {
-    localStorage.setItem("gemini_connect_theme", theme);
-  } catch {}
-}
 
 function sanitizeCommandPrefixes(list) {
   if (!Array.isArray(list)) return [];
@@ -199,9 +46,7 @@ function supportsCommandPolicy(dash, raw = null) {
 
 function defaultPolicy(connectionId, project, installedPlugins = [], withCommand = false) {
   const tasks = {};
-  for (const name of project?.tasks ?? []) {
-    tasks[name] = "deny";
-  }
+  for (const name of project?.tasks ?? []) tasks[name] = "deny";
   const plugins = {};
   for (const pl of installedPlugins) {
     if (pl?.permissionKey) plugins[pl.permissionKey] = "deny";
@@ -259,1259 +104,1715 @@ function normalizePolicy(raw, connectionId, project, installedPlugins = [], with
   return normalized;
 }
 
-function syncPolicySelection(forceResetDraft = false) {
-  const dash = state.dashboard;
-  if (!dash) return;
-  const installedPlugins = Array.isArray(dash.plugins) ? dash.plugins : [];
+function formatConfiguredPort(raw) {
+  if (raw === null || raw === undefined || raw === "") return "";
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? String(Math.trunc(num)) : "";
+}
 
-  if (dash.connections.length === 0) {
-    state.selectedConnectionId = dash.enforcement === "active" ? "" : "preview";
-  } else if (!dash.connections.some((c) => c.id === state.selectedConnectionId)) {
-    state.selectedConnectionId = dash.connections[0].id;
-  }
+function createEmptyWizardState() {
+  return {
+    open: false,
+    proxyMode: "none",
+    origin: "",
+    tunnelToken: "",
+    hasTunnelToken: false,
+    localPort: "",
+    effectivePort: null,
+    templateKind: "nginx",
+    templateText: "",
+    templateLoading: false,
+    templateError: "",
+    secretToken: "",
+    rotateSecret: false,
+    remoteAuth: "secret-url",
+    advancedOpen: false,
+    cloudflared: null,
+    probing: false,
+    probeResult: null,
+    saving: false,
+    error: "",
+  };
+}
 
-  if (dash.projects.length === 0) {
-    state.selectedProjectId = "";
-    state.policyDraft = null;
-    state.policyBaseline = null;
-    state.policyRevision = 0;
-    state.policyDirty = false;
-    return;
-  }
+export function createConsoleController({
+  doc = globalThis.document,
+  backend = defaultClient,
+  isDesktop = defaultClient.IS_DESKTOP,
+  isLive = defaultClient.IS_LIVE,
+  confirmFn = null,
+  clipboardWrite = null,
+  enableTimers = true,
+} = {}) {
+  const $ = (id) => doc.getElementById(id);
 
-  if (!dash.projects.some((p) => p.id === state.selectedProjectId)) {
-    const defProj = dash.projects.find((p) => p.isDefault) ?? dash.projects[0];
-    state.selectedProjectId = defProj.id;
-  }
+  const state = {
+    isDesktop: Boolean(isDesktop),
+    activeTab: "connect",
+    theme: "auto",
+    loading: false,
+    transportError: null,
+    transportCode: null,
+    dashboard: null,
+    desktopInfo: null,
+    alwaysOnTop: false,
 
-  const project = dash.projects.find((p) => p.id === state.selectedProjectId);
-  const matched = dash.policies.find(
-    (entry) =>
-      entry.projectId === state.selectedProjectId &&
-      entry.policy?.connectionId === state.selectedConnectionId
-  );
+    // Connect actions
+    serviceBusy: false,
+    cliBusy: false,
+    autostartBusy: false,
+    configBusy: false,
+    rotateBusy: false,
+    oauthPairDraft: "",
+    oauthPairBusy: false,
 
-  const withCommand = supportsCommandPolicy(dash, matched?.policy);
-  const serverPolicy = normalizePolicy(matched?.policy, state.selectedConnectionId, project, installedPlugins, withCommand);
-  const serverRevision = matched?.revision ?? 0;
+    // Proxy wizard modal
+    wizard: createEmptyWizardState(),
 
-  if (forceResetDraft || !state.policyDirty || !state.policyDraft) {
-    state.policyBaseline = JSON.stringify(serverPolicy);
-    state.policyDraft = JSON.parse(state.policyBaseline);
-    state.policyRevision = serverRevision;
-    state.policyDirty = false;
-    if (state.policySaveState === "error") {
-      state.policySaveState = "idle";
-      state.policySaveMessage = "";
-      state.policySaveCode = null;
+    // Workspaces & permissions
+    selectedConnectionId: "",
+    selectedProjectId: "",
+    addWorkspaceOpen: false,
+    addWorkspacePath: "",
+    addWorkspaceName: "",
+    addWorkspaceDefault: false,
+    addWorkspaceError: "",
+    addingWorkspace: false,
+    removingProjectConfirmId: null,
+    removingProjectId: null,
+    fineMatrixOpen: false,
+    riskConfirm: null,
+    policyDraft: null,
+    policyBaseline: null,
+    policyRevision: 0,
+    policyDirty: false,
+    policySaveState: "idle",
+    policySaveMessage: "",
+    policySaveCode: null,
+
+    // Activity Hub
+    approvals: [],
+    approvalsUnsupported: false,
+    approvalsError: null,
+    approvalFilter: "pending",
+    decidingIds: new Set(),
+    allowChoiceById: new Map(),
+    allowMenuItemId: null,
+    stoppingCallIds: new Set(),
+
+    noteDraft: "",
+    noteMode: "note",
+    noteCid: "*",
+    noteSubmitting: false,
+    cancellingNoteIds: new Set(),
+
+    activities: [],
+    activityNextCursor: null,
+    activityUnsupported: false,
+    activityError: null,
+    loadingMoreActivity: false,
+    expandedActivityIds: new Set(),
+  };
+
+  let pollTimer = null;
+  let liveSyncTimer = null;
+  let countdownTimer = null;
+  let toastTimer = null;
+  let unsubLang = null;
+  let templateReqSeq = 0;
+
+  function showToast(message, tone = "info") {
+    const toast = $("toast");
+    if (!toast) return;
+    toast.textContent = message;
+    toast.dataset.tone = tone;
+    toast.hidden = false;
+    clearTimeout(toastTimer);
+    if (enableTimers) {
+      toastTimer = setTimeout(() => {
+        toast.hidden = true;
+      }, 3200);
     }
   }
-}
 
-function updateDirtyFlag() {
-  state.policyDirty = JSON.stringify(state.policyDraft) !== state.policyBaseline;
-}
-
-function updateHeaderAndBanners() {
-  const pill = $("service-pill");
-  const label = $("service-label");
-  const banner = $("global-banner");
-  const callout = $("pending-callout");
-  const badge = $("badge-approvals");
-
-  if (state.transportError) {
-    pill.dataset.state = "error";
-    label.textContent = t("panel.disconnected");
-    banner.hidden = true;
-    callout.hidden = true;
-    badge.hidden = true;
-    return;
-  }
-
-  if (!state.dashboard) {
-    pill.dataset.state = "loading";
-    label.textContent = t("topbar.checking");
-    banner.hidden = true;
-    callout.hidden = true;
-    badge.hidden = true;
-    return;
-  }
-
-  const ready = state.dashboard.service?.state === "ready";
-  pill.dataset.state = ready ? "ready" : "offline";
-  label.textContent = ready ? t("panel.online") : t("panel.offline");
-
-  if (!ready) {
-    banner.hidden = true;
-  } else if (state.dashboard.enforcement === "not_installed") {
-    banner.dataset.tone = "warn";
-    banner.textContent = t("panel.readonlyBanner");
-    banner.hidden = false;
-  } else {
-    banner.hidden = true;
-  }
-
-  const livePending = state.approvalsUnsupported
-    ? state.dashboard.pendingCount
-    : state.approvals.filter((x) => x.status === "pending").length;
-  const liveRunning = state.approvals.filter((x) => x.status === "running").length;
-
-  if (livePending > 0) {
-    badge.textContent = String(livePending);
-    badge.hidden = false;
-  } else {
-    badge.hidden = true;
-  }
-
-  if (livePending > 0 && state.activeTab !== "approvals") {
-    $("pending-callout-text").textContent = t("panel.calloutPendingCount", { count: livePending });
-    callout.hidden = false;
-  } else if (liveRunning > 0 && state.activeTab !== "approvals") {
-    $("pending-callout-text").textContent = t("panel.calloutRunningCount", { count: liveRunning });
-    callout.hidden = false;
-  } else {
-    callout.hidden = true;
-  }
-}
-
-function setActiveTab(tabName, moveFocus = false) {
-  if (!TABS.includes(tabName)) return;
-  const prevTab = state.activeTab;
-  state.activeTab = tabName;
-  if (prevTab !== tabName && (prevTab === "permissions" || tabName === "permissions")) {
-    state.moreSettingsOpen = false;
-    state.riskConfirm = null;
-  }
-  for (const name of TABS) {
-    const btn = $(`tab-${name}`);
-    const panel = $(`panel-${name}`);
-    const active = name === tabName;
-    btn.setAttribute("aria-selected", String(active));
-    btn.tabIndex = active ? 0 : -1;
-    panel.hidden = !active;
-    if (active && moveFocus) btn.focus();
-  }
-  if (tabName === "permissions") {
-    renderPermissionsPanel($("panel-permissions"), state, handlers);
-  }
-  updateHeaderAndBanners();
-}
-
-function ensureRunningPoll() {
-  const hasRunning = state.approvals.some((item) => item.status === "running");
-  if (hasRunning && !pollTimer) {
-    pollTimer = setInterval(async () => {
+  async function copyTextWithFallback(text, successMsg) {
+    const str = String(text ?? "");
+    if (!str) return false;
+    if (typeof clipboardWrite === "function") {
       try {
-        const [appRes, actRes, dash] = await Promise.all([
-          listApprovals(),
-          listActivity(null),
-          getDashboard(),
-        ]);
-        state.dashboard = dash;
-        state.approvals = appRes.items;
-        state.approvalsUnsupported = Boolean(appRes.unsupported);
-        state.activities = actRes.items;
-        state.activityNextCursor = actRes.nextCursor;
-        state.activityUnsupported = Boolean(actRes.unsupported);
-        syncPolicySelection(false);
-        renderAll();
-        if (!state.approvals.some((item) => item.status === "running")) {
+        await clipboardWrite(str);
+        if (successMsg) showToast(successMsg);
+        return true;
+      } catch {}
+    }
+    if (state.isDesktop && typeof backend.copyDesktopText === "function") {
+      try {
+        const res = await backend.copyDesktopText(str);
+        if (res?.ok) {
+          if (successMsg) showToast(successMsg);
+          return true;
+        }
+      } catch {}
+    } else if (typeof backend.copyText === "function") {
+      try {
+        const res = await backend.copyText(str);
+        if (res?.ok) {
+          if (successMsg) showToast(successMsg);
+          return true;
+        }
+      } catch {}
+    }
+    try {
+      if (globalThis.navigator?.clipboard?.writeText) {
+        await globalThis.navigator.clipboard.writeText(str);
+        if (successMsg) showToast(successMsg);
+        return true;
+      }
+    } catch {}
+    showToast(t("connect.copyFailed"), "error");
+    return false;
+  }
+
+  function renderLangButton() {
+    const btn = $("lang-toggle");
+    const label = $("lang-label");
+    if (!btn || !label) return;
+    const pref = getLangPref();
+    const shortText = t(`lang.short.${pref}`);
+    const currentName =
+      pref === "auto"
+        ? `${t("lang.auto")} (${t(`lang.short.${getLang()}`)})`
+        : pref === "en"
+          ? "English"
+          : "简体中文";
+    label.textContent = shortText;
+    btn.title = t("lang.toggleTitle", { current: currentName });
+  }
+
+  function applyTheme(theme) {
+    state.theme = theme;
+    if (theme === "auto") {
+      doc.documentElement?.removeAttribute?.("data-theme");
+    } else {
+      doc.documentElement?.setAttribute?.("data-theme", theme);
+    }
+    const label = t(`theme.${theme}`);
+    const btn = $("theme-toggle");
+    if (btn) {
+      btn.title = t("topbar.themeTitle", { theme: label });
+      btn.setAttribute("aria-label", t("topbar.themeTitle", { theme: label }));
+    }
+    const icon = $("theme-icon");
+    if (icon) {
+      icon.replaceChildren();
+      const ns = "http://www.w3.org/2000/svg";
+      const add = (tag, attrs) => {
+        const node = doc.createElementNS ? doc.createElementNS(ns, tag) : doc.createElement(tag);
+        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+        icon.append(node);
+      };
+      if (theme === "dark") {
+        add("path", { d: "M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z" });
+      } else if (theme === "light") {
+        add("circle", { cx: "12", cy: "12", r: "4" });
+        add("path", {
+          d: "M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41",
+        });
+      } else {
+        add("circle", { cx: "12", cy: "12", r: "8" });
+        add("path", { d: "M12 4a8 8 0 0 1 0 16Z", fill: "currentColor", stroke: "none" });
+      }
+    }
+    try {
+      globalThis.localStorage?.setItem?.("gemini_connect_theme", theme);
+    } catch {}
+  }
+
+  function syncPolicySelection(forceResetDraft = false) {
+    const dash = state.dashboard;
+    if (!dash) return;
+    const installedPlugins = Array.isArray(dash.plugins) ? dash.plugins : [];
+
+    if (dash.connections.length === 0) {
+      state.selectedConnectionId = dash.enforcement === "active" ? "" : "preview";
+    } else if (!dash.connections.some((c) => c.id === state.selectedConnectionId)) {
+      const preferred =
+        dash.connections.find((c) => c.id === "remote-secret") ||
+        dash.connections.find((c) => c.id === "local-cli") ||
+        dash.connections[0];
+      state.selectedConnectionId = preferred.id;
+    }
+
+    if (dash.projects.length === 0) {
+      state.selectedProjectId = "";
+      state.policyDraft = null;
+      state.policyBaseline = null;
+      state.policyRevision = 0;
+      state.policyDirty = false;
+      return;
+    }
+
+    if (!dash.projects.some((p) => p.id === state.selectedProjectId)) {
+      const defProj = dash.projects.find((p) => p.isDefault) ?? dash.projects[0];
+      state.selectedProjectId = defProj.id;
+    }
+
+    const project = dash.projects.find((p) => p.id === state.selectedProjectId);
+    const matched = dash.policies.find(
+      (entry) =>
+        entry.projectId === state.selectedProjectId &&
+        entry.policy?.connectionId === state.selectedConnectionId
+    );
+
+    const withCommand = supportsCommandPolicy(dash, matched?.policy);
+    const serverPolicy = normalizePolicy(
+      matched?.policy,
+      state.selectedConnectionId,
+      project,
+      installedPlugins,
+      withCommand
+    );
+    const serverRevision = matched?.revision ?? 0;
+
+    if (forceResetDraft || !state.policyDirty || !state.policyDraft) {
+      state.policyBaseline = JSON.stringify(serverPolicy);
+      state.policyDraft = JSON.parse(state.policyBaseline);
+      state.policyRevision = serverRevision;
+      state.policyDirty = false;
+      if (state.policySaveState === "error") {
+        state.policySaveState = "idle";
+        state.policySaveMessage = "";
+        state.policySaveCode = null;
+      }
+    }
+  }
+
+  function updateDirtyFlag() {
+    state.policyDirty = JSON.stringify(state.policyDraft) !== state.policyBaseline;
+  }
+
+  function updateHeaderAndBanners() {
+    const pill = $("service-pill");
+    const label = $("service-label");
+    const banner = $("global-banner");
+    const callout = $("pending-callout");
+    const badge = $("badge-activity");
+    const pinBtn = $("pin-toggle");
+
+    if (pinBtn) {
+      pinBtn.hidden = !state.isDesktop;
+      if (state.isDesktop) {
+        pinBtn.setAttribute("aria-pressed", String(Boolean(state.alwaysOnTop)));
+        pinBtn.title = state.alwaysOnTop ? t("desktop.pinOnTitle") : t("desktop.pinOffTitle");
+      }
+    }
+
+    if (!pill || !label || !banner || !callout || !badge) return;
+
+    if (state.transportError && !state.isDesktop) {
+      pill.dataset.state = "error";
+      label.textContent = t("panel.disconnected");
+      banner.hidden = true;
+      callout.hidden = true;
+      badge.hidden = true;
+      return;
+    }
+
+    if (!state.dashboard && !state.desktopInfo) {
+      pill.dataset.state = "loading";
+      label.textContent = t("topbar.checking");
+      banner.hidden = true;
+      callout.hidden = true;
+      badge.hidden = true;
+      return;
+    }
+
+    const ready =
+      state.dashboard?.service?.state === "ready" || state.desktopInfo?.lifecycle === "running";
+    pill.dataset.state = ready ? "ready" : state.desktopInfo?.lifecycle === "error" ? "error" : "offline";
+    label.textContent = ready ? t("panel.online") : t("panel.offline");
+
+    if (!ready) {
+      banner.hidden = true;
+    } else if (state.dashboard?.enforcement === "not_installed") {
+      banner.dataset.tone = "warn";
+      banner.textContent = t("panel.readonlyBanner");
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+    }
+
+    const livePending = state.approvalsUnsupported
+      ? state.dashboard?.pendingCount ?? 0
+      : state.approvals.filter((x) => x.status === "pending").length;
+    const liveRunning =
+      (state.dashboard?.activeCalls?.length ?? 0) +
+      state.approvals.filter((x) => x.status === "running").length;
+
+    if (livePending > 0) {
+      badge.textContent = String(livePending);
+      badge.hidden = false;
+    } else {
+      badge.hidden = true;
+    }
+
+    if (livePending > 0 && state.activeTab !== "activity") {
+      const calloutText = $("pending-callout-text");
+      if (calloutText) calloutText.textContent = t("panel.calloutPendingCount", { count: livePending });
+      callout.hidden = false;
+    } else if (liveRunning > 0 && state.activeTab !== "activity") {
+      const calloutText = $("pending-callout-text");
+      if (calloutText) calloutText.textContent = t("panel.calloutRunningCount", { count: liveRunning });
+      callout.hidden = false;
+    } else {
+      callout.hidden = true;
+    }
+  }
+
+  function renderWizard() {
+    const host = $("wizard-modal");
+    if (!host) return;
+    const active = doc.activeElement;
+    const activeField = active?.getAttribute?.("data-wizard-field") || "";
+    const selStart = activeField ? active.selectionStart : null;
+    const selEnd = activeField ? active.selectionEnd : null;
+    renderProxyWizardModal(host, state, handlers);
+    if (activeField && state.wizard.open) {
+      const next = host.querySelector?.(`[data-wizard-field="${activeField}"]`);
+      if (next && !next.disabled) {
+        next.focus?.();
+        if (selStart !== null && selEnd !== null) {
+          try {
+            next.setSelectionRange?.(selStart, selEnd);
+          } catch {}
+        }
+      }
+    }
+  }
+
+  function renderAll() {
+    const activeEl = doc.activeElement;
+    const connectEl = $("panel-connect");
+    const workspacesEl = $("panel-workspaces");
+    const activityEl = $("panel-activity");
+    const panelEls = [connectEl, workspacesEl, activityEl].filter(Boolean);
+    const activePanel = activeEl ? panelEls.find((p) => p === activeEl || p.contains?.(activeEl)) : null;
+    const keepNoteFocus =
+      activeEl?.dataset?.noteInput === "1" || activeEl?.getAttribute?.("data-note-input") === "1";
+    const activeDataField =
+      !keepNoteFocus && activePanel
+        ? activeEl?.getAttribute?.("data-field") || activeEl?.dataset?.field || ""
+        : "";
+    const keepSelector = keepNoteFocus
+      ? '[data-note-input="1"]'
+      : activeDataField && /^[a-zA-Z0-9_-]+$/.test(activeDataField)
+        ? `[data-field="${activeDataField}"]`
+        : "";
+    const selStart =
+      keepSelector && typeof activeEl?.selectionStart === "number" ? activeEl.selectionStart : null;
+    const selEnd =
+      keepSelector && typeof activeEl?.selectionEnd === "number" ? activeEl.selectionEnd : null;
+
+    updateHeaderAndBanners();
+    if (connectEl) renderConnectPanel(connectEl, state, handlers);
+    if (workspacesEl) renderWorkspacesPanel(workspacesEl, state, handlers);
+    if (activityEl) renderActivityHubPanel(activityEl, state, handlers);
+    renderWizard();
+
+    if (keepSelector && (!activePanel || !activePanel.hidden)) {
+      const nextInput = activePanel?.querySelector?.(keepSelector) ?? doc.querySelector?.(keepSelector);
+      if (nextInput && !nextInput.disabled) {
+        nextInput.focus?.();
+        if (selStart !== null && selEnd !== null) {
+          try {
+            nextInput.setSelectionRange?.(selStart, selEnd);
+          } catch {}
+        }
+      }
+    }
+  }
+
+  function setActiveTab(tabName, moveFocus = false) {
+    if (!TABS.includes(tabName)) return;
+    const prevTab = state.activeTab;
+    state.activeTab = tabName;
+    if (prevTab !== tabName && (prevTab === "workspaces" || tabName === "workspaces")) {
+      state.riskConfirm = null;
+    }
+    for (const name of TABS) {
+      const btn = $(`tab-${name}`);
+      const panel = $(`panel-${name}`);
+      const active = name === tabName;
+      if (btn) {
+        btn.setAttribute("aria-selected", String(active));
+        btn.tabIndex = active ? 0 : -1;
+        if (active && moveFocus) btn.focus?.();
+      }
+      if (panel) panel.hidden = !active;
+    }
+    if (tabName === "workspaces") {
+      const elNode = $("panel-workspaces");
+      if (elNode) renderWorkspacesPanel(elNode, state, handlers);
+    } else if (tabName === "connect") {
+      const elNode = $("panel-connect");
+      if (elNode) renderConnectPanel(elNode, state, handlers);
+    } else if (tabName === "activity") {
+      const elNode = $("panel-activity");
+      if (elNode) renderActivityHubPanel(elNode, state, handlers);
+    }
+    updateHeaderAndBanners();
+  }
+
+  function ensureRunningPoll() {
+    if (!enableTimers) return;
+    const hasRunning =
+      state.approvals.some((item) => item.status === "running") ||
+      (state.dashboard?.activeCalls?.length ?? 0) > 0;
+    if (hasRunning && !pollTimer) {
+      pollTimer = setInterval(async () => {
+        try {
+          const [appRes, actRes, dash] = await Promise.all([
+            backend.listApprovals(),
+            backend.listActivity(null),
+            backend.getDashboard(),
+          ]);
+          state.dashboard = defaultClient.normalizeDashboard(dash);
+          state.approvals = appRes.items ?? [];
+          state.approvalsUnsupported = Boolean(appRes.unsupported);
+          state.activities = actRes.items ?? [];
+          state.activityNextCursor = actRes.nextCursor ?? null;
+          state.activityUnsupported = Boolean(actRes.unsupported);
+          syncPolicySelection(false);
+          renderAll();
+          const stillRunning =
+            state.approvals.some((item) => item.status === "running") ||
+            (state.dashboard?.activeCalls?.length ?? 0) > 0;
+          if (!stillRunning) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
+        } catch {
           clearInterval(pollTimer);
           pollTimer = null;
         }
-      } catch {
-        clearInterval(pollTimer);
-        pollTimer = null;
-      }
-    }, 1200);
-  } else if (!hasRunning && pollTimer) {
-    clearInterval(pollTimer);
-    pollTimer = null;
-  }
-}
-
-function startCountdownTicker() {
-  if (countdownTimer) return;
-  countdownTimer = setInterval(() => {
-    const nodes = document.querySelectorAll("[data-countdown-for]");
-    for (const node of nodes) {
-      const expiresAt = node.getAttribute("data-expires-at");
-      if (expiresAt) node.textContent = formatRemaining(expiresAt);
+      }, 1200);
+    } else if (!hasRunning && pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
     }
-  }, 1000);
-}
+  }
 
-const handlers = {
-  onFilterApprovals(filter) {
-    state.approvalFilter = filter;
-    renderApprovalsPanel($("panel-approvals"), state, handlers);
-  },
-
-  onToggleAllowMenu(id) {
-    state.allowMenuItemId = state.allowMenuItemId === id ? null : id;
-    renderApprovalsPanel($("panel-approvals"), state, handlers);
-  },
-
-  onPickAllowOption(id, decision) {
-    state.allowChoiceById.set(id, decision);
-    state.allowMenuItemId = null;
-    renderApprovalsPanel($("panel-approvals"), state, handlers);
-  },
-
-  async onDecideApproval(id, decision) {
-    if (state.decidingIds.has(id)) return;
-    state.allowMenuItemId = null;
-    state.decidingIds.add(id);
-    renderApprovalsPanel($("panel-approvals"), state, handlers);
+  async function refreshWizardTemplate() {
+    const wiz = state.wizard;
+    if (!wiz.open || wiz.proxyMode !== "self_hosted") return;
+    const seq = ++templateReqSeq;
+    const targetOrigin = (wiz.origin || "").trim() || "https://mcp.example.com";
+    const rawPort = String(wiz.localPort ?? "").trim();
+    const parsedPort = rawPort ? Number.parseInt(rawPort, 10) : null;
+    const previewPort = Number.isFinite(parsedPort)
+      ? parsedPort
+      : Number.isFinite(Number(wiz.effectivePort)) && Number(wiz.effectivePort) > 0
+        ? Number(wiz.effectivePort)
+        : null;
+    wiz.templateLoading = true;
+    wiz.templateError = "";
+    renderWizard();
+    const isCurrent = () =>
+      seq === templateReqSeq && state.wizard === wiz && state.wizard.open && state.wizard.proxyMode === "self_hosted";
     try {
-      const updated = await decideApproval(id, decision);
-      const idx = state.approvals.findIndex((item) => item.id === id);
-      if (idx >= 0 && updated) state.approvals[idx] = updated;
+      const fn = backend.renderProxyTemplate;
+      if (typeof fn !== "function") {
+        if (!isCurrent()) return;
+        wiz.templateText = "";
+        wiz.templateError = t("wizard.templateNeedOrigin");
+      } else {
+        const res = await fn.call(backend, wiz.templateKind, targetOrigin, previewPort);
+        if (!isCurrent()) return;
+        if (res?.ok && res.template) {
+          wiz.templateText = res.template;
+          wiz.templateError = "";
+        } else {
+          wiz.templateText = "";
+          wiz.templateError = res?.error || t("wizard.templateNeedOrigin");
+        }
+      }
+    } catch (err) {
+      if (!isCurrent()) return;
+      wiz.templateText = "";
+      wiz.templateError = err?.message || t("wizard.templateNeedOrigin");
+    } finally {
+      if (isCurrent()) {
+        wiz.templateLoading = false;
+        renderWizard();
+      }
+    }
+  }
 
-      const [dash, appRes, actRes] = await Promise.all([
-        getDashboard(),
-        listApprovals().catch((err) => ({ items: state.approvals, error: err })),
-        listActivity(null).catch((err) => ({ items: state.activities, nextCursor: state.activityNextCursor, error: err })),
+  async function openProxyWizard() {
+    const wiz = createEmptyWizardState();
+    wiz.open = true;
+    const info = state.desktopInfo;
+    if (info) {
+      wiz.proxyMode = info.proxyMode || info.config?.proxy_mode || "none";
+      wiz.origin = info.config?.origin || info.origin || "";
+      wiz.hasTunnelToken = Boolean(info.remoteChannel?.hasTunnelToken || info.config?.has_tunnel_token);
+      wiz.localPort = formatConfiguredPort(info.config?.local_port);
+      const fallbackEffPort = info.localChannel?.port ?? state.dashboard?.service?.port;
+      wiz.effectivePort =
+        fallbackEffPort != null && Number.isFinite(Number(fallbackEffPort)) && Number(fallbackEffPort) > 0
+          ? Number(fallbackEffPort)
+          : null;
+      wiz.remoteAuth = info.authMode || info.config?.remote_auth || "secret-url";
+      wiz.cloudflared = info.cloudflared || null;
+      wiz.advancedOpen = false;
+    }
+    state.wizard = wiz;
+    renderWizard();
+
+    if (typeof backend.getProxyWizardState === "function") {
+      try {
+        const res = await backend.getProxyWizardState();
+        if (res?.ok && state.wizard === wiz && state.wizard.open) {
+          state.wizard.proxyMode = res.proxyMode || res.config?.proxy_mode || state.wizard.proxyMode;
+          state.wizard.origin = res.origin || res.config?.origin || state.wizard.origin;
+          state.wizard.hasTunnelToken = Boolean(res.hasTunnelToken || res.config?.has_tunnel_token);
+          if (res.config && Object.prototype.hasOwnProperty.call(res.config, "local_port")) {
+            state.wizard.localPort = formatConfiguredPort(res.config.local_port);
+          }
+          if (res.effectivePort != null && Number.isFinite(Number(res.effectivePort)) && Number(res.effectivePort) > 0) {
+            state.wizard.effectivePort = Number(res.effectivePort);
+          }
+          state.wizard.remoteAuth = res.remoteAuth || res.config?.remote_auth || "secret-url";
+          state.wizard.cloudflared = res.cloudflared || state.wizard.cloudflared;
+          renderWizard();
+        }
+      } catch {}
+    }
+
+    if (state.wizard === wiz && state.wizard.open && state.wizard.proxyMode === "self_hosted") {
+      await refreshWizardTemplate();
+    }
+  }
+
+  function closeProxyWizard() {
+    templateReqSeq += 1;
+    state.wizard = createEmptyWizardState();
+    renderWizard();
+  }
+
+  async function refreshAll(resetDraft = false, silent = false) {
+    if (state.loading) return;
+    state.loading = true;
+    const refreshBtn = $("refresh-btn");
+    const pill = $("service-pill");
+    const label = $("service-label");
+    if (!silent) {
+      if (refreshBtn) refreshBtn.disabled = true;
+      if (pill) pill.dataset.state = "loading";
+      if (label) label.textContent = t("topbar.refreshing");
+    }
+
+    try {
+      const [rawDash, deskInfo] = await Promise.all([
+        backend.getDashboard(),
+        state.isDesktop && typeof backend.getDesktopInfo === "function"
+          ? backend.getDesktopInfo().catch(() => null)
+          : Promise.resolve(null),
       ]);
+      const dash = defaultClient.normalizeDashboard(rawDash);
+      if (deskInfo) {
+        state.desktopInfo = deskInfo;
+        if (typeof deskInfo.alwaysOnTop === "boolean") state.alwaysOnTop = deskInfo.alwaysOnTop;
+      }
+      if (dash?.uiLanguage) {
+        syncLangFromDashboard(dash.uiLanguage);
+      }
       state.dashboard = dash;
-      if (Array.isArray(appRes.items)) state.approvals = appRes.items;
-      state.activities = actRes.items ?? [];
-      state.activityNextCursor = actRes.nextCursor ?? null;
-      syncPolicySelection(decision === "allow_all" || decision === "allow_similar");
-      renderAll();
+      state.transportError = null;
+      state.transportCode = null;
+
+      const [appRes, actRes] = await Promise.all([
+        backend.listApprovals().catch((err) => ({ items: [], error: err })),
+        backend.listActivity(null).catch((err) => ({ items: [], nextCursor: null, error: err })),
+      ]);
+
+      state.approvals = appRes.items ?? [];
+      state.approvalsUnsupported = Boolean(appRes.unsupported);
+      state.approvalsError =
+        appRes.error && dash.enforcement === "active"
+          ? appRes.error.message || t("panel.fetchApprovalsFailed")
+          : null;
+      const freshActivities = actRes.items ?? [];
+      if (silent && state.activities.length > freshActivities.length && state.activeTab === "activity") {
+        const seen = new Set(freshActivities.map((a) => a.id));
+        state.activities = [...freshActivities, ...state.activities.filter((a) => !seen.has(a.id))];
+      } else {
+        state.activities = freshActivities;
+        state.activityNextCursor = actRes.nextCursor ?? null;
+      }
+      state.activityUnsupported = Boolean(actRes.unsupported);
+      state.activityError =
+        actRes.error && dash.enforcement === "active"
+          ? actRes.error.message || t("panel.fetchActivityFailed")
+          : null;
+
+      syncPolicySelection(resetDraft);
       ensureRunningPoll();
     } catch (error) {
-      if (error?.code === "already_decided" || error?.code === "revision_conflict") {
-        showToast(error?.message || t("panel.approvalConflict"), "error");
-        await refreshAll(false);
-      } else {
-        showToast(error?.message || t("panel.approvalDecideFailed"), "error");
+      state.transportError = error?.message || t("panel.transportError");
+      state.transportCode = error?.code || "transport";
+      state.dashboard = null;
+      state.approvals = [];
+      state.activities = [];
+      state.activityNextCursor = null;
+      if (state.isDesktop && typeof backend.getDesktopInfo === "function") {
+        state.desktopInfo = await backend.getDesktopInfo().catch(() => state.desktopInfo);
       }
     } finally {
-      state.decidingIds.delete(id);
-      renderApprovalsPanel($("panel-approvals"), state, handlers);
+      state.loading = false;
+      if (!silent && refreshBtn) refreshBtn.disabled = false;
+      renderAll();
     }
-  },
+  }
 
-  onSelectConnection(connectionId) {
-    state.selectedConnectionId = connectionId;
-    state.riskConfirm = null;
-    state.policySaveState = "idle";
-    state.policySaveMessage = "";
-    state.policySaveCode = null;
-    syncPolicySelection(true);
-    renderPermissionsPanel($("panel-permissions"), state, handlers);
-    renderOverviewPanel($("panel-overview"), state, handlers);
-  },
-
-  onSelectProject(projectId) {
-    state.selectedProjectId = projectId;
-    state.riskConfirm = null;
-    state.policySaveState = "idle";
-    state.policySaveMessage = "";
-    state.policySaveCode = null;
-    syncPolicySelection(true);
-    renderPermissionsPanel($("panel-permissions"), state, handlers);
-  },
-
-  onOpenProjectPermissions(projectId) {
-    state.selectedProjectId = projectId;
-    state.moreSettingsOpen = false;
-    state.riskConfirm = null;
-    state.policySaveState = "idle";
-    state.policySaveMessage = "";
-    state.policySaveCode = null;
-    syncPolicySelection(true);
-    setActiveTab("permissions");
-    renderPermissionsPanel($("panel-permissions"), state, handlers);
-  },
-
-  onChangePolicyField(field, value, refocus) {
-    if (!state.policyDraft) return;
-    state.policyDraft[field] = value;
-    state.policySaveState = "idle";
-    state.policySaveCode = null;
-    updateDirtyFlag();
-    renderPermissionsPanel($("panel-permissions"), state, handlers);
-    if (refocus) focusCheckedRadio(field);
-  },
-
-  onChangeTaskPolicy(taskName, value, refocus) {
-    if (!state.policyDraft) return;
-    state.policyDraft.tasks = { ...(state.policyDraft.tasks ?? {}), [taskName]: value };
-    state.policySaveState = "idle";
-    state.policySaveCode = null;
-    updateDirtyFlag();
-    renderPermissionsPanel($("panel-permissions"), state, handlers);
-    if (refocus) focusCheckedRadio(taskName);
-  },
-
-  onChangePluginPolicy(permissionKey, value, refocus) {
-    if (!state.policyDraft) return;
-    state.policyDraft.plugins = { ...(state.policyDraft.plugins ?? {}), [permissionKey]: value };
-    state.policySaveState = "idle";
-    state.policySaveCode = null;
-    updateDirtyFlag();
-    renderPermissionsPanel($("panel-permissions"), state, handlers);
-    if (refocus) {
-      const pl = (state.dashboard?.plugins ?? []).find((x) => x.permissionKey === permissionKey);
-      focusCheckedRadio(pl?.name || permissionKey);
-    }
-  },
-
-  onRemoveCommandPrefix(prefix) {
-    if (!state.policyDraft) return;
-    state.policyDraft.commandAllowPrefixes = sanitizeCommandPrefixes(
-      (state.policyDraft.commandAllowPrefixes ?? []).filter((p) => p !== prefix)
-    );
-    state.policySaveState = "idle";
-    state.policySaveCode = null;
-    updateDirtyFlag();
-    renderPermissionsPanel($("panel-permissions"), state, handlers);
-  },
-
-  onToggleMoreSettings() {
-    state.moreSettingsOpen = !state.moreSettingsOpen;
-    renderPermissionsPanel($("panel-permissions"), state, handlers);
-  },
-
-  onRequestAutoAll() {
-    state.riskConfirm = { checked: false };
-    renderPermissionsPanel($("panel-permissions"), state, handlers);
-  },
-
-  onCancelRiskConfirm() {
-    state.riskConfirm = null;
-    renderPermissionsPanel($("panel-permissions"), state, handlers);
-  },
-
-  onToggleRiskChecked(checked) {
-    if (!state.riskConfirm) return;
-    state.riskConfirm.checked = Boolean(checked);
-  },
-
-  async onConfirmAutoAll() {
-    if (!state.riskConfirm?.checked) return;
-    state.riskConfirm = null;
-    const dash = state.dashboard;
-    if (!dash || !state.selectedProjectId) return;
-    const project = dash.projects.find((p) => p.id === state.selectedProjectId);
-    const tasks = {};
-    for (const t of project?.tasks ?? []) tasks[t] = "allow";
-    const plugins = {};
-    for (const pl of dash.plugins ?? []) {
-      if (pl?.permissionKey) plugins[pl.permissionKey] = "allow";
-    }
-    const withCommand = supportsCommandPolicy(dash, state.policyDraft);
-    state.policyDraft = {
-      connectionId: state.selectedConnectionId,
-      read: "allow",
-      write: "allow",
-      delete: "allow",
-      push: "allow",
-      power: "allow",
-      ...(withCommand ? { command: "allow", commandAllowPrefixes: [] } : {}),
-      tasks,
-      plugins,
+  function focusCheckedRadio(key) {
+    const labelMap = {
+      read: t("perm.readName"),
+      write: t("perm.writeName"),
+      command: t("perm.cmdName"),
+      delete: t("perm.deleteName"),
+      push: t("perm.pushName"),
+      power: t("perm.powerName"),
     };
-    updateDirtyFlag();
-    if (dash.enforcement !== "active") {
-      showToast(t("panel.previewAutoAll"));
-      renderPermissionsPanel($("panel-permissions"), state, handlers);
-      return;
-    }
-    await handlers.onSavePolicy();
-  },
+    const aria = t("tri.aria", { label: labelMap[key] ?? key });
+    const escapeCss = globalThis.CSS?.escape ? (v) => globalThis.CSS.escape(v) : (v) => v.replace(/"/g, '\\"');
+    const group = doc.querySelector?.(`[role="radiogroup"][aria-label="${escapeCss(aria)}"]`);
+    const checked = group?.querySelector?.('[role="radio"][aria-checked="true"]');
+    checked?.focus?.();
+  }
 
-  async onApplyApproveMode() {
-    const dash = state.dashboard;
-    if (!dash || !state.selectedProjectId) return;
-    const project = dash.projects.find((p) => p.id === state.selectedProjectId);
-    const tasks = {};
-    for (const t of project?.tasks ?? []) tasks[t] = "ask";
-    const plugins = {};
-    for (const pl of dash.plugins ?? []) {
-      if (pl?.permissionKey) plugins[pl.permissionKey] = "ask";
-    }
-    const withCommand = supportsCommandPolicy(dash, state.policyDraft);
-    state.policyDraft = {
-      connectionId: state.selectedConnectionId,
-      read: "allow",
-      write: "ask",
-      delete: "ask",
-      push: "ask",
-      power: "ask",
-      ...(withCommand ? { command: "ask", commandAllowPrefixes: [] } : {}),
-      tasks,
-      plugins,
-    };
-    updateDirtyFlag();
-    if (dash.enforcement !== "active") {
-      renderPermissionsPanel($("panel-permissions"), state, handlers);
-      return;
-    }
-    await handlers.onSavePolicy();
-  },
+  const handlers = {
+    onRefreshAll() {
+      return refreshAll(true);
+    },
 
-  onResetPolicyDraft() {
-    if (!state.policyBaseline) return;
-    state.policyDraft = JSON.parse(state.policyBaseline);
-    state.policyDirty = false;
-    state.policySaveState = "idle";
-    state.policySaveMessage = "";
-    state.policySaveCode = null;
-    renderPermissionsPanel($("panel-permissions"), state, handlers);
-  },
+    async onCopyText(text, successMsg) {
+      return copyTextWithFallback(text, successMsg);
+    },
 
-  async onSavePolicy() {
-    if (!state.policyDraft || !state.selectedProjectId) return;
-    state.policySaveState = "saving";
-    state.policySaveMessage = "";
-    state.policySaveCode = null;
-    renderPermissionsPanel($("panel-permissions"), state, handlers);
-
-    try {
-      const saved = await saveProjectPolicy(
-        state.selectedProjectId,
-        state.policyDraft,
-        state.policyRevision
-      );
-      state.policyRevision = saved?.revision ?? state.policyRevision + 1;
-      const savedPolicy = saved?.policy ?? state.policyDraft;
-      state.policyBaseline = JSON.stringify(savedPolicy);
-      state.policyDraft = JSON.parse(state.policyBaseline);
-      state.policyDirty = false;
-      state.policySaveState = "saved";
-
-      const [dash, appRes, actRes] = await Promise.all([
-        getDashboard(),
-        listApprovals().catch((err) => ({ items: state.approvals, error: err })),
-        listActivity(null).catch((err) => ({ items: state.activities, nextCursor: state.activityNextCursor, error: err })),
-      ]);
-      state.dashboard = dash;
-      state.approvals = appRes.items ?? [];
-      state.approvalsError = appRes.error ? (appRes.error.message || t("panel.fetchApprovalsFailed")) : null;
-      state.activities = actRes.items ?? [];
-      state.activityNextCursor = actRes.nextCursor ?? null;
-      state.activityError = actRes.error ? (actRes.error.message || t("panel.fetchActivityFailed")) : null;
-      syncPolicySelection(true);
-      state.policySaveState = "saved";
+    // --- Connect view handlers ---
+    async onStartService() {
+      if (state.serviceBusy) return;
+      state.serviceBusy = true;
       renderAll();
-    } catch (error) {
-      state.policySaveState = "error";
-      state.policySaveCode = error?.code ?? null;
-      if (error?.code === "revision_conflict") {
-        state.policySaveMessage = t("panel.savePolicyConflict");
-      } else {
-        state.policySaveMessage = t("panel.savePolicyFailed", { reason: error?.message || t("panel.unknownError") });
-      }
-      renderPermissionsPanel($("panel-permissions"), state, handlers);
-      showToast(state.policySaveMessage, "error");
-    }
-  },
-
-  onToggleActivityLog(id, isOpen) {
-    if (isOpen) state.expandedActivityIds.add(id);
-    else state.expandedActivityIds.delete(id);
-  },
-
-  async onLoadMoreActivity() {
-    if (!state.activityNextCursor || state.loadingMoreActivity) return;
-    state.loadingMoreActivity = true;
-    renderActivityPanel($("panel-activity"), state, handlers);
-    try {
-      const res = await listActivity(state.activityNextCursor);
-      const seen = new Set(state.activities.map((a) => a.id));
-      for (const item of res.items) {
-        if (!seen.has(item.id)) state.activities.push(item);
-      }
-      state.activityNextCursor = res.nextCursor;
-    } catch (error) {
-      showToast(error?.message || t("panel.loadMoreActivityFailed"), "error");
-    } finally {
-      state.loadingMoreActivity = false;
-      renderActivityPanel($("panel-activity"), state, handlers);
-    }
-  },
-
-  onRefreshAll() {
-    refreshAll(true);
-  },
-
-  onNoteDraftChange(text) {
-    state.noteDraft = text;
-  },
-
-  onNoteModeChange(mode) {
-    state.noteMode = mode === "steer" ? "steer" : "note";
-    renderApprovalsPanel($("panel-approvals"), state, handlers);
-  },
-
-  onNoteCidChange(cid) {
-    state.noteCid = cid || "*";
-  },
-
-  async onEnqueueNote() {
-    const text = (state.noteDraft ?? "").trim();
-    if (!text || state.noteSubmitting) return;
-    state.noteSubmitting = true;
-    renderApprovalsPanel($("panel-approvals"), state, handlers);
-    try {
-      await enqueueNote(text, state.noteMode, state.noteCid || "*");
-      state.noteDraft = "";
-      showToast(state.noteMode === "steer" ? t("panel.noteSteerSent") : t("panel.noteQueued"));
-      await refreshAll(false, true);
-    } catch (error) {
-      showToast(error?.message || t("panel.noteSendFailed"), "error");
-    } finally {
-      state.noteSubmitting = false;
-      renderAll();
-    }
-  },
-
-  async onCancelNote(noteId) {
-    if (!noteId || state.cancellingNoteIds.has(noteId)) return;
-    state.cancellingNoteIds.add(noteId);
-    renderApprovalsPanel($("panel-approvals"), state, handlers);
-    try {
-      const res = await cancelNote(noteId);
-      if (res?.note) {
-        showToast(t("panel.noteCancelled"));
-      } else {
-        showToast(t("panel.noteAlreadyDelivered"));
-      }
-      await refreshAll(false, true);
-    } catch (error) {
-      showToast(error?.message || t("panel.noteCancelFailed"), "error");
-    } finally {
-      state.cancellingNoteIds.delete(noteId);
-      renderAll();
-    }
-  },
-
-  onRequestRemoveProject(projectId) {
-    state.removingProjectConfirmId = projectId || null;
-    renderOverviewPanel($("panel-overview"), state, handlers);
-  },
-
-  onCancelRemoveProject() {
-    state.removingProjectConfirmId = null;
-    renderOverviewPanel($("panel-overview"), state, handlers);
-  },
-
-  async onConfirmRemoveProject(projectId) {
-    const targetId = String(projectId ?? "").trim();
-    if (!targetId || state.removingProjectId) return;
-    state.removingProjectId = targetId;
-    renderOverviewPanel($("panel-overview"), state, handlers);
-    try {
-      const res = await removeWorkspace(targetId);
-      state.removingProjectConfirmId = null;
-      state.removingProjectId = null;
-      if (state.selectedProjectId === targetId) {
-        state.selectedProjectId = typeof res?.defaultProjectId === "string" ? res.defaultProjectId : "";
-      }
-      await refreshAll(true);
-      showToast(t("panel.workspaceRemoved", { id: targetId }));
-    } catch (error) {
-      state.removingProjectId = null;
-      renderOverviewPanel($("panel-overview"), state, handlers);
-      showToast(error?.message || t("panel.workspaceRemoveFailed"), "error");
-    }
-  },
-};
-
-function focusCheckedRadio(key) {
-  const labelMap = {
-    read: t("perm.readName"),
-    write: t("perm.writeName"),
-    command: t("perm.cmdName"),
-    delete: t("perm.deleteName"),
-    push: t("perm.pushName"),
-    power: t("perm.powerName"),
-  };
-  const aria = t("tri.aria", { label: labelMap[key] ?? key });
-  const group = document.querySelector(`[role="radiogroup"][aria-label="${CSS.escape(aria)}"]`);
-  const checked = group?.querySelector('[role="radio"][aria-checked="true"]');
-  checked?.focus();
-}
-
-const LIFECYCLE_LABELS = {
-  stopped: "已停止",
-  starting: "启动中…",
-  running: "运行中",
-  stopping: "停止中…",
-  error: "启动失败",
-};
-
-function syncDesktopFormFromInfo(info, force = false) {
-  if (!info?.prefs) return;
-  if (state.desktopFormInitialized && state.desktopFormDirty && !force) return;
-  state.desktopForm = {
-    mode: info.prefs.mode === "serve" ? "serve" : "tunnel",
-    authMode: info.prefs.authMode === "secret-url" ? "secret-url" : "oauth",
-    origin: info.prefs.origin || "",
-    tunnelToken: info.prefs.tunnelToken || "",
-    port: info.prefs.port ? String(info.prefs.port) : "",
-  };
-  state.desktopFormInitialized = true;
-  state.desktopFormDirty = false;
-  const originEl = $("desktop-origin-input");
-  const tokenEl = $("desktop-token-input");
-  const portEl = $("desktop-port-input");
-  if (originEl && document.activeElement !== originEl) originEl.value = state.desktopForm.origin;
-  if (tokenEl && document.activeElement !== tokenEl) tokenEl.value = state.desktopForm.tunnelToken;
-  if (portEl && document.activeElement !== portEl) portEl.value = state.desktopForm.port;
-}
-
-function readDesktopFormConfig() {
-  const origin = ($("desktop-origin-input")?.value ?? state.desktopForm.origin ?? "").trim();
-  const tunnelToken = ($("desktop-token-input")?.value ?? state.desktopForm.tunnelToken ?? "").trim();
-  const portText = ($("desktop-port-input")?.value ?? state.desktopForm.port ?? "").trim();
-  const portNum = portText ? Number.parseInt(portText, 10) : null;
-  return {
-    mode: state.desktopForm.mode,
-    authMode: state.desktopForm.authMode,
-    origin,
-    tunnelToken,
-    port: Number.isFinite(portNum) ? portNum : null,
-  };
-}
-
-function renderDesktopBar() {
-  const bar = $("desktop-bar");
-  const pinBtn = $("pin-toggle");
-  if (!bar) return;
-  if (!IS_DESKTOP) {
-    bar.hidden = true;
-    if (pinBtn) pinBtn.hidden = true;
-    return;
-  }
-  bar.hidden = false;
-  if (pinBtn) {
-    pinBtn.hidden = false;
-    pinBtn.setAttribute("aria-pressed", String(Boolean(state.alwaysOnTop)));
-    pinBtn.title = state.alwaysOnTop ? t("desktop.pinOnTitle") : t("desktop.pinOffTitle");
-  }
-  const info = state.desktopInfo;
-  const controlsEl = $("desktop-service-controls");
-  const lifecycleEl = $("desktop-lifecycle-badge");
-  const startBtn = $("desktop-service-start");
-  const stopSvcBtn = $("desktop-service-stop");
-  const compatCheck = $("desktop-compat-auth");
-  const rotateBtn = $("desktop-rotate-secret");
-  const compatNote = $("desktop-compat-note");
-  const modeTunnelBtn = $("desktop-mode-tunnel");
-  const modeServeBtn = $("desktop-mode-serve");
-  const endpointEl = $("desktop-endpoint");
-  const copyBtn = $("desktop-copy-endpoint");
-  const pairForm = $("desktop-pair-form");
-  const hintEl = $("desktop-pair-hint");
-  const stopBtn = $("desktop-stop-call");
-  const skillBtn = $("desktop-open-skill");
-  const bodyEl = $("desktop-bar-body");
-  const toggleBtn = $("desktop-bar-toggle");
-  const toggleLabelEl = $("desktop-bar-toggle-label");
-  const summaryEl = $("desktop-collapse-summary");
-  const pendingBadgeEl = $("desktop-collapse-pending");
-  const quickCopyBtn = $("desktop-quick-copy");
-
-  const lifecycle = info?.lifecycle || (state.dashboard?.service?.state === "ready" ? "running" : "stopped");
-  const activeAuth = info?.authMode || state.desktopForm.authMode || "oauth";
-  const isRunningOrStarting = lifecycle === "running" || lifecycle === "starting";
-  const isCompatSelected = info?.canControlService
-    ? state.desktopForm.authMode === "secret-url"
-    : activeAuth === "secret-url";
-
-  const collapsed = Boolean(state.desktopBarCollapsed);
-  bar.dataset.collapsed = String(collapsed);
-  if (bodyEl) {
-    bodyEl.hidden = collapsed;
-  }
-  if (toggleBtn) {
-    toggleBtn.setAttribute("aria-expanded", String(!collapsed));
-    toggleBtn.title = collapsed ? t("desktop.collapseTitleExpand") : t("desktop.collapseTitle");
-  }
-  if (toggleLabelEl) {
-    toggleLabelEl.textContent = collapsed ? t("desktop.expand") : t("desktop.collapse");
-  }
-
-  if (controlsEl) {
-    controlsEl.hidden = !info?.canControlService;
-  }
-  if (modeTunnelBtn && modeServeBtn) {
-    modeTunnelBtn.setAttribute("aria-checked", String(state.desktopForm.mode === "tunnel"));
-    modeServeBtn.setAttribute("aria-checked", String(state.desktopForm.mode === "serve"));
-  }
-  if (compatCheck) {
-    compatCheck.checked = state.desktopForm.authMode === "secret-url";
-  }
-  if (rotateBtn) {
-    rotateBtn.hidden = !isCompatSelected && activeAuth !== "secret-url";
-    rotateBtn.disabled = state.desktopServiceBusy;
-  }
-  if (compatNote) {
-    compatNote.hidden = !isCompatSelected;
-    if (isCompatSelected) {
-      compatNote.textContent =
-        isRunningOrStarting && activeAuth !== "secret-url"
-          ? t("desktop.compatPendingRestart")
-          : t("desktop.compatNote");
-    }
-  }
-  const modeTag = info?.mode ? " · " + info.mode : "";
-  const lifecycleKey = `desktop.lifecycle.${lifecycle}`;
-  const lifecycleLabel = t(lifecycleKey) !== lifecycleKey ? t(lifecycleKey) : lifecycle;
-  const lifecycleText = lifecycleLabel + (isRunningOrStarting ? modeTag : "");
-  if (lifecycleEl) {
-    lifecycleEl.dataset.state = lifecycle;
-    lifecycleEl.textContent = lifecycleText;
-  }
-  if (summaryEl) {
-    summaryEl.dataset.state = lifecycle;
-    summaryEl.textContent = lifecycleText;
-  }
-  if (startBtn && stopSvcBtn) {
-    startBtn.disabled = state.desktopServiceBusy || lifecycle === "starting" || lifecycle === "stopping";
-    stopSvcBtn.disabled = state.desktopServiceBusy || lifecycle === "stopping";
-    if (lifecycle === "running") {
-      startBtn.textContent = state.desktopFormDirty ? t("desktop.applyAndRestart") : t("desktop.restart");
-      stopSvcBtn.hidden = false;
-    } else if (lifecycle === "starting") {
-      startBtn.textContent = t("desktop.starting");
-      stopSvcBtn.hidden = false;
-    } else {
-      startBtn.textContent = t("desktop.startMode", { mode: state.desktopForm.mode });
-      stopSvcBtn.hidden = true;
-    }
-  }
-
-  const endpoint = info?.mcpEndpoint || (state.dashboard?.service?.origin ? state.dashboard.service.origin + (info?.mcpPath || "/mcp") : "");
-  if (endpointEl && copyBtn) {
-    if (endpoint && lifecycle === "running") {
-      endpointEl.textContent = endpoint;
-      endpointEl.title = endpoint;
-      copyBtn.disabled = false;
-    } else if (info?.startupError && lifecycle === "error") {
-      endpointEl.textContent = t("desktop.startFailedPrefix", { error: info.startupError });
-      endpointEl.title = info.startupError;
-      copyBtn.disabled = true;
-    } else if (lifecycle === "starting") {
-      endpointEl.textContent = state.desktopForm.mode === "tunnel" ? t("desktop.startingTunnel") : t("desktop.startingLocal");
-      endpointEl.title = "";
-      copyBtn.disabled = true;
-    } else if (endpoint) {
-      endpointEl.textContent = endpoint;
-      endpointEl.title = endpoint;
-      copyBtn.disabled = false;
-    } else {
-      endpointEl.textContent = t("desktop.stoppedSelectMode");
-      endpointEl.title = "";
-      copyBtn.disabled = true;
-    }
-  }
-  const hasValidEndpoint = Boolean(
-    endpoint && endpoint.startsWith("http") && lifecycle !== "starting" && lifecycle !== "error"
-  );
-  if (quickCopyBtn) {
-    quickCopyBtn.hidden = !collapsed || !hasValidEndpoint;
-  }
-  if (pairForm) {
-    pairForm.hidden = isCompatSelected;
-  }
-  const pendingLinks = !isCompatSelected && activeAuth === "oauth" ? Number(info?.pendingLinks ?? 0) : 0;
-  if (pendingBadgeEl) {
-    pendingBadgeEl.hidden = pendingLinks <= 0;
-    pendingBadgeEl.textContent = t("desktop.pendingPairBadge", { count: pendingLinks });
-  }
-  if (hintEl) {
-    if (pendingLinks > 0) {
-      hintEl.hidden = false;
-      hintEl.textContent = t("desktop.pendingPairHint", { count: pendingLinks });
-    } else {
-      hintEl.hidden = true;
-      hintEl.textContent = "";
-    }
-  }
-  if (skillBtn) {
-    skillBtn.hidden = !info?.skillDir;
-  }
-  if (stopBtn) {
-    const activeCalls = state.dashboard?.activeCalls ?? [];
-    const runningCall = activeCalls.find((c) => c?.id);
-    if (runningCall) {
-      stopBtn.hidden = false;
-      stopBtn.dataset.callId = runningCall.id;
-      stopBtn.textContent = t("desktop.stopCallCount", { count: activeCalls.length });
-    } else {
-      stopBtn.hidden = true;
-      delete stopBtn.dataset.callId;
-    }
-  }
-}
-
-function renderAll() {
-  const activeEl = document.activeElement;
-  const keepNoteFocus = activeEl?.dataset?.noteInput === "1";
-  const selStart = keepNoteFocus ? activeEl.selectionStart : null;
-  const selEnd = keepNoteFocus ? activeEl.selectionEnd : null;
-
-  updateHeaderAndBanners();
-  renderDesktopBar();
-  renderApprovalsPanel($("panel-approvals"), state, handlers);
-  renderPermissionsPanel($("panel-permissions"), state, handlers);
-  renderOverviewPanel($("panel-overview"), state, handlers);
-  renderActivityPanel($("panel-activity"), state, handlers);
-
-  if (keepNoteFocus) {
-    const nextInput = document.querySelector('[data-note-input="1"]');
-    if (nextInput && !nextInput.disabled) {
-      nextInput.focus();
-      if (selStart !== null && selEnd !== null) {
-        try {
-          nextInput.setSelectionRange(selStart, selEnd);
-        } catch {}
-      }
-    }
-  }
-}
-
-async function refreshAll(resetDraft = false, silent = false) {
-  if (state.loading) return;
-  state.loading = true;
-  if (!silent) {
-    $("refresh-btn").disabled = true;
-    $("service-pill").dataset.state = "loading";
-    $("service-label").textContent = t("topbar.refreshing");
-  }
-
-  try {
-    const [dash, deskInfo] = await Promise.all([
-      getDashboard(),
-      IS_DESKTOP ? getDesktopInfo().catch(() => null) : Promise.resolve(null),
-    ]);
-    if (deskInfo) {
-      state.desktopInfo = deskInfo;
-      if (typeof deskInfo.alwaysOnTop === "boolean") state.alwaysOnTop = deskInfo.alwaysOnTop;
-      syncDesktopFormFromInfo(deskInfo, false);
-    }
-    if (dash?.uiLanguage) {
-      syncLangFromDashboard(dash.uiLanguage);
-    }
-    state.dashboard = dash;
-    state.transportError = null;
-    state.transportCode = null;
-
-    const [appRes, actRes] = await Promise.all([
-      listApprovals().catch((err) => ({ items: [], error: err })),
-      listActivity(null).catch((err) => ({ items: [], nextCursor: null, error: err })),
-    ]);
-
-    state.approvals = appRes.items ?? [];
-    state.approvalsUnsupported = Boolean(appRes.unsupported);
-    state.approvalsError =
-      appRes.error && dash.enforcement === "active"
-        ? appRes.error.message || t("panel.fetchApprovalsFailed")
-        : null;
-    const freshActivities = actRes.items ?? [];
-    if (silent && state.activities.length > freshActivities.length && state.activeTab === "activity") {
-      const seen = new Set(freshActivities.map((a) => a.id));
-      state.activities = [...freshActivities, ...state.activities.filter((a) => !seen.has(a.id))];
-    } else {
-      state.activities = freshActivities;
-      state.activityNextCursor = actRes.nextCursor ?? null;
-    }
-    state.activityUnsupported = Boolean(actRes.unsupported);
-    state.activityError =
-      actRes.error && dash.enforcement === "active"
-        ? actRes.error.message || t("panel.fetchActivityFailed")
-        : null;
-
-    syncPolicySelection(resetDraft);
-    ensureRunningPoll();
-  } catch (error) {
-    state.transportError = error?.message || t("panel.transportError");
-    state.transportCode = error?.code || "transport";
-    state.dashboard = null;
-    state.approvals = [];
-    state.activities = [];
-    state.activityNextCursor = null;
-  } finally {
-    state.loading = false;
-    if (!silent) $("refresh-btn").disabled = false;
-    renderAll();
-  }
-}
-
-function startLiveSync() {
-  if (!IS_LIVE || liveSyncTimer) return;
-  liveSyncTimer = setInterval(() => {
-    if (
-      (!IS_DESKTOP && document.hidden) ||
-      state.loading ||
-      state.decidingIds.size > 0 ||
-      state.policySaveState === "saving"
-    ) {
-      return;
-    }
-    refreshAll(false, true);
-  }, IS_DESKTOP ? 1800 : 3000);
-}
-
-async function setupPreviewBar() {
-  const bar = $("preview-bar");
-  if (IS_LIVE) {
-    bar.hidden = true;
-    return;
-  }
-  const scenarios = await getPreviewScenarios();
-  const select = $("scenario-select");
-  const current = getPreviewScenario();
-  for (const sc of scenarios) {
-    const opt = document.createElement("option");
-    opt.value = sc.id;
-    opt.textContent = sc.label;
-    if (sc.id === current) opt.selected = true;
-    select.append(opt);
-  }
-  select.addEventListener("change", async () => {
-    await setPreviewScenario(select.value);
-    state.policySaveState = "idle";
-    state.policySaveMessage = "";
-    state.policySaveCode = null;
-    state.expandedActivityIds.clear();
-    if (select.value === "denied" || select.value === "expired") {
-      state.approvalFilter = "all";
-      setActiveTab("approvals");
-    } else if (select.value === "pending" || select.value === "with_godot_plugin") {
-      state.approvalFilter = "pending";
-      setActiveTab("approvals");
-    } else if (select.value === "not_installed" || select.value === "conflict") {
-      setActiveTab("permissions");
-    } else if (select.value === "empty" || select.value === "offline" || select.value === "host_missing") {
-      setActiveTab("overview");
-    }
-    await refreshAll(true);
-  });
-  bar.hidden = false;
-}
-
-function setupControls() {
-  let savedTheme = "auto";
-  try {
-    const stored = localStorage.getItem("gemini_connect_theme");
-    if (THEME_CYCLE.includes(stored)) savedTheme = stored;
-  } catch {}
-  applyTheme(savedTheme);
-
-  $("theme-toggle").addEventListener("click", () => {
-    const idx = THEME_CYCLE.indexOf(state.theme);
-    const next = THEME_CYCLE[(idx + 1) % THEME_CYCLE.length];
-    applyTheme(next);
-  });
-
-  $("lang-toggle")?.addEventListener("click", async () => {
-    const idx = LANG_CYCLE.indexOf(getLangPref());
-    const next = LANG_CYCLE[(idx + 1) % LANG_CYCLE.length];
-    setLangPref(next);
-    applyDomI18n();
-    renderLangButton();
-    renderAll();
-    const currentName = next === "auto" ? t("lang.auto") : next === "en" ? "English" : "简体中文";
-    try {
-      const res = await setLanguage(next);
-      if (res?.uiLanguage) syncLangFromDashboard(res.uiLanguage);
-      applyDomI18n();
-      renderLangButton();
-      renderAll();
-      showToast(t("lang.saved", { current: currentName }));
-    } catch (err) {
-      showToast(err?.message || t("lang.saveFailed"), "error");
-    }
-  });
-
-  onLangChange(() => {
-    applyDomI18n();
-    renderLangButton();
-    renderAll();
-  });
-  loadCachedLangPref().then(() => {
-    applyDomI18n();
-    renderLangButton();
-  });
-
-  $("refresh-btn").addEventListener("click", () => refreshAll(false));
-  $("pending-callout").addEventListener("click", () => setActiveTab("approvals", true));
-
-  if (IS_DESKTOP) {
-    try {
-      state.desktopBarCollapsed = localStorage.getItem("gemini_connect_desktop_bar_collapsed") === "1";
-    } catch {}
-
-    const toggleDesktopBar = () => {
-      state.desktopBarCollapsed = !state.desktopBarCollapsed;
       try {
-        localStorage.setItem("gemini_connect_desktop_bar_collapsed", state.desktopBarCollapsed ? "1" : "0");
-      } catch {}
-      renderDesktopBar();
-    };
-    $("desktop-bar-toggle")?.addEventListener("click", toggleDesktopBar);
-    $("desktop-bar-toggle-label")?.addEventListener("click", toggleDesktopBar);
-
-    let pinBusy = false;
-    $("pin-toggle")?.addEventListener("click", async () => {
-      if (pinBusy) return;
-      pinBusy = true;
-      const next = !state.alwaysOnTop;
-      try {
-        const res = await setAlwaysOnTop(next);
-        if (res?.ok !== false) {
-          state.alwaysOnTop = Boolean(res?.alwaysOnTop ?? next);
-          renderDesktopBar();
-          showToast(state.alwaysOnTop ? t("desktop.pinEnabled") : t("desktop.pinDisabled"));
+        const fn = backend.startDesktopService || backend.startService;
+        const res = await fn.call(backend);
+        if (res?.ok) {
+          showToast(t("connect.serviceStarted"));
+          await refreshAll(true);
         } else {
-          state.alwaysOnTop = Boolean(res?.alwaysOnTop ?? state.alwaysOnTop);
-          renderDesktopBar();
-          showToast(res?.error || t("desktop.pinFailed"), "error");
+          showToast(res?.error || t("connect.serviceStartFailed"), "error");
         }
       } catch (err) {
-        showToast(err?.message || t("desktop.pinFailed"), "error");
+        showToast(err?.message || t("connect.serviceStartFailed"), "error");
       } finally {
-        pinBusy = false;
+        state.serviceBusy = false;
+        renderAll();
+      }
+    },
+
+    async onStopService() {
+      if (state.serviceBusy) return;
+      state.serviceBusy = true;
+      renderAll();
+      try {
+        const fn = backend.stopDesktopService || backend.stopService;
+        const res = await fn.call(backend);
+        if (res?.ok) {
+          showToast(t("connect.serviceStoppedToast"));
+          await refreshAll(true);
+        } else {
+          showToast(res?.error || t("connect.serviceStopFailed"), "error");
+        }
+      } catch (err) {
+        showToast(err?.message || t("connect.serviceStopFailed"), "error");
+      } finally {
+        state.serviceBusy = false;
+        renderAll();
+      }
+    },
+
+    async onRestartService() {
+      if (state.serviceBusy) return;
+      state.serviceBusy = true;
+      renderAll();
+      try {
+        const fn = backend.restartDesktopService || backend.restartService;
+        const res = await fn.call(backend);
+        if (res?.ok) {
+          showToast(t("connect.serviceRestarted"));
+          await refreshAll(true);
+        } else {
+          showToast(res?.error || t("connect.serviceStartFailed"), "error");
+        }
+      } catch (err) {
+        showToast(err?.message || t("connect.serviceStartFailed"), "error");
+      } finally {
+        state.serviceBusy = false;
+        renderAll();
+      }
+    },
+
+    async onOpenSkillFolder() {
+      if (typeof backend.openSkillFolder !== "function") return;
+      const res = await backend.openSkillFolder();
+      if (!res?.ok) showToast(res?.error || t("connect.openSkillFailed"), "error");
+    },
+
+    async onInstallCliIntegration() {
+      if (state.cliBusy || typeof backend.installCliIntegration !== "function") return;
+      state.cliBusy = true;
+      renderAll();
+      try {
+        const res = await backend.installCliIntegration();
+        if (res?.ok) {
+          showToast(t("connect.localInstallDone"));
+          await refreshAll(false, true);
+        } else {
+          showToast(res?.error || t("connect.localInstallFailed"), "error");
+        }
+      } catch (err) {
+        showToast(err?.message || t("connect.localInstallFailed"), "error");
+      } finally {
+        state.cliBusy = false;
+        renderAll();
+      }
+    },
+
+    async onUninstallCliIntegration() {
+      if (state.cliBusy || typeof backend.uninstallCliIntegration !== "function") return;
+      state.cliBusy = true;
+      renderAll();
+      try {
+        const res = await backend.uninstallCliIntegration();
+        if (res?.ok) {
+          showToast(t("connect.localUninstallDone"));
+          await refreshAll(false, true);
+        } else {
+          showToast(res?.error || t("connect.localUninstallFailed"), "error");
+        }
+      } catch (err) {
+        showToast(err?.message || t("connect.localUninstallFailed"), "error");
+      } finally {
+        state.cliBusy = false;
+        renderAll();
+      }
+    },
+
+    async onSetLocalCliApproval(mode) {
+      if (state.configBusy) return;
+      state.configBusy = true;
+      renderAll();
+      try {
+        let res;
+        if (state.isDesktop && typeof backend.setLocalCliApproval === "function") {
+          res = await backend.setLocalCliApproval(mode);
+        } else if (typeof backend.updateConfig === "function") {
+          await backend.updateConfig({ local_cli_approval: mode });
+          res = { ok: true };
+        }
+        if (res?.ok !== false) {
+          showToast(t("connect.localApprovalSaved"));
+          await refreshAll(false, true);
+        } else {
+          showToast(res?.error || t("connect.localApprovalFailed"), "error");
+        }
+      } catch (err) {
+        showToast(err?.message || t("connect.localApprovalFailed"), "error");
+      } finally {
+        state.configBusy = false;
+        renderAll();
+      }
+    },
+
+    async onToggleAutostart(enable) {
+      if (state.autostartBusy) return;
+      state.autostartBusy = true;
+      renderAll();
+      try {
+        const fn = enable ? backend.installAutostart : backend.uninstallAutostart;
+        const res = await fn.call(backend);
+        if (res?.ok) {
+          showToast(enable ? t("connect.autostartEnabledToast") : t("connect.autostartDisabledToast"));
+          await refreshAll(false, true);
+        } else {
+          showToast(res?.error || t("connect.autostartFailed"), "error");
+        }
+      } catch (err) {
+        showToast(err?.message || t("connect.autostartFailed"), "error");
+      } finally {
+        state.autostartBusy = false;
+        renderAll();
+      }
+    },
+
+    async onSetWebFileCards(mode) {
+      if (state.configBusy) return;
+      state.configBusy = true;
+      renderAll();
+      try {
+        let res;
+        if (state.isDesktop && typeof backend.setWebFileCards === "function") {
+          res = await backend.setWebFileCards(mode);
+        } else if (typeof backend.updateConfig === "function") {
+          await backend.updateConfig({ web_file_cards: mode });
+          res = { ok: true };
+        }
+        if (res?.ok !== false) {
+          showToast(t("connect.webFileCardsSaved"));
+          await refreshAll(false, true);
+        } else {
+          showToast(res?.error || t("connect.webFileCardsFailed"), "error");
+        }
+      } catch (err) {
+        showToast(err?.message || t("connect.webFileCardsFailed"), "error");
+      } finally {
+        state.configBusy = false;
+        renderAll();
+      }
+    },
+
+    async onRotateRemoteSecret() {
+      if (state.rotateBusy) return;
+      const ask = confirmFn || (typeof globalThis.confirm === "function" ? globalThis.confirm : null);
+      if (ask && !ask(t("connect.rotateConfirm"))) return;
+      state.rotateBusy = true;
+      renderAll();
+      try {
+        const fn = backend.rotateRemoteSecret || backend.rotateSecretUrl;
+        const res = await fn.call(backend);
+        if (res?.ok) {
+          showToast(res.message || t("connect.rotateDone"));
+          await refreshAll(true);
+        } else {
+          showToast(res?.error || t("connect.rotateFailed"), "error");
+        }
+      } catch (err) {
+        showToast(err?.message || t("connect.rotateFailed"), "error");
+      } finally {
+        state.rotateBusy = false;
+        renderAll();
+      }
+    },
+
+    onOAuthPairDraftChange(val) {
+      state.oauthPairDraft = val;
+    },
+
+    async onApproveOAuthLink(raw) {
+      const cleaned = String(raw ?? state.oauthPairDraft ?? "").trim();
+      if (!cleaned) {
+        showToast(t("connect.oauthEmpty"), "error");
+        return;
+      }
+      if (state.oauthPairBusy) return;
+      state.oauthPairBusy = true;
+      renderAll();
+      try {
+        const res = await backend.approveLink(cleaned);
+        if (res?.ok) {
+          state.oauthPairDraft = "";
+          showToast(res.message || t("connect.oauthApproved"));
+          await refreshAll(true);
+        } else {
+          showToast(res?.error || t("connect.oauthInvalid"), "error");
+        }
+      } catch (err) {
+        showToast(err?.message || t("connect.oauthFailed"), "error");
+      } finally {
+        state.oauthPairBusy = false;
+        renderAll();
+      }
+    },
+
+    // --- Proxy Setup Wizard handlers ---
+    onOpenProxyWizard() {
+      return openProxyWizard();
+    },
+
+    onCloseProxyWizard() {
+      closeProxyWizard();
+    },
+
+    async onWizardModeChange(mode) {
+      templateReqSeq += 1;
+      state.wizard.proxyMode = mode;
+      state.wizard.templateLoading = false;
+      state.wizard.error = "";
+      state.wizard.probeResult = null;
+      renderWizard();
+      if (mode === "self_hosted") {
+        await refreshWizardTemplate();
+      } else if ((mode === "cloudflare_quick" || mode === "cloudflare_named") && !state.wizard.cloudflared) {
+        await handlers.onWizardRecheckCloudflared();
+      }
+    },
+
+    onWizardFieldChange(field, value) {
+      state.wizard[field] = value;
+      state.wizard.error = "";
+      if (field === "rotateSecret" || field === "remoteAuth") {
+        if (field === "remoteAuth") {
+          state.wizard.advancedOpen = true;
+        }
+        renderWizard();
+      } else if (
+        state.wizard.proxyMode === "self_hosted" &&
+        (field === "origin" || field === "localPort") &&
+        /^https:\/\/[a-zA-Z0-9.-]+(?::\d{1,5})?\/?$/.test(String(state.wizard.origin ?? "").trim())
+      ) {
+        refreshWizardTemplate();
+      }
+    },
+
+    onWizardAdvancedToggle(isOpen) {
+      state.wizard.advancedOpen = Boolean(isOpen);
+    },
+
+    async onWizardTemplateKindChange(kind) {
+      state.wizard.templateKind = kind === "caddy" ? "caddy" : "nginx";
+      await refreshWizardTemplate();
+    },
+
+    async onWizardCopyTemplate() {
+      if (!state.wizard.templateText) return;
+      await copyTextWithFallback(state.wizard.templateText, t("wizard.templateCopied"));
+    },
+
+    async onWizardRecheckCloudflared() {
+      if (typeof backend.checkCloudflared !== "function") return;
+      try {
+        const res = await backend.checkCloudflared();
+        if (res) {
+          state.wizard.cloudflared = res;
+          renderWizard();
+        }
+      } catch {}
+    },
+
+    async onWizardProbe() {
+      const origin = String(state.wizard.origin ?? "").trim();
+      if (!origin) {
+        state.wizard.probeResult = {
+          ok: false,
+          status: "invalid_origin",
+          detail: t("wizard.probeNeedOrigin"),
+          hint: t("wizard.probeNeedOrigin"),
+        };
+        renderWizard();
+        return;
+      }
+      if (state.wizard.probing || typeof backend.probeProxyOrigin !== "function") return;
+      state.wizard.probing = true;
+      state.wizard.error = "";
+      renderWizard();
+      try {
+        state.wizard.probeResult = await backend.probeProxyOrigin(origin);
+      } catch (err) {
+        state.wizard.probeResult = {
+          ok: false,
+          status: "error",
+          detail: err?.message || t("panel.unknownError"),
+          hint: "",
+        };
+      } finally {
+        state.wizard.probing = false;
+        renderWizard();
+      }
+    },
+
+    async onWizardSave() {
+      if (state.wizard.saving || typeof backend.saveProxyWizard !== "function") return;
+      const wiz = state.wizard;
+      const rawPort = String(wiz.localPort ?? "").trim();
+      const parsedPort = rawPort ? Number.parseInt(rawPort, 10) : null;
+      const payload = {
+        proxyMode: wiz.proxyMode,
+        origin: String(wiz.origin ?? "").trim(),
+        tunnelToken: String(wiz.tunnelToken ?? "").trim(),
+        remoteAuth: wiz.remoteAuth || "secret-url",
+        secretToken: String(wiz.secretToken ?? "").trim() || null,
+        rotateSecret: Boolean(wiz.rotateSecret && !String(wiz.secretToken ?? "").trim()),
+        localPort: Number.isFinite(parsedPort) ? parsedPort : null,
+        templateKind: wiz.proxyMode === "self_hosted" ? wiz.templateKind : null,
+        restartIfRunning: true,
+      };
+      wiz.saving = true;
+      wiz.error = "";
+      renderWizard();
+      try {
+        const res = await backend.saveProxyWizard(payload);
+        if (res?.ok) {
+          closeProxyWizard();
+          showToast(t("wizard.savedToast"));
+          await refreshAll(true);
+        } else {
+          wiz.error = res?.error || t("wizard.saveFailed");
+          renderWizard();
+        }
+      } catch (err) {
+        wiz.error = err?.message || t("wizard.saveFailed");
+        renderWizard();
+      } finally {
+        if (state.wizard.open) {
+          state.wizard.saving = false;
+          renderWizard();
+        }
+      }
+    },
+
+    // --- Workspaces & Permissions handlers ---
+    async onRequestAddWorkspace() {
+      if (state.isDesktop && typeof backend.pickFolderAndAdd === "function") {
+        state.addingWorkspace = true;
+        renderAll();
+        try {
+          const res = await backend.pickFolderAndAdd();
+          if (res?.cancelled) return;
+          if (res?.ok) {
+            showToast(t("workspaces.addedToast", { target: res.projectId || res.path }));
+            if (res.projectId) state.selectedProjectId = res.projectId;
+            await refreshAll(true);
+            return;
+          }
+          showToast(res?.error || t("workspaces.addFailed"), "error");
+        } catch (err) {
+          showToast(err?.message || t("workspaces.addFailed"), "error");
+        } finally {
+          state.addingWorkspace = false;
+          renderAll();
+        }
+        return;
+      }
+      state.addWorkspaceOpen = !state.addWorkspaceOpen;
+      state.addWorkspaceError = "";
+      state.addWorkspaceDefault = (state.dashboard?.projects?.length ?? 0) === 0;
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+    },
+
+    onAddWorkspaceFieldChange(field, value) {
+      if (field === "path") state.addWorkspacePath = value;
+      else if (field === "name") state.addWorkspaceName = value;
+      else if (field === "makeDefault") state.addWorkspaceDefault = Boolean(value);
+      state.addWorkspaceError = "";
+    },
+
+    onCancelAddWorkspace() {
+      state.addWorkspaceOpen = false;
+      state.addWorkspaceError = "";
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+    },
+
+    async onSubmitAddWorkspace() {
+      if (state.addingWorkspace) return;
+      state.addingWorkspace = true;
+      state.addWorkspaceError = "";
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+      try {
+        const res = await backend.addWorkspace(
+          state.addWorkspacePath,
+          state.addWorkspaceName,
+          state.addWorkspaceDefault
+        );
+        state.addWorkspaceOpen = false;
+        state.addWorkspacePath = "";
+        state.addWorkspaceName = "";
+        state.addWorkspaceError = "";
+        if (res?.id || res?.projectId) state.selectedProjectId = res.id || res.projectId;
+        showToast(t("workspaces.addedToast", { target: res?.id || res?.projectId || res?.path || "" }));
+        await refreshAll(true);
+      } catch (err) {
+        state.addWorkspaceError = err?.message || t("workspaces.addFailed");
+        renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+      } finally {
+        state.addingWorkspace = false;
+        renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+      }
+    },
+
+    onRequestRemoveProject(projectId) {
+      state.removingProjectConfirmId = projectId || null;
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+    },
+
+    onCancelRemoveProject() {
+      state.removingProjectConfirmId = null;
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+    },
+
+    async onConfirmRemoveProject(projectId) {
+      const targetId = String(projectId ?? "").trim();
+      if (!targetId || state.removingProjectId) return;
+      state.removingProjectId = targetId;
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+      try {
+        const res = await backend.removeWorkspace(targetId);
+        state.removingProjectConfirmId = null;
+        state.removingProjectId = null;
+        if (state.selectedProjectId === targetId) {
+          state.selectedProjectId = typeof res?.defaultProjectId === "string" ? res.defaultProjectId : "";
+        }
+        await refreshAll(true);
+        showToast(t("panel.workspaceRemoved", { id: targetId }));
+      } catch (error) {
+        state.removingProjectId = null;
+        renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+        showToast(error?.message || t("panel.workspaceRemoveFailed"), "error");
+      }
+    },
+
+    onSelectConnection(connectionId) {
+      state.selectedConnectionId = connectionId;
+      state.riskConfirm = null;
+      state.policySaveState = "idle";
+      state.policySaveMessage = "";
+      state.policySaveCode = null;
+      syncPolicySelection(true);
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+    },
+
+    onSelectProject(projectId) {
+      state.selectedProjectId = projectId;
+      state.riskConfirm = null;
+      state.policySaveState = "idle";
+      state.policySaveMessage = "";
+      state.policySaveCode = null;
+      syncPolicySelection(true);
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+    },
+
+    onRequestFullTrust() {
+      state.riskConfirm = { checked: false };
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+    },
+
+    onCancelRiskConfirm() {
+      state.riskConfirm = null;
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+    },
+
+    onToggleRiskChecked(checked) {
+      if (!state.riskConfirm) return;
+      state.riskConfirm.checked = Boolean(checked);
+    },
+
+    async onConfirmFullTrust() {
+      if (!state.riskConfirm?.checked) return;
+      state.riskConfirm = null;
+      await handlers.onApplyPreset("full_trust");
+    },
+
+    async onApplyPreset(presetId) {
+      const dash = state.dashboard;
+      if (!dash || !state.selectedProjectId || !state.selectedConnectionId) return;
+      if (dash.enforcement !== "active") {
+        showToast(t("panel.previewAutoAll"));
+        renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+        return;
+      }
+      state.policySaveState = "saving";
+      state.policySaveMessage = "";
+      state.policySaveCode = null;
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+      try {
+        const saved = await backend.applyPermissionPreset(
+          state.selectedProjectId,
+          state.selectedConnectionId,
+          presetId,
+          state.policyRevision
+        );
+        state.policyRevision = saved?.revision ?? state.policyRevision + 1;
+        if (saved?.policy) {
+          state.policyBaseline = JSON.stringify(saved.policy);
+          state.policyDraft = JSON.parse(state.policyBaseline);
+          state.policyDirty = false;
+        }
+        state.policySaveState = "saved";
+        showToast(t("workspaces.presetApplied", { preset: t(`workspaces.preset.${presetId}.label`) }));
+        await refreshAll(true, true);
+      } catch (error) {
+        state.policySaveState = "error";
+        state.policySaveCode = error?.code ?? null;
+        state.policySaveMessage =
+          error?.code === "revision_conflict"
+            ? t("panel.savePolicyConflict")
+            : error?.message || t("workspaces.presetApplyFailed");
+        renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+        showToast(state.policySaveMessage, "error");
+      }
+    },
+
+    onToggleFineMatrix() {
+      state.fineMatrixOpen = !state.fineMatrixOpen;
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+    },
+
+    onChangePolicyField(field, value, refocus) {
+      if (!state.policyDraft) return;
+      state.policyDraft[field] = value;
+      state.policySaveState = "idle";
+      state.policySaveCode = null;
+      updateDirtyFlag();
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+      if (refocus) focusCheckedRadio(field);
+    },
+
+    onChangeTaskPolicy(taskName, value, refocus) {
+      if (!state.policyDraft) return;
+      state.policyDraft.tasks = { ...(state.policyDraft.tasks ?? {}), [taskName]: value };
+      state.policySaveState = "idle";
+      state.policySaveCode = null;
+      updateDirtyFlag();
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+      if (refocus) focusCheckedRadio(taskName);
+    },
+
+    onChangePluginPolicy(permissionKey, value, refocus) {
+      if (!state.policyDraft) return;
+      state.policyDraft.plugins = { ...(state.policyDraft.plugins ?? {}), [permissionKey]: value };
+      state.policySaveState = "idle";
+      state.policySaveCode = null;
+      updateDirtyFlag();
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+      if (refocus) {
+        const pl = (state.dashboard?.plugins ?? []).find((x) => x.permissionKey === permissionKey);
+        focusCheckedRadio(pl?.name || permissionKey);
+      }
+    },
+
+    onRemoveCommandPrefix(prefix) {
+      if (!state.policyDraft) return;
+      state.policyDraft.commandAllowPrefixes = sanitizeCommandPrefixes(
+        (state.policyDraft.commandAllowPrefixes ?? []).filter((p) => p !== prefix)
+      );
+      state.policySaveState = "idle";
+      state.policySaveCode = null;
+      updateDirtyFlag();
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+    },
+
+    onResetPolicyDraft() {
+      if (!state.policyBaseline) return;
+      state.policyDraft = JSON.parse(state.policyBaseline);
+      state.policyDirty = false;
+      state.policySaveState = "idle";
+      state.policySaveMessage = "";
+      state.policySaveCode = null;
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+    },
+
+    async onSavePolicy() {
+      if (!state.policyDraft || !state.selectedProjectId) return;
+      state.policySaveState = "saving";
+      state.policySaveMessage = "";
+      state.policySaveCode = null;
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+
+      try {
+        const saved = await backend.saveProjectPolicy(
+          state.selectedProjectId,
+          state.policyDraft,
+          state.policyRevision
+        );
+        state.policyRevision = saved?.revision ?? state.policyRevision + 1;
+        const savedPolicy = saved?.policy ?? state.policyDraft;
+        state.policyBaseline = JSON.stringify(savedPolicy);
+        state.policyDraft = JSON.parse(state.policyBaseline);
+        state.policyDirty = false;
+        state.policySaveState = "saved";
+        await refreshAll(true, true);
+      } catch (error) {
+        state.policySaveState = "error";
+        state.policySaveCode = error?.code ?? null;
+        if (error?.code === "revision_conflict") {
+          state.policySaveMessage = t("panel.savePolicyConflict");
+        } else {
+          state.policySaveMessage = t("panel.savePolicyFailed", {
+            reason: error?.message || t("panel.unknownError"),
+          });
+        }
+        renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+        showToast(state.policySaveMessage, "error");
+      }
+    },
+
+    // --- Activity Hub handlers ---
+    onFilterApprovals(filter) {
+      state.approvalFilter = filter;
+      renderActivityHubPanel($("panel-activity"), state, handlers);
+    },
+
+    onToggleAllowMenu(id) {
+      state.allowMenuItemId = state.allowMenuItemId === id ? null : id;
+      renderActivityHubPanel($("panel-activity"), state, handlers);
+    },
+
+    onPickAllowOption(id, decision) {
+      state.allowChoiceById.set(id, decision);
+      state.allowMenuItemId = null;
+      renderActivityHubPanel($("panel-activity"), state, handlers);
+    },
+
+    async onDecideApproval(id, decision) {
+      if (state.decidingIds.has(id)) return;
+      state.allowMenuItemId = null;
+      state.decidingIds.add(id);
+      renderActivityHubPanel($("panel-activity"), state, handlers);
+      try {
+        const updated = await backend.decideApproval(id, decision);
+        const idx = state.approvals.findIndex((item) => item.id === id);
+        if (idx >= 0 && updated) state.approvals[idx] = updated;
+        await refreshAll(decision === "allow_all" || decision === "allow_similar", true);
+        ensureRunningPoll();
+      } catch (error) {
+        if (error?.code === "already_decided" || error?.code === "revision_conflict") {
+          showToast(error?.message || t("panel.approvalConflict"), "error");
+          await refreshAll(false);
+        } else {
+          showToast(error?.message || t("panel.approvalDecideFailed"), "error");
+        }
+      } finally {
+        state.decidingIds.delete(id);
+        renderActivityHubPanel($("panel-activity"), state, handlers);
+      }
+    },
+
+    async onStopCall(callId) {
+      if (!callId || state.stoppingCallIds.has(callId)) return;
+      state.stoppingCallIds.add(callId);
+      renderActivityHubPanel($("panel-activity"), state, handlers);
+      try {
+        await backend.stopCall(callId);
+        showToast(t("activityHub.stopCallSent"));
+        await refreshAll(false, true);
+      } catch (error) {
+        showToast(error?.message || t("activityHub.stopCallFailed"), "error");
+      } finally {
+        state.stoppingCallIds.delete(callId);
+        renderActivityHubPanel($("panel-activity"), state, handlers);
+      }
+    },
+
+    onNoteDraftChange(text) {
+      state.noteDraft = text;
+    },
+
+    onNoteModeChange(mode) {
+      state.noteMode = mode === "steer" ? "steer" : "note";
+      renderActivityHubPanel($("panel-activity"), state, handlers);
+    },
+
+    onNoteCidChange(cid) {
+      state.noteCid = cid || "*";
+    },
+
+    async onEnqueueNote() {
+      const text = (state.noteDraft ?? "").trim();
+      if (!text || state.noteSubmitting) return;
+      state.noteSubmitting = true;
+      renderActivityHubPanel($("panel-activity"), state, handlers);
+      try {
+        await backend.enqueueNote(text, state.noteMode, state.noteCid || "*");
+        state.noteDraft = "";
+        showToast(state.noteMode === "steer" ? t("panel.noteSteerSent") : t("panel.noteQueued"));
+        await refreshAll(false, true);
+      } catch (error) {
+        showToast(error?.message || t("panel.noteSendFailed"), "error");
+      } finally {
+        state.noteSubmitting = false;
+        renderAll();
+      }
+    },
+
+    async onCancelNote(noteId) {
+      if (!noteId || state.cancellingNoteIds.has(noteId)) return;
+      state.cancellingNoteIds.add(noteId);
+      renderActivityHubPanel($("panel-activity"), state, handlers);
+      try {
+        const res = await backend.cancelNote(noteId);
+        showToast(res?.note ? t("panel.noteCancelled") : t("panel.noteAlreadyDelivered"));
+        await refreshAll(false, true);
+      } catch (error) {
+        showToast(error?.message || t("panel.noteCancelFailed"), "error");
+      } finally {
+        state.cancellingNoteIds.delete(noteId);
+        renderAll();
+      }
+    },
+
+    onToggleActivityLog(id, isOpen) {
+      if (isOpen) state.expandedActivityIds.add(id);
+      else state.expandedActivityIds.delete(id);
+    },
+
+    async onLoadMoreActivity() {
+      if (!state.activityNextCursor || state.loadingMoreActivity) return;
+      state.loadingMoreActivity = true;
+      renderActivityHubPanel($("panel-activity"), state, handlers);
+      try {
+        const res = await backend.listActivity(state.activityNextCursor);
+        const seen = new Set(state.activities.map((a) => a.id));
+        for (const item of res.items ?? []) {
+          if (!seen.has(item.id)) state.activities.push(item);
+        }
+        state.activityNextCursor = res.nextCursor ?? null;
+      } catch (error) {
+        showToast(error?.message || t("panel.loadMoreActivityFailed"), "error");
+      } finally {
+        state.loadingMoreActivity = false;
+        renderActivityHubPanel($("panel-activity"), state, handlers);
+      }
+    },
+  };
+
+  function setupControls() {
+    let savedTheme = "auto";
+    try {
+      const stored = globalThis.localStorage?.getItem?.("gemini_connect_theme");
+      if (THEME_CYCLE.includes(stored)) savedTheme = stored;
+    } catch {}
+    applyTheme(savedTheme);
+
+    $("theme-toggle")?.addEventListener("click", () => {
+      const idx = THEME_CYCLE.indexOf(state.theme);
+      applyTheme(THEME_CYCLE[(idx + 1) % THEME_CYCLE.length]);
+    });
+
+    $("lang-toggle")?.addEventListener("click", async () => {
+      const idx = LANG_CYCLE.indexOf(getLangPref());
+      const next = LANG_CYCLE[(idx + 1) % LANG_CYCLE.length];
+      setLangPref(next);
+      applyDomI18n(doc);
+      renderLangButton();
+      renderAll();
+      const currentName = next === "auto" ? t("lang.auto") : next === "en" ? "English" : "简体中文";
+      try {
+        if (typeof backend.setLanguage === "function") {
+          const res = await backend.setLanguage(next);
+          if (res?.uiLanguage) syncLangFromDashboard(res.uiLanguage);
+        }
+        applyDomI18n(doc);
+        renderLangButton();
+        renderAll();
+        showToast(t("lang.saved", { current: currentName }));
+      } catch (err) {
+        showToast(err?.message || t("lang.saveFailed"), "error");
       }
     });
 
-    const selectMode = (mode) => {
-      state.desktopForm.mode = mode;
-      state.desktopFormDirty = true;
-      renderDesktopBar();
-    };
-    $("desktop-mode-tunnel")?.addEventListener("click", () => selectMode("tunnel"));
-    $("desktop-mode-serve")?.addEventListener("click", () => selectMode("serve"));
-
-    $("desktop-compat-auth")?.addEventListener("change", (event) => {
-      state.desktopForm.authMode = event.target.checked ? "secret-url" : "oauth";
-      state.desktopFormDirty = true;
-      renderDesktopBar();
+    unsubLang = onLangChange(() => {
+      applyDomI18n(doc);
+      renderLangButton();
+      renderAll();
     });
 
-    for (const inputId of ["desktop-origin-input", "desktop-token-input", "desktop-port-input"]) {
-      $(inputId)?.addEventListener("input", () => {
-        state.desktopFormDirty = true;
-        renderDesktopBar();
+    $("refresh-btn")?.addEventListener("click", () => refreshAll(false));
+    $("pending-callout")?.addEventListener("click", () => setActiveTab("activity", true));
+
+    if (state.isDesktop) {
+      let pinBusy = false;
+      $("pin-toggle")?.addEventListener("click", async () => {
+        if (pinBusy || typeof backend.setAlwaysOnTop !== "function") return;
+        pinBusy = true;
+        const next = !state.alwaysOnTop;
+        try {
+          const res = await backend.setAlwaysOnTop(next);
+          if (res?.ok !== false) {
+            state.alwaysOnTop = Boolean(res?.alwaysOnTop ?? next);
+            updateHeaderAndBanners();
+            showToast(state.alwaysOnTop ? t("desktop.pinEnabled") : t("desktop.pinDisabled"));
+          } else {
+            state.alwaysOnTop = Boolean(res?.alwaysOnTop ?? state.alwaysOnTop);
+            updateHeaderAndBanners();
+            showToast(res?.error || t("desktop.pinFailed"), "error");
+          }
+        } catch (err) {
+          showToast(err?.message || t("desktop.pinFailed"), "error");
+        } finally {
+          pinBusy = false;
+        }
+      });
+
+      globalThis.__geminiBridgeDesktopFocusApprovals = () => {
+        state.approvalFilter = "pending";
+        setActiveTab("activity");
+        refreshAll(false, true);
+      };
+
+      globalThis.__geminiBridgeDesktopSyncPin = (pinned) => {
+        state.alwaysOnTop = Boolean(pinned);
+        updateHeaderAndBanners();
+      };
+    }
+
+    for (const name of TABS) {
+      const btn = $(`tab-${name}`);
+      if (!btn) continue;
+      btn.addEventListener("click", () => setActiveTab(name));
+      btn.addEventListener("keydown", (event) => {
+        const idx = TABS.indexOf(name);
+        if (event.key === "ArrowRight") {
+          event.preventDefault();
+          setActiveTab(TABS[(idx + 1) % TABS.length], true);
+        } else if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          setActiveTab(TABS[(idx - 1 + TABS.length) % TABS.length], true);
+        } else if (event.key === "Home") {
+          event.preventDefault();
+          setActiveTab(TABS[0], true);
+        } else if (event.key === "End") {
+          event.preventDefault();
+          setActiveTab(TABS[TABS.length - 1], true);
+        }
       });
     }
 
-    $("desktop-service-start")?.addEventListener("click", async () => {
-      if (state.desktopServiceBusy) return;
-      const portText = ($("desktop-port-input")?.value ?? "").trim();
-      if (portText) {
-        const parsedPort = Number.parseInt(portText, 10);
-        if (!Number.isFinite(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
-          showToast(t("desktop.portRangeError"), "error");
+    doc.addEventListener?.("keydown", (event) => {
+      if (event.key === "Escape" && state.wizard.open) {
+        closeProxyWizard();
+        return;
+      }
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const tag = event.target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (event.key === "r" || event.key === "R") {
+        event.preventDefault();
+        refreshAll(false);
+      }
+    });
+  }
+
+  async function setupPreviewBar() {
+    const bar = $("preview-bar");
+    if (!bar) return;
+    if (isLive || typeof backend.getPreviewScenarios !== "function") {
+      bar.hidden = true;
+      return;
+    }
+    const scenarios = await backend.getPreviewScenarios();
+    const select = $("scenario-select");
+    if (!select) return;
+    const current = backend.getPreviewScenario?.() || "pending";
+    for (const sc of scenarios) {
+      const opt = doc.createElement("option");
+      opt.value = sc.id;
+      opt.textContent = sc.label;
+      if (sc.id === current) opt.selected = true;
+      select.append(opt);
+    }
+    select.addEventListener("change", async () => {
+      await backend.setPreviewScenario(select.value);
+      state.policySaveState = "idle";
+      state.policySaveMessage = "";
+      state.policySaveCode = null;
+      state.expandedActivityIds.clear();
+      if (select.value === "denied" || select.value === "expired") {
+        state.approvalFilter = "all";
+        setActiveTab("activity");
+      } else if (select.value === "pending" || select.value === "with_godot_plugin") {
+        state.approvalFilter = "pending";
+        setActiveTab("activity");
+      } else if (select.value === "not_installed" || select.value === "conflict" || select.value === "empty") {
+        setActiveTab("workspaces");
+      } else {
+        setActiveTab("connect");
+      }
+      await refreshAll(true);
+    });
+    bar.hidden = false;
+  }
+
+  function startTimers() {
+    if (!enableTimers) return;
+    if (!countdownTimer) {
+      countdownTimer = setInterval(() => {
+        const nodes = doc.querySelectorAll?.("[data-countdown-for]") ?? [];
+        for (const node of nodes) {
+          const expiresAt = node.getAttribute("data-expires-at");
+          if (expiresAt) node.textContent = formatRemaining(expiresAt);
+        }
+      }, 1000);
+    }
+    if (isLive && !liveSyncTimer) {
+      liveSyncTimer = setInterval(() => {
+        if (
+          (!state.isDesktop && doc.hidden) ||
+          state.loading ||
+          state.decidingIds.size > 0 ||
+          state.policySaveState === "saving" ||
+          state.wizard.open
+        ) {
           return;
         }
-      }
-      state.desktopServiceBusy = true;
-      renderDesktopBar();
-      try {
-        const cfg = readDesktopFormConfig();
-        const isRunning = state.desktopInfo?.lifecycle === "running" || state.desktopInfo?.lifecycle === "starting";
-        const res = isRunning ? await restartDesktopService(cfg) : await startDesktopService(cfg);
-        if (res?.ok) {
-          state.desktopFormDirty = false;
-          showToast(isRunning ? t("desktop.restartingService") : t("desktop.startingServiceMode", { mode: cfg.mode }));
-          await refreshAll(true);
-        } else {
-          showToast(res?.error || t("desktop.startServiceFailed"), "error");
-        }
-      } catch (err) {
-        showToast(err?.message || t("desktop.startServiceFailed"), "error");
-      } finally {
-        state.desktopServiceBusy = false;
-        renderDesktopBar();
-      }
-    });
-
-    $("desktop-service-stop")?.addEventListener("click", async () => {
-      if (state.desktopServiceBusy) return;
-      state.desktopServiceBusy = true;
-      renderDesktopBar();
-      try {
-        const res = await stopDesktopService();
-        if (res?.ok) {
-          showToast(t("desktop.serviceStopped"));
-          await refreshAll(true);
-        } else {
-          showToast(res?.error || t("desktop.stopServiceFailed"), "error");
-        }
-      } catch (err) {
-        showToast(err?.message || t("desktop.stopServiceFailed"), "error");
-      } finally {
-        state.desktopServiceBusy = false;
-        renderDesktopBar();
-      }
-    });
-
-    $("desktop-rotate-secret")?.addEventListener("click", async () => {
-      if (state.desktopServiceBusy) return;
-      if (
-        typeof globalThis.confirm === "function" &&
-        !globalThis.confirm(t("desktop.rotateConfirm"))
-      ) {
-        return;
-      }
-      state.desktopServiceBusy = true;
-      renderDesktopBar();
-      try {
-        const res = await rotateSecretUrl();
-        if (res?.ok) {
-          showToast(res.message || t("desktop.rotateDone"));
-          await refreshAll(true);
-        } else {
-          showToast(res?.error || t("desktop.rotateFailed"), "error");
-        }
-      } catch (err) {
-        showToast(err?.message || t("desktop.rotateFailed"), "error");
-      } finally {
-        state.desktopServiceBusy = false;
-        renderDesktopBar();
-      }
-    });
-
-    const copyEndpointUrl = async () => {
-      const endpoint = $("desktop-endpoint")?.textContent?.trim();
-      if (!endpoint || !endpoint.startsWith("http")) return;
-      const res = await copyDesktopText(endpoint);
-      if (res?.ok) {
-        showToast(t("desktop.copiedUrlGuide"));
-      } else {
-        try {
-          await navigator.clipboard.writeText(endpoint);
-          showToast(t("desktop.copiedUrl"));
-        } catch {
-          showToast(t("desktop.copyFailed"), "error");
-        }
-      }
-    };
-    $("desktop-copy-endpoint")?.addEventListener("click", copyEndpointUrl);
-    $("desktop-quick-copy")?.addEventListener("click", (event) => {
-      event.stopPropagation();
-      copyEndpointUrl();
-    });
-
-    $("desktop-pair-form")?.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const input = $("desktop-pair-input");
-      const raw = input?.value?.trim() ?? "";
-      if (!raw) {
-        showToast(t("desktop.pairEmpty"), "error");
-        return;
-      }
-      const btn = $("desktop-pair-submit");
-      if (btn) btn.disabled = true;
-      try {
-        const res = await approveLink(raw);
-        if (res?.ok) {
-          if (input) input.value = "";
-          showToast(res.message || t("desktop.pairApproved"));
-          await refreshAll(true);
-        } else {
-          showToast(res?.error || t("desktop.pairInvalid"), "error");
-        }
-      } catch (err) {
-        showToast(err?.message || t("desktop.pairFailed"), "error");
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    });
-
-    $("desktop-add-folder")?.addEventListener("click", async () => {
-      const btn = $("desktop-add-folder");
-      if (btn) btn.disabled = true;
-      try {
-        const res = await pickFolderAndAdd();
-        if (res?.cancelled) return;
-        if (res?.ok) {
-          showToast(t("desktop.folderAdded", { target: res.projectId || res.path }));
-          await refreshAll(true);
-          setActiveTab("permissions");
-        } else {
-          showToast(res?.error || t("desktop.folderAddFailed"), "error");
-        }
-      } catch (err) {
-        showToast(err?.message || t("desktop.folderAddFailed"), "error");
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    });
-
-    $("desktop-open-skill")?.addEventListener("click", async () => {
-      const res = await openSkillFolder();
-      if (!res?.ok) {
-        showToast(res?.error || t("desktop.openSkillFailed"), "error");
-      }
-    });
-
-    $("desktop-stop-call")?.addEventListener("click", async () => {
-      const callId = $("desktop-stop-call")?.dataset?.callId;
-      if (!callId) return;
-      try {
-        await stopCall(callId);
-        showToast(t("desktop.stopCallSent"));
-        await refreshAll(false);
-      } catch (err) {
-        showToast(err?.message || t("desktop.stopCallFailed"), "error");
-      }
-    });
-
-    globalThis.__geminiBridgeDesktopFocusApprovals = () => {
-      state.approvalFilter = "pending";
-      setActiveTab("approvals");
-      refreshAll(false, true);
-    };
-
-    globalThis.__geminiBridgeDesktopSyncPin = (pinned) => {
-      state.alwaysOnTop = Boolean(pinned);
-      renderDesktopBar();
-    };
-  }
-
-  for (const name of TABS) {
-    const btn = $(`tab-${name}`);
-    btn.addEventListener("click", () => setActiveTab(name));
-    btn.addEventListener("keydown", (event) => {
-      const idx = TABS.indexOf(name);
-      if (event.key === "ArrowRight") {
-        event.preventDefault();
-        setActiveTab(TABS[(idx + 1) % TABS.length], true);
-      } else if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        setActiveTab(TABS[(idx - 1 + TABS.length) % TABS.length], true);
-      } else if (event.key === "Home") {
-        event.preventDefault();
-        setActiveTab(TABS[0], true);
-      } else if (event.key === "End") {
-        event.preventDefault();
-        setActiveTab(TABS[TABS.length - 1], true);
-      }
-    });
-  }
-
-  document.addEventListener("keydown", (event) => {
-    if (event.altKey || event.ctrlKey || event.metaKey) return;
-    const tag = event.target?.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-    if (event.key === "r" || event.key === "R") {
-      event.preventDefault();
-      refreshAll(false);
+        refreshAll(false, true);
+      }, state.isDesktop ? 1800 : 3000);
     }
-  });
+  }
+
+  function destroy() {
+    clearInterval(pollTimer);
+    clearInterval(liveSyncTimer);
+    clearInterval(countdownTimer);
+    clearTimeout(toastTimer);
+    pollTimer = null;
+    liveSyncTimer = null;
+    countdownTimer = null;
+    toastTimer = null;
+    if (unsubLang) {
+      unsubLang();
+      unsubLang = null;
+    }
+  }
+
+  setupControls();
+  setActiveTab("connect");
+
+  return {
+    state,
+    handlers,
+    setActiveTab,
+    refreshAll,
+    renderAll,
+    openProxyWizard,
+    closeProxyWizard,
+    setupPreviewBar,
+    startTimers,
+    renderLangButton,
+    destroy,
+  };
 }
 
-setupControls();
-setupPreviewBar().then(() => {
-  startCountdownTicker();
-  startLiveSync();
-  refreshAll(true);
-});
+// 真实浏览器侧边栏 / 桌面伴侣自动挂载入口
+if (
+  typeof globalThis.document !== "undefined" &&
+  typeof globalThis.document.getElementById === "function" &&
+  globalThis.document.getElementById("tab-connect") &&
+  !globalThis.__GEMINI_CONNECT_SKIP_AUTOBOOT__
+) {
+  const controller = createConsoleController({
+    doc: globalThis.document,
+    backend: defaultClient,
+    isDesktop: defaultClient.IS_DESKTOP || !defaultClient.IS_LIVE,
+    isLive: defaultClient.IS_LIVE,
+    enableTimers: true,
+  });
+  loadCachedLangPref().then(() => {
+    applyDomI18n(globalThis.document);
+    controller.renderLangButton();
+  });
+  controller.setupPreviewBar().then(() => {
+    controller.startTimers();
+    controller.refreshAll(true);
+  });
+}

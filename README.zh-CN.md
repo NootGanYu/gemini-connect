@@ -1,0 +1,376 @@
+# Gemini Connect
+
+[English](README.md) | 简体中文
+
+**Gemini Connect** 是一款以「**本地优先、远程极简、安全分层**」为核心设计的本地 MCP（Model Context Protocol）守护服务与审批控制台，可将 **Gemini CLI**、**Gemini 网页端** 与 **Gemini 桌面端** 安全连接到你的本机工作区、源代码、Git 仓库与受控本地命令。
+
+- **单一本地守护服务（`127.0.0.1`）**：统一运行在本机回环地址，承接本机通道与（按需启用的）远程通道，集中执行工作区边界校验、权限策略、交互审批、实时强停与 SQLite 审计日志。
+- **本机通道优先（推荐）**：面向 **Gemini CLI** 的一等本地接入（`/mcp/local`）——免公网隧道、独立 256-bit 本机令牌、一键写入配置（`gemini-connect cli install`）。
+- **远程通道极简（可选）**：通过 CLI（`gemini-connect setup`）或桌面伴侣图形化 **代理配置向导** 接入 **Gemini 网页端** 与 **Gemini 桌面端**，支持 Cloudflare 临时/固定隧道与自建 Nginx/Caddy 反向代理，默认使用 256-bit `secret-url` 访问密钥，同时保留可选 **OAuth 2.1 高级鉴权**。
+
+---
+
+## 架构概览
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    本地守护服务 Local Daemon (127.0.0.1:47645)            │
+│                                                                         │
+│  [本机通道 Local Channel]   /mcp/local                                   │
+│    • 仅接受本机回环请求 + 独立 256-bit 本机令牌（local_token.json）         │
+│    • 独立连接身份：local-cli                                              │
+│    • 默认审批策略：delegate_cli（可随时切回 desktop_approval）              │
+│    • 文件卡片（GC_FILES_V1）：硬关闭（零协议文本污染、不浪费上下文）         │
+│                                                                         │
+│  [远程通道 Remote Channel]  （可选，经由 Cloudflare 隧道或自建 HTTPS 反代） │
+│    • 默认认证：secret-url  -> /mcp/<256-bit密钥>（稳定身份 remote-secret） │
+│    • 高级认证：oauth       -> /mcp（OAuth 2.1 + 本地配对确认 + 单端吊销）   │
+│    • 文件卡片（GC_FILES_V1）：按浏览器扩展活跃心跳门控（auto / on / off）    │
+│                                                                         │
+│  [本地控制面]   仅通过 Native Messaging / 桌面伴侣进程内桥通信               │
+│    • 绝不暴露任何 HTTP 控制面接口                                          │
+│    • 桌面伴侣与扩展侧边栏同构复用 3 视图主控制台                             │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+> 规范领域术语详见仓库根目录 [`GLOSSARY.md`](GLOSSARY.md)。
+
+---
+
+## 快速安装
+
+### 环境要求
+
+- **Python 3.11+**
+- **Node.js 18+**（仅在从源码构建或测试浏览器扩展时需要）
+- **可选：** [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)（使用 Cloudflare 临时/固定隧道时需要）
+
+### macOS 与 Linux
+
+```bash
+bash scripts/install.sh
+```
+
+常用参数：
+- `--desktop` — 安装桌面伴侣依赖（`pywebview`、`pystray`、`Pillow`）并同步界面静态资源与内置 Skill
+- `--godot` — 一并安装可选 Godot 插件
+- `--web` — 一并安装可选无头网页巡检插件（Playwright）
+- `--chrome-id <32位扩展ID>` — 为 Chromium 系浏览器扩展注册 Native Messaging Host
+
+安装脚本会创建独立虚拟环境（macOS 位于 `~/Library/Application Support/Gemini Connect/install/venv`，Linux 位于 `~/.local/share/gemini-connect/venv`），软链 `~/.local/bin/gemini-connect`，并自动完成 `init` 与 `install-host`。
+
+如需在 macOS / Linux 上使用图形化 **桌面伴侣**（`gemini-connect app` / `gemini-connect desktop`），推荐在安装时加上 `--desktop`：
+
+```bash
+bash scripts/install.sh --desktop
+```
+
+它会安装 `desktop` 依赖，并把完整的界面源码树（`extension/src`，含 `i18n.js` 与 `locales/`）及内置 Skill 复制到持久化安装目录（`<state>/install/ui_assets`，例如 macOS 上是 `~/Library/Application Support/Gemini Connect/install/ui_assets`）。静态资源不在 site-packages 内，因此之后执行普通的 `bash scripts/install.sh` 重装不会将其抹掉，`gemini-connect desktop` 无需设置 `GEMINI_CONNECT_UI_DIR` 即可启动。也可以手动为该虚拟环境安装依赖（备选方式）：
+
+```bash
+# macOS 示例（仅安装依赖；之后需将 GEMINI_CONNECT_UI_DIR 指向 extension/src）：
+"~/Library/Application Support/Gemini Connect/install/venv/bin/pip" install "./backend[desktop]"
+```
+
+### Windows（PowerShell）
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Desktop -Shortcut
+```
+
+常用参数：
+- `-Desktop` — 安装桌面伴侣依赖（`pywebview`、`pystray`、`Pillow`）并同步界面静态资源与内置 Skill
+- `-Shortcut` — 在桌面创建 **Gemini Connect** 快捷方式（启动 `gemini-connect app`）
+- `-Web` — 安装可选 Web 插件
+- `-ChromeId <ID>` — 为 Chromium 扩展注册本地宿主（可传多个或逗号分隔）
+- `-PythonExe <PATH>` — 指定 Python 3.11+ 解释器路径
+
+Windows 安装脚本同样把完整的界面源码树复制到 `%LOCALAPPDATA%\GeminiConnect\install\ui_assets`，因此普通重装不会将其抹掉。
+
+### 添加第一个工作区
+
+Gemini Connect 严格限制在用户显式登记的 **工作区（Workspace）** 边界内运行：
+
+```bash
+gemini-connect add /path/to/your/project --default
+gemini-connect projects
+```
+
+你也可以随时在桌面伴侣或扩展侧边栏的 **「工作区与权限」** 视图中可视化增删项目目录。
+
+---
+
+## 路径 1（推荐）：本机 Gemini CLI 一键接入
+
+本地开发首选方案：免公网隧道、免域名、免 OAuth 配置，几秒内直接读写本地代码库。
+
+### 1. 启动本地守护服务
+
+仅启动本机通道：
+
+```bash
+gemini-connect serve --local-only
+```
+
+或者启动一体化 **桌面伴侣**（在一个窗口中统一管理服务启停、工作区权限、审批与活动日志）：
+
+```bash
+gemini-connect app
+```
+
+### 2. 一键接入本机 Gemini CLI
+
+```bash
+gemini-connect cli install
+```
+
+或在桌面伴侣 **「接入」** 视图的 **「本机 Gemini CLI（推荐）」** 卡片中点击一键配置。
+
+该操作会自动完成：
+- 生成或复用独立的 256-bit 本机 Bearer Token（存于状态目录 `local_token.json`，POSIX 权限 `0600`）。
+- 以非破坏性的「读-合并-写」方式将 `mcpServers.gemini-connect`（`httpUrl: http://127.0.0.1:<port>/mcp/local` + `Authorization: Bearer <local_token>`）写入 `~/.gemini/settings.json`，完整保留你已有的其他设置与 MCP 服务器。
+- 支持幂等重复执行，改端口或轮换令牌后重新运行即可同步。
+
+常用管理命令：
+
+```bash
+gemini-connect cli status                   # 查看配置同步状态（绝不回显明文令牌）
+gemini-connect cli install --rotate-token   # 轮换本机令牌并同步写入 settings.json
+gemini-connect cli uninstall                # 仅移除 gemini-connect 条目
+```
+
+以上子命令均支持 `--settings-path`、`--server-name` 与 `--json`；`--port` 仅适用于 `install` 与 `status`（`uninstall` 不支持 `--port`）。
+
+### 3. 本机通道审批策略（`delegate_cli` vs `desktop_approval`）
+
+| 策略 | 行为说明 |
+|---|---|
+| **`delegate_cli`** *（默认）* | 对已登记工作区自动放行工具调用，将交互确认权委托给 Gemini CLI 自身，避免二次弹窗打断；同时仍严格执行工作区目录边界校验、敏感路径黑名单、SQLite 审计日志与桌面伴侣一键强停。 |
+| **`desktop_approval`** | 切回按项目权限策略矩阵与桌面伴侣弹窗审批流，为高风险操作保留额外拦截。 |
+
+随时可在控制台 **「接入」** 视图中一键切换。
+
+---
+
+## 路径 2（可选）：通过代理配置向导接入 Gemini 网页端与桌面端
+
+如需让 **Gemini 网页端** 或 **Gemini 桌面端** 访问本机项目，可使用统一的 **代理配置向导**。CLI 向导与桌面伴侣图形向导读写同一份 `config.json`，任一入口保存后另一侧立即生效。
+
+### 启动向导
+
+- **CLI 交互向导：**
+  ```bash
+  gemini-connect setup
+  ```
+- **桌面伴侣图形向导：** 打开 **「接入」→「远程网页 / 桌面端」→ 启动/编辑代理配置向导**。
+- **脚本 / 自动化模式：** `gemini-connect setup --json` 在 stdout 只输出一份 JSON 文档（交互提示全部走 stderr）。原始隧道 Token 不会被回显，可用 `hasTunnelToken` / `config.has_tunnel_token` 判断是否已保存；省略 `--port` 时保留此前保存的端口。
+
+### 三种代理方案
+
+#### 方案 A：Cloudflare 临时隧道（`cloudflare_quick`，零域名）
+
+无需购买或绑定域名，适合快速体验：
+
+```bash
+gemini-connect setup --mode cloudflare_quick
+gemini-connect tunnel
+```
+
+- 自动检测本机是否已安装 `cloudflared`（缺失时给出对应系统的安装指引）。
+- 拉起临时 `https://*.trycloudflare.com` 公网 HTTPS 隧道，自动探活并输出可复制的 MCP URL。
+- 默认使用 TCP/HTTP2（`--protocol http2`）以兼容屏蔽 UDP 的代理/防火墙环境（可通过 `GEMINI_CONNECT_TUNNEL_PROTOCOL=quic` 或 `auto` 覆盖）。
+
+#### 方案 B：Cloudflare 固定隧道（`cloudflare_named`，固定域名）
+
+配合 Cloudflare Tunnel Token 与自有域名，重启服务不换地址：
+
+```bash
+gemini-connect setup --mode cloudflare_named \
+  --origin https://mcp.example.com \
+  --tunnel-token "<CLOUDFLARE_TUNNEL_TOKEN>"
+gemini-connect tunnel
+```
+
+也支持直接通过 `--origin` / `--tunnel-token` 参数或 `GEMINI_CONNECT_ORIGIN` / `GEMINI_CONNECT_TUNNEL_TOKEN` 环境变量传入 `gemini-connect tunnel` 或 `gemini-connect app`。
+
+#### 方案 C：自建反向代理（`self_hosted`，Nginx / Caddy 模板）
+
+如果你已有公网服务器与 HTTPS 域名，可将请求反向代理至本地守护服务：
+
+```bash
+# 保存配置、输出最小可用反代配置模板，并自动对 https://mcp.example.com/healthz 发起公网探活
+gemini-connect setup --mode self_hosted \
+  --origin https://mcp.example.com \
+  --template nginx   # 或 --template caddy
+
+gemini-connect serve
+```
+
+内置模板的关键安全与兼容特性：
+- **开箱支持 Streamable HTTP：** 显式关闭代理缓冲（Nginx `proxy_buffering off` / `proxy_request_buffering off`；Caddy `flush_interval -1`）并放宽流式超时。
+- **防止访问密钥写入代理日志：** 针对 `/mcp/` 路径显式禁用访问日志（Nginx `access_log off;`；Caddy `log_skip /mcp/*`），防止 256-bit 访问密钥泄露到服务器日志。
+- **公网 `/healthz` 自动探活：** 向导自动发起公网连通性检测，针对 DNS 解析失败、TLS 证书异常、反代未正确转发到本机端口等故障给出清晰排障提示。
+
+> 说明：本工具不内置 SSH 反向隧道、`autossh` 或 `frp` 等穿透客户端；自建反代模式专注于生成标准反代配置模板与公网连通性诊断。
+
+---
+
+## 远程认证与分层安全说明
+
+### 默认模式：`secret-url`（256-bit 访问密钥）
+
+远程通道默认启用 `secret-url`，开箱即用：
+
+- 接入地址格式：`https://<你的域名>/mcp/<256-bit密钥>`（密钥保存在状态目录 `secret_url.json`，权限 `0600`）。
+- **自动生成或自定义：** 向导默认生成 256-bit URL 安全随机密钥，也支持手动粘贴自定义密钥（`--secret`，至少 32 位 URL 安全字符）。
+- **兼容末尾斜杠：** `/mcp/<密钥>` 与 `/mcp/<密钥>/` 均可直接正常返回 `200`，不会因 `307` 重定向导致客户端连接失败。
+- **轮换密钥保留所有项目权限：** 所有 `secret-url` 请求统一映射到稳定连接身份 `remote-secret`。在向导中执行 `--rotate-secret` 或在控制台点击 **一键轮换密钥** 后，旧链接立即失效，但既有工作区权限策略完整保留，无需重新授权。
+- **双端一键复制：** 桌面伴侣与浏览器扩展侧边栏均可查看并一键复制当前有效的远程 MCP 接入地址。
+- 在 `secret-url` 模式下，不暴露 `/.well-known/oauth-*` 与 `/owner/{ticket}` 路由。
+
+### 可选高级模式：`oauth`（OAuth 2.1）
+
+如果你将服务长期暴露在公网代理上，并希望获得 **按客户端独立隔离**、**本地配对确认** 与 **单端吊销** 能力，可手动开启 OAuth 2.1 高级鉴权：
+
+```bash
+gemini-connect setup --mode self_hosted --origin https://mcp.example.com --auth oauth
+# 或在桌面伴侣代理向导的高级安全选项中开启「启用 OAuth 2.1 高级鉴权」
+```
+
+- 完整保留 OAuth 2.1 动态客户端注册、Google 回调域名白名单、PKCE、`gemini-connect approve <配对码>`（或控制台配对区）确认以及单端 `/revoke` 吊销。
+- 控制台默认隐藏 OAuth 配对表单，仅在 `remote_auth == "oauth"` 时自动显现。
+- 开启或关闭 OAuth 2.1 **完全不影响**本机 Gemini CLI 通道（`local-cli`）的正常运行。
+- 一次性文件传输票据（`/upload/{ticket}`、`/download/{ticket}`）在两种认证模式下均正常可用。
+
+---
+
+## 3 视图控制台、权限预设与文件卡片
+
+### 桌面伴侣与扩展侧边栏（同构 3 视图）
+
+**桌面伴侣**（`gemini-connect app` / `gemini-connect desktop`）与 **浏览器扩展侧边栏** 共用同一套精简 3 视图界面：
+
+1. **接入（Connect）**：顶部服务状态灯与启停控制；**「本机 Gemini CLI（推荐）」** 引导卡片（状态检测、一键配置、审批策略切换）；**「远程网页 / 桌面端」** 引导卡片（代理配置向导、一键复制 MCP URL、一键轮换密钥、远程文件卡片开关）；OAuth 配对输入区仅在开启 `oauth` 时显示。
+2. **工作区与权限（Workspaces）**：可视化添加/移除本机目录、按连接身份切换（`local-cli` / 远程接入）、新手 **3 档权限预设**——**只读（Read-only）**、**标准开发（Standard Dev）**、**完全信任（Full Trust）**——并可随时展开细粒度权限矩阵（`read` / `write` / `delete` / `push` / `command` / `tasks` / `plugins` / `power`）微调。
+3. **审批与活动（Activity）**：待处理审批卡片置顶展示（含变更 Diff / 命令预览与快速允许/拒绝）、**全局提示（Global Owner Notes）** 发送区（通过 `_owner_messages` 在后续工具调用中传递实时纠偏指令）、运行中任务一键强停以及完整审计历史。
+
+### 网页灵动岛瘦身与 `GC_FILES_V1` 文件卡片双层防污染门控
+
+配合浏览器扩展在 **Gemini 网页端** 使用时：
+
+- **免会话编号，连接即用**：无需维护或传递 `GC-` 会话编号，发起对话即可直接调用本地工具。
+- **轻量化网页灵动岛**：注入在 `gemini.google.com` 的悬浮界面仅保留连接状态指示、待办快速审批抽屉与快捷控制台入口，不再堆砌复杂配置。
+- **`GC_FILES_V1` 文件卡片双层防污染门控**：
+  1. **第一层（本机通道硬关闭）**：`/mcp/local` 绝不注入 `GC_FILES_V1` 系统提示词，工具返回也绝不附加 `file_cards` 字段，彻底避免污染 Gemini CLI 与浪费 token。
+  2. **第二层（远程通道扩展心跳门控，`web_file_cards`）**：
+     - `auto` *（默认）*：仅当浏览器扩展在 `gemini.google.com` 活跃上报心跳（约 60 秒 TTL）时发布文件卡片；若你只打开了无扩展的 Gemini 桌面端，则不会吐出原始 `GC_FILES_V1` JSON，改为常规行内反引号本地路径。
+     - `on`：远程通道始终发布文件卡片。
+     - `off`：远程通道始终不发布文件卡片。
+- **首页首轮可用 + macOS Finder 定位**：文件卡片按当前运行实例发布（从 Gemini 首页首轮对话即生效），点击后经工作区边界与软链安全校验，直接在 **macOS Finder（`open -R`）**、**Windows 资源管理器** 或 **Linux 文件管理器** 中高亮定位对应文件。
+
+### 浏览器扩展构建与加载
+
+```bash
+node extension/build.mjs
+# 构建产物：
+#   dist/firefox/  与 dist/gemini-connect-firefox.zip
+#   dist/chromium/ 与 dist/gemini-connect-chromium.zip
+```
+
+在 Chrome / Edge / Brave（开发者模式加载 `dist/chromium/`）或 Firefox（加载 `dist/firefox/`）安装后，为 Chromium 系扩展注册 Native Messaging Host（传入 32 位 `a`–`p` 扩展 ID）：
+
+```bash
+gemini-connect install-host --chrome-id <你的扩展ID>
+```
+
+---
+
+## 后台开机自启（macOS `launchd` 与 Windows 说明）
+
+### macOS（轻量 `launchd` LaunchAgent）
+
+一键管理当前用户的后台守护进程自启（写入 `~/Library/LaunchAgents/com.geminiconnect.daemon.plist`，日志输出至 `<状态目录>/logs/`）：
+
+```bash
+gemini-connect autostart install     # 安装并加载 LaunchAgent（可选 --port、--label）
+gemini-connect autostart status      # 检查 plist 同步与 launchctl 运行状态
+gemini-connect autostart uninstall   # 卸载并移除 LaunchAgent
+```
+
+### Windows 与 Linux 兼容说明
+
+代码层已抽象跨平台自启接口 `AutostartBackend`（`backend/gemini_connect/autostart.py`），**本版本仅内置实现 macOS `launchd` 自启**：
+
+- **Windows**：本版不提供自动写入开机自启，运行 `gemini-connect autostart status/install` 会明确提示暂不支持并给出替代方案。你可以手动运行 `gemini-connect serve` / `gemini-connect app`，将 `scripts\install.ps1 -Desktop -Shortcut` 创建的桌面快捷方式放入 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`，或通过 Windows 任务计划程序配置登录启动。
+- **Linux**：可手动启动 `gemini-connect serve`，或使用 `systemd --user` 单元托管。
+
+---
+
+## 从旧版 `Gemini Bridge` 平滑自动迁移
+
+从旧版 `Gemini Bridge` 升级到 `Gemini Connect` 无需手动重配：
+
+- 首次运行 `gemini-connect` 时，若新状态目录尚未初始化且检测到旧版 `Gemini Bridge` 目录存在，系统会自动执行一次性复制迁移：将 `projects.json`、`control.sqlite3`、`owner.sqlite3`（使用 SQLite 在线备份确保一致性）、`secret_url.json`、`ui_prefs.json` 与 `desktop_prefs.json` 复制到新目录，并写入 `.migrated_from_gemini_bridge` 标记。
+- **非破坏性**：全程绝不修改或删除旧 `Gemini Bridge` 目录，旧数据完整保留作备份。
+- **幂等安全**：若新状态目录已存在初始化文件或迁移标记，则自动跳过，绝不覆盖现有配置。
+
+| 平台 | 旧状态目录（`Gemini Bridge`） | 新状态目录（`Gemini Connect`） |
+|---|---|---|
+| **macOS** | `~/Library/Application Support/Gemini Bridge` | `~/Library/Application Support/Gemini Connect` |
+| **Windows** | `%LOCALAPPDATA%\GeminiBridge` | `%LOCALAPPDATA%\GeminiConnect` |
+| **Linux** | `${XDG_STATE_HOME:-~/.local/state}/gemini-bridge` | `${XDG_STATE_HOME:-~/.local/state}/gemini-connect` |
+
+---
+
+## CLI 常用命令速查
+
+| 命令 | 说明 |
+|---|---|
+| `gemini-connect init` | 初始化状态目录与 `projects.json` |
+| `gemini-connect add <目录> [--name 名称] [--default] [--replace] [--tasks-file 文件]` | 登记授权工作区目录 |
+| `gemini-connect remove <名称>` | 移除工作区并撤销其权限策略 |
+| `gemini-connect projects` | 以 JSON 输出已登记工作区 |
+| `gemini-connect serve [--local-only] [--port 端口] [--origin 域名] [--auth secret-url\|oauth]` | 启动本地守护服务（本机模式或配合自建反代） |
+| `gemini-connect tunnel [--origin 域名] [--tunnel-token 令牌] [--auth secret-url\|oauth]` | 启动本地守护服务并拉起 Cloudflare 临时/固定隧道 |
+| `gemini-connect app [--mode serve\|tunnel] [--auth ...] [--no-autostart] [--no-tray] [--start-hidden]` | 一体化启动桌面伴侣与本地守护服务 |
+| `gemini-connect desktop [--no-tray] [--start-hidden]` | 仅启动独立桌面伴侣窗口 |
+| `gemini-connect cli install\|status\|uninstall [--rotate-token] [--settings-path 文件] [--json]` | 管理本机 Gemini CLI 一键 MCP 接入 |
+| `gemini-connect setup [--mode none\|cloudflare_quick\|cloudflare_named\|self_hosted] [--template nginx\|caddy] [--probe\|--no-probe] [--json]` | 交互式或参数化代理配置向导 |
+| `gemini-connect autostart install\|status\|uninstall [--port 端口] [--label 标签] [--json]` | 管理 macOS `launchd` 轻量后台自启 |
+| `gemini-connect approve <配对码>` | 批准 OAuth 2.1 本地配对请求（`oauth` 模式） |
+| `gemini-connect install-host [--chrome-id 扩展ID]` | 注册用户级浏览器 Native Messaging Host |
+
+---
+
+## 开发与全量检查
+
+运行仓库统一检查入口（聚合后端全量单元测试 + 前端零依赖回归测试 + Firefox / Chromium 双端扩展构建与 ZIP 校验）：
+
+```bash
+python3 scripts/check.py
+```
+
+分项执行命令：
+
+```bash
+# 后端单元测试
+PYTHONPATH=backend python3 -m unittest discover -s backend/tests -v
+
+# 前端零依赖回归测试
+node extension/test_frontend.mjs
+
+# 构建 Firefox 与 Chromium 双端扩展包
+node extension/build.mjs
+
+# 隔离端到端 MCP + Native Host 冒烟套件（需在已安装包环境中执行）
+python3 backend/tests/smoke.py core
+python3 backend/tests/smoke.py disabled
+```
+
+内置本地代码协作 Skill 文档：[`skills/gemini-connect-local-code/SKILL.md`](skills/gemini-connect-local-code/SKILL.md)。
+
+---
+
+## 许可证
+
+本项目基于 **MIT License** 开源，详见 [`LICENSE`](LICENSE)。

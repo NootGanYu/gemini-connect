@@ -1,6 +1,7 @@
 """Owner command line for local project registration and service startup."""
 import argparse
 import contextlib
+import errno
 import json
 import os
 import re
@@ -17,8 +18,9 @@ import time
 from pathlib import Path
 
 from . import __version__
+from .config import ensure_local_token, load_config, maybe_migrate_legacy_state
 from .i18n import t
-from .reply_cli import add_reply_arguments, submit_reply
+from .owner_auth import LOCAL_CONNECTION_ID, LOCAL_MCP_PATH
 from .settings import port_number, read_json, state_dir, state_lock, validate_origin, write_json
 
 EMPTY = {"default": None, "projects": {}}
@@ -270,9 +272,12 @@ def named_tunnel(token, origin, port):
         stop_tunnel_process(proc)
 
 
-def _resolve_tunnel_context(mode, args, port):
-    origin_arg = getattr(args, "origin", None) or os.environ.get("GEMINI_CONNECT_ORIGIN")
-    token_arg = getattr(args, "tunnel_token", None) or os.environ.get("GEMINI_CONNECT_TUNNEL_TOKEN")
+def _resolve_tunnel_context(mode, args, port, cfg=None):
+    cfg = cfg or {}
+    cfg_origin = cfg.get("origin") if cfg.get("remote_enabled") else None
+    cfg_token = cfg.get("tunnel_token") if cfg.get("proxy_mode") == "cloudflare_named" else None
+    origin_arg = getattr(args, "origin", None) or os.environ.get("GEMINI_CONNECT_ORIGIN") or cfg_origin
+    token_arg = getattr(args, "tunnel_token", None) or os.environ.get("GEMINI_CONNECT_TUNNEL_TOKEN") or cfg_token
     if mode == "tunnel":
         if token_arg:
             return named_tunnel(token_arg, origin_arg, port)
@@ -284,11 +289,29 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
     from .owner_auth import ensure_secret_url_token
     from .service import server
 
+    directory = Path(directory)
+    cfg = load_config(directory)
     run_mode = mode or args.command
-    auth_mode = getattr(args, "auth", None) or "oauth"
+    explicit_auth = getattr(args, "auth", None)
+    auth_mode = explicit_auth or cfg["remote_auth"]
     if auth_mode not in ("oauth", "secret-url"):
         raise ValueError(f"Unsupported auth mode: {auth_mode!r}")
-    port = port_number(args.port)
+    origin_arg = getattr(args, "origin", None) or os.environ.get("GEMINI_CONNECT_ORIGIN")
+    if getattr(args, "local_only", False):
+        remote_enabled = False
+    elif run_mode == "tunnel" or external_tunnel is not None:
+        remote_enabled = True
+    elif explicit_auth is not None or origin_arg:
+        remote_enabled = True
+    elif (directory / "config.json").is_file() or (directory / "desktop_prefs.json").is_file():
+        remote_enabled = bool(cfg["remote_enabled"])
+    else:
+        remote_enabled = False
+
+    preferred_port = args.port if args.port is not None else (
+        None if os.environ.get("GEMINI_CONNECT_PORT") else cfg["local_port"]
+    )
+    port = port_number(preferred_port)
     with state_lock(directory), socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         if not (directory / "projects.json").exists():
             init(directory)
@@ -305,7 +328,7 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
                 winerr = getattr(exc, "winerror", None)
                 errno_val = getattr(exc, "errno", None)
                 is_acces = winerr == 10013
-                is_inuse = winerr == 10048 or errno_val == 98
+                is_inuse = winerr == 10048 or errno_val == errno.EADDRINUSE
                 if not (is_acces or is_inuse):
                     raise
                 if stop_event is not None and stop_event.is_set():
@@ -327,28 +350,69 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
         tunnel = (
             contextlib.nullcontext(external_tunnel)
             if external_tunnel is not None
-            else _resolve_tunnel_context(run_mode, args, port)
+            else (
+                contextlib.nullcontext((f"http://127.0.0.1:{port}", None))
+                if not remote_enabled
+                else _resolve_tunnel_context(run_mode, args, port, cfg=cfg)
+            )
         )
         with tunnel as (origin, cloudflared):
             nonce = secrets.token_urlsafe(24)
-            secret_token = ensure_secret_url_token(directory) if auth_mode == "secret-url" else None
-            mcp_path = f"/mcp/{secret_token}" if secret_token else "/mcp"
-            service = server(
-                directory, port, origin, power=args.enable_power,
-                plugins=[] if args.no_plugins else args.plugin, nonce=nonce,
-                auth_mode=auth_mode, secret_token=secret_token,
-                approval_wait=getattr(args, "approval_wait", None),
+            local_token = ensure_local_token(directory)
+            secret_token = (
+                ensure_secret_url_token(directory)
+                if (remote_enabled and auth_mode == "secret-url")
+                else None
             )
+            mcp_path = (
+                f"/mcp/{secret_token}"
+                if (remote_enabled and secret_token)
+                else ("/mcp" if remote_enabled else "")
+            )
+            service = server(
+                directory,
+                port,
+                origin,
+                power=args.enable_power,
+                plugins=[] if args.no_plugins else args.plugin,
+                nonce=nonce,
+                auth_mode=auth_mode,
+                secret_token=secret_token,
+                approval_wait=getattr(args, "approval_wait", None),
+                remote_enabled=remote_enabled,
+                local_token=local_token,
+            )
+            local_channel = {
+                "enabled": True,
+                "path": LOCAL_MCP_PATH,
+                "url": f"http://127.0.0.1:{port}{LOCAL_MCP_PATH}",
+                "connectionId": LOCAL_CONNECTION_ID,
+                "approvalMode": cfg["local_cli_approval"],
+            }
             runtime = directory / "runtime.json"
             write_json(runtime, {
-                "port": port, "origin": origin, "nonce": nonce,
-                "authMode": auth_mode, "mcpPath": mcp_path,
+                "port": port,
+                "origin": origin,
+                "nonce": nonce,
+                "remoteEnabled": remote_enabled,
+                "authMode": auth_mode,
+                "mcpPath": mcp_path,
+                "localChannel": local_channel,
+                "webFileCards": cfg["web_file_cards"],
             })
             if on_ready is not None:
                 on_ready(origin, service, mcp_path, auth_mode)
-            if cloudflared:
+            # Only spawn a lifecycle watcher for tunnels this process owns. When an
+            # external tunnel is reused (desktop controller restart / secret
+            # rotation) its watcher already lives in the controller; spawning one
+            # here would leak a daemon thread per restart.
+            if cloudflared and external_tunnel is None:
                 def watch():
-                    cloudflared.wait()
+                    if hasattr(cloudflared, "wait"):
+                        cloudflared.wait()
+                    elif hasattr(cloudflared, "is_running"):
+                        while cloudflared.is_running():
+                            time.sleep(0.05)
                     service.should_exit = True
 
                 threading.Thread(target=watch, daemon=True).start()
@@ -363,7 +427,9 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
 
                 threading.Thread(target=watch_stop, daemon=True).start()
             try:
-                print(f"MCP endpoint: {origin}{mcp_path}", flush=True)
+                print(f"Local CLI MCP endpoint: {local_channel['url']}", flush=True)
+                if remote_enabled:
+                    print(f"MCP endpoint: {origin}{mcp_path}", flush=True)
                 service.run(sockets=[listener])
             finally:
                 if stop_event is not None:
@@ -372,28 +438,34 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
 
 
 def run_app(directory, args):
-    """一体化托管模式：由桌面伴侣界面统一控制 serve/tunnel 启动、停止与授权模式。"""
-    from .desktop_ui import ServiceController, SingleInstanceGuard, load_desktop_prefs, run_desktop_companion
+    """一体化托管模式：由桌面伴侣界面统一控制本机与远程服务启动、停止与认证模式。"""
+    from .desktop_ui import DesktopServiceController, SingleInstanceGuard, run_desktop_companion
 
     guard = SingleInstanceGuard(directory)
     if not guard.acquire():
         guard.signal_existing()
         return
 
-    saved = load_desktop_prefs(directory)
-    initial_config = {
-        "mode": args.mode if args.mode is not None else saved["mode"],
-        "authMode": args.auth if args.auth is not None else saved["authMode"],
-        "origin": args.origin if args.origin is not None else saved["origin"],
-        "tunnelToken": args.tunnel_token if args.tunnel_token is not None else saved["tunnelToken"],
-        "port": args.port if args.port is not None else saved["port"],
+    patch = {}
+    if args.mode is not None:
+        patch["mode"] = args.mode
+    if args.auth is not None:
+        patch["remote_auth"] = args.auth
+    if args.origin is not None:
+        patch["origin"] = args.origin
+    if args.tunnel_token is not None:
+        patch["tunnel_token"] = args.tunnel_token
+    if args.port is not None:
+        patch["local_port"] = args.port
+
+    runtime_opts = {
         "noPlugins": bool(args.no_plugins),
         "plugins": list(args.plugin or []),
         "enablePower": bool(args.enable_power),
     }
-    controller = ServiceController(directory, initial_config)
+    controller = DesktopServiceController(directory, {**patch, **runtime_opts})
     if not args.no_autostart:
-        controller.start(initial_config)
+        controller.start(patch if patch else None)
     try:
         run_desktop_companion(
             directory,
@@ -419,6 +491,218 @@ def approve(directory, ticket):
     print("Approved. Return to the browser and select Continue.")
 
 
+def _run_cli_integration(directory: Path, args) -> None:
+    from .cli_integration import gemini_cli_status, install_gemini_cli, uninstall_gemini_cli
+
+    action = args.cli_action
+    if action == "install":
+        result = install_gemini_cli(
+            directory,
+            settings_path=args.settings_path,
+            port=args.port,
+            server_name=args.server_name,
+            rotate_token=args.rotate_token,
+        )
+    elif action == "status":
+        result = gemini_cli_status(
+            directory,
+            settings_path=args.settings_path,
+            port=args.port,
+            server_name=args.server_name,
+        )
+    else:
+        result = uninstall_gemini_cli(
+            directory,
+            settings_path=args.settings_path,
+            server_name=args.server_name,
+        )
+
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return
+
+    if action == "install":
+        key = {
+            "installed": "cli_integration.installed",
+            "updated": "cli_integration.updated",
+            "unchanged": "cli_integration.unchanged",
+        }.get(result["action"], "cli_integration.installed")
+        print(
+            t(
+                key,
+                directory=directory,
+                server_name=result["server_name"],
+                endpoint=result["endpoint"],
+                settings_path=result["settings_path"],
+            )
+        )
+        if result.get("restart_required"):
+            print(
+                t(
+                    "cli_integration.restart_required",
+                    directory=directory,
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+    elif action == "uninstall":
+        key = "cli_integration.removed" if result["removed"] else "cli_integration.not_configured"
+        print(
+            t(
+                key,
+                directory=directory,
+                server_name=result["server_name"],
+                settings_path=result["settings_path"],
+            )
+        )
+    else:
+        if result["status"] == "synced":
+            print(
+                t(
+                    "cli_integration.status_synced",
+                    directory=directory,
+                    server_name=result["server_name"],
+                    endpoint=result["endpoint"],
+                    settings_path=result["settings_path"],
+                )
+            )
+        elif result["status"] == "out_of_sync":
+            print(
+                t(
+                    "cli_integration.status_out_of_sync",
+                    directory=directory,
+                    server_name=result["server_name"],
+                    endpoint=result["endpoint"],
+                    settings_path=result["settings_path"],
+                    reasons=", ".join(result.get("reasons") or []),
+                )
+            )
+        else:
+            print(
+                t(
+                    "cli_integration.not_configured",
+                    directory=directory,
+                    server_name=result["server_name"],
+                    settings_path=result["settings_path"],
+                )
+            )
+
+
+def _run_autostart(directory: Path, args, parser) -> None:
+    from .autostart import autostart_status, install_autostart, uninstall_autostart
+
+    action = args.autostart_action
+    if action == "install":
+        result = install_autostart(directory, label=args.label, port=args.port)
+    elif action == "status":
+        result = autostart_status(directory, label=args.label, port=args.port)
+    else:
+        result = uninstall_autostart(directory, label=args.label)
+
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    elif not result["supported"]:
+        print(result["message"])
+        if result.get("docs_hint"):
+            print(result["docs_hint"])
+    elif action == "install":
+        print(
+            t(
+                "autostart.installed",
+                directory=directory,
+                label=result["label"],
+                plist_path=result["plist_path"],
+            )
+        )
+    elif action == "uninstall":
+        key = "autostart.removed" if result["removed"] else "autostart.not_installed"
+        print(
+            t(
+                key,
+                directory=directory,
+                label=result["label"],
+                plist_path=result["plist_path"],
+            )
+        )
+    else:
+        key = {
+            "active": "autostart.status_active",
+            "installed_not_loaded": "autostart.status_installed_not_loaded",
+            "out_of_sync": "autostart.status_out_of_sync",
+            "corrupted": "autostart.status_corrupted",
+            "not_installed": "autostart.not_installed",
+        }.get(result["status"], "autostart.not_installed")
+        print(
+            t(
+                key,
+                directory=directory,
+                label=result["label"],
+                plist_path=result["plist_path"],
+            )
+        )
+
+    if action == "install" and not result["supported"]:
+        parser.exit(1)
+
+
+def _run_setup(directory: Path, args) -> None:
+    from .proxy_wizard import apply_wizard_config, format_setup_summary, run_interactive_setup
+
+    if args.mode is None:
+        if args.json:
+            # Keep stdout machine-readable: interactive prompts and summaries go
+            # to stderr so `gemini-connect setup --json` emits exactly one JSON doc.
+            def _stderr_input(prompt: str) -> str:
+                print(prompt, end="", file=sys.stderr, flush=True)
+                return input()
+
+            result = run_interactive_setup(
+                directory,
+                input_fn=_stderr_input,
+                output_fn=lambda line: print(line, file=sys.stderr),
+                enable_probe=args.probe,
+                local_port=args.port,
+            )
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            result = run_interactive_setup(
+                directory,
+                enable_probe=args.probe,
+                local_port=args.port,
+            )
+        return
+
+    auth_mode = args.auth or "secret-url"
+    if args.probe is not None:
+        should_probe = args.probe
+    else:
+        should_probe = args.mode in ("self_hosted", "cloudflare_named")
+    should_start_tunnel = bool(
+        args.start_tunnel or (args.mode == "cloudflare_quick" and args.probe is True)
+    )
+    apply_kwargs = {
+        "proxy_mode": args.mode,
+        "origin": args.origin or "",
+        "tunnel_token": args.tunnel_token or "",
+        "remote_auth": auth_mode,
+        "secret_token": args.secret,
+        "rotate_secret": bool(args.rotate_secret),
+        "template_kind": args.template,
+        "probe": should_probe,
+        "start_tunnel": should_start_tunnel,
+    }
+    # Only forward local_port when explicitly supplied, so omitting --port keeps
+    # the saved value instead of clearing it (X-02 sentinel semantics).
+    if args.port is not None:
+        apply_kwargs["local_port"] = args.port
+    result = apply_wizard_config(directory, **apply_kwargs)
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        for line in format_setup_summary(result):
+            print(line)
+
+
 def terminate(_signal, _frame):
     # Uvicorn re-delivers handled signals after ASGI shutdown. Unwind the
     # outer lock, runtime metadata and tunnel cleanup on SIGTERM too.
@@ -429,9 +713,6 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="gemini-connect")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
-    reply = commands.add_parser("reply", help="Send a local agent report to the dispatching chat")
-    add_reply_arguments(reply)
-    reply.add_argument("--state-dir", type=Path, help="State directory of the dispatching Bridge")
     commands.add_parser("init", help="Initialize local state")
     add = commands.add_parser("add", help="Register a trusted project directory")
     add.add_argument("path", type=Path)
@@ -444,6 +725,74 @@ def main(argv=None):
     commands.add_parser("approve", help="Approve the OAuth link code shown in your browser").add_argument("code")
     install = commands.add_parser("install-host", help="Register the user-level browser native host")
     install.add_argument("--chrome-id", action="append", default=[], help="Chromium extension ID; repeat for multiple IDs")
+
+    cli_cmd = commands.add_parser("cli", help="Manage one-click Gemini CLI local MCP integration")
+    cli_sub = cli_cmd.add_subparsers(dest="cli_action", required=True)
+    for sub_name, sub_help in (
+        ("install", "Write or update the local channel entry in Gemini CLI settings.json"),
+        ("status", "Check whether Gemini CLI is configured and synced with the local channel"),
+        ("uninstall", "Remove the gemini-connect entry from Gemini CLI settings.json"),
+    ):
+        sub_parser = cli_sub.add_parser(sub_name, help=sub_help)
+        sub_parser.add_argument("--settings-path", type=Path, default=None, help="Path to Gemini CLI settings.json")
+        sub_parser.add_argument("--server-name", default="gemini-connect", help="MCP server name in settings.json")
+        if sub_name in ("install", "status"):
+            sub_parser.add_argument("--port", type=int, default=None, help="Override local daemon port")
+        if sub_name == "install":
+            sub_parser.add_argument("--rotate-token", action="store_true", help="Rotate the local Bearer token")
+        sub_parser.add_argument("--json", action="store_true", help="Output result as JSON")
+
+    autostart_cmd = commands.add_parser("autostart", help="Manage lightweight background daemon autostart (macOS launchd)")
+    autostart_sub = autostart_cmd.add_subparsers(dest="autostart_action", required=True)
+    for sub_name, sub_help in (
+        ("install", "Install and load background autostart for the local daemon"),
+        ("status", "Check background autostart installation and runtime status"),
+        ("uninstall", "Unload and remove background autostart"),
+    ):
+        sub_parser = autostart_sub.add_parser(sub_name, help=sub_help)
+        sub_parser.add_argument("--label", default="com.geminiconnect.daemon", help="macOS LaunchAgent label")
+        if sub_name in ("install", "status"):
+            sub_parser.add_argument("--port", type=int, default=None, help="Override local daemon port")
+        sub_parser.add_argument("--json", action="store_true", help="Output result as JSON")
+
+    setup_cmd = commands.add_parser(
+        "setup",
+        help="Interactive or non-interactive proxy setup wizard (Cloudflare Tunnel or self-hosted Nginx/Caddy)",
+    )
+    setup_cmd.add_argument(
+        "--mode",
+        choices=("none", "cloudflare_quick", "cloudflare_named", "self_hosted"),
+        default=None,
+        help="Configure non-interactively with the chosen proxy mode (omit for interactive wizard)",
+    )
+    setup_cmd.add_argument("--origin", default=None, help="Public HTTPS origin (required for cloudflare_named and self_hosted)")
+    setup_cmd.add_argument("--tunnel-token", default=None, help="Cloudflare Named Tunnel token")
+    secret_group = setup_cmd.add_mutually_exclusive_group()
+    secret_group.add_argument("--secret", default=None, help="Paste a custom 256-bit (>=32 char) secret URL token")
+    secret_group.add_argument("--rotate-secret", action="store_true", help="Rotate the 256-bit secret URL token")
+    setup_cmd.add_argument(
+        "--auth",
+        choices=("secret-url", "oauth"),
+        default=None,
+        help="Remote authentication mode (default: secret-url; optional advanced: oauth)",
+    )
+    setup_cmd.add_argument("--port", type=int, default=None, help="Preferred local daemon port to save in unified config")
+    setup_cmd.add_argument(
+        "--template",
+        choices=("nginx", "caddy"),
+        default=None,
+        help="Render a minimal Nginx or Caddy reverse-proxy config template (self_hosted mode)",
+    )
+    probe_group = setup_cmd.add_mutually_exclusive_group()
+    probe_group.add_argument("--probe", dest="probe", action="store_true", default=None, help="Run public /healthz connectivity probe")
+    probe_group.add_argument("--no-probe", dest="probe", action="store_false", help="Skip public /healthz connectivity probe")
+    setup_cmd.add_argument(
+        "--start-tunnel",
+        action="store_true",
+        help="Launch a temporary tunnel during setup verification (cloudflare_quick / cloudflare_named)",
+    )
+    setup_cmd.add_argument("--json", action="store_true", help="Output structured JSON result")
+
     desktop = commands.add_parser("desktop", help="Launch the standalone desktop approval companion")
     desktop.add_argument("--no-tray", action="store_true", help="Close directly instead of minimizing to system tray")
     desktop.add_argument("--start-hidden", action="store_true", help="Start minimized in system tray")
@@ -463,9 +812,15 @@ def main(argv=None):
         serve.add_argument(
             "--auth",
             choices=("oauth", "secret-url"),
-            default=None if name == "app" else "oauth",
-            help="Authentication mode: standard OAuth 2.1 or 256-bit secret-url for direct desktop client linking",
+            default=None,
+            help="Remote authentication mode: 256-bit secret-url (default) or optional OAuth 2.1",
         )
+        if name == "serve":
+            serve.add_argument(
+                "--local-only",
+                action="store_true",
+                help="Run only the local Gemini CLI channel (/mcp/local) without exposing remote MCP",
+            )
         serve.add_argument(
             "--approval-wait",
             type=float,
@@ -488,19 +843,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     directory = state_dir()
     os.umask(0o077)
+    maybe_migrate_legacy_state(directory)
     try:
-        if args.command == "reply":
-            from .control_store import Store
-            from .native_host import health
-
-            directory = args.state_dir or directory
-            instance, _ = health(directory)
-            path = directory / "control.sqlite3"
-            if not instance or not path.is_file():
-                raise ValueError("Cannot reach the local Bridge mailbox in this state directory.")
-            receipt = submit_reply(Store(path, note_instance=instance), args)
-            print(json.dumps(receipt, ensure_ascii=False))
-        elif args.command == "projects":
+        if args.command == "projects":
             print(json.dumps(config(directory), indent=2, ensure_ascii=False))
         elif args.command == "approve":
             approve(directory, args.code)
@@ -508,6 +853,12 @@ def main(argv=None):
             from .install_host import install as register
 
             register(directory, args.chrome_id)
+        elif args.command == "cli":
+            _run_cli_integration(directory, args)
+        elif args.command == "autostart":
+            _run_autostart(directory, args, parser)
+        elif args.command == "setup":
+            _run_setup(directory, args)
         elif args.command == "desktop":
             from .desktop_ui import run_desktop_companion
 

@@ -116,8 +116,9 @@ class Projects:
         rel = Path(value)
         if any(part.casefold() == ".git" for part in rel.parts):
             raise PermissionError("Git metadata is not a project document.")
-        p = self.guard(str(checkout / rel))
-        if not p.is_relative_to(checkout) or any(part.casefold() == ".git" for part in p.relative_to(checkout).parts):
+        checkout_root = Path(checkout).resolve()
+        p = self.guard(str(checkout_root / rel))
+        if not p.is_relative_to(checkout_root) or any(part.casefold() == ".git" for part in p.relative_to(checkout_root).parts):
             raise PermissionError("Path must stay in the selected checkout, outside .git.")
         return p
 

@@ -48,23 +48,9 @@ const STATUS_META = {
 
 const OWNER_NOTE_STATUS_META = {
   queued: { labelKey: "overlay.noteStatus.queued", tone: "cobalt" },
-  unassigned: { labelKey: "overlay.noteStatus.unassigned", tone: "warn" },
   delivered: { labelKey: "overlay.noteStatus.delivered", tone: "ok" },
   cancelled: { labelKey: "overlay.noteStatus.cancelled", tone: "neutral" },
   expired: { labelKey: "overlay.noteStatus.expired", tone: "neutral" },
-};
-
-const SESSION_MODE_OPTIONS = [
-  { value: "inherit", labelKey: "overlay.sessionMode.inherit" },
-  { value: "readonly", labelKey: "overlay.sessionMode.readonly" },
-  { value: "ask", labelKey: "overlay.sessionMode.ask" },
-  { value: "disabled", labelKey: "overlay.sessionMode.disabled" },
-];
-
-const SESSION_MODE_BADGE_KEYS = {
-  readonly: "overlay.sessionBadge.readonly",
-  ask: "overlay.sessionBadge.ask",
-  disabled: "overlay.sessionBadge.disabled",
 };
 
 const POLICY_LINKS = [
@@ -149,9 +135,9 @@ const ICON_PATHS = {
   message: [
     ["path", { d: "M21 12a8 8 0 0 1-11.6 7.1L4 20.5l1.4-4.9A8 8 0 1 1 21 12Z" }],
   ],
-  key: [
-    ["circle", { cx: "7.5", cy: "15.5", r: "4.5" }],
-    ["path", { d: "M10.8 12.2L20 3M16.5 6.5l2.5 2.5M14 9l2 2" }],
+  sidebar: [
+    ["rect", { x: "3.5", y: "4.5", width: "17", height: "15", rx: "2.5" }],
+    ["path", { d: "M14.5 4.5v15" }],
   ],
 };
 
@@ -2991,80 +2977,7 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
 }
 
 /* ========================================================
- * 6. 当前会话权限（session.mode）
- * ======================================================== */
-.gc-session-box {
-  background: var(--bg-deep);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 10px 11px;
-  margin-bottom: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.gc-session-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.gc-session-title {
-  margin: 0;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.gc-session-seg {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 2px;
-  padding: 2px;
-  border-radius: 999px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-}
-
-.gc-session-seg-btn {
-  border: 0;
-  background: transparent;
-  color: var(--ink-muted);
-  border-radius: 999px;
-  padding: 4px 4px;
-  font-size: 11px;
-  font-weight: 520;
-  cursor: pointer;
-  transition: background-color 0.14s ease, color 0.14s ease;
-}
-
-.gc-session-seg-btn:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.gc-session-seg-btn[aria-pressed="true"] {
-  background: var(--cobalt-soft);
-  color: var(--cobalt-ink);
-  font-weight: 600;
-}
-
-.gc-session-seg-btn[aria-pressed="true"][data-mode="disabled"] {
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-
-.gc-session-hint {
-  margin: 0;
-  font-size: 11px;
-  color: var(--ink-muted);
-  line-height: 1.45;
-}
-
-/* ========================================================
- * 7. 仓库版本更新提醒（克制角标 + 设置抽屉横幅 + 底部版本行）
+ * 6. 仓库版本更新提醒（克制角标 + 设置抽屉横幅 + 底部版本行）
  * ======================================================== */
 .gc-update-dot {
   width: 6px;
@@ -3933,31 +3846,6 @@ function moveCaretToEnd(editor, doc) {
   sel.addRange(range);
 }
 
-const TICKET_ID_PATTERN =
-  "(?:GC-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})";
-const TICKET_VALUE_RE = new RegExp(`^${TICKET_ID_PATTERN}$`, "i");
-const TICKET_MARKER = new RegExp(
-  `(?:会话编号[：:]\\s*(${TICKET_ID_PATTERN})|\\[Gemini Connect · session_token=(${TICKET_ID_PATTERN})\\])`,
-  "gi"
-);
-
-function formatTicketMarker(token) {
-  return `会话编号：${token}`;
-}
-
-function extractTicketTokens(text) {
-  const out = [];
-  const raw = String(text ?? "");
-  TICKET_MARKER.lastIndex = 0;
-  let m;
-  while ((m = TICKET_MARKER.exec(raw)) !== null) {
-    const val = m[1] || m[2];
-    if (val) out.push(val);
-  }
-  TICKET_MARKER.lastIndex = 0;
-  return out;
-}
-
 function appendParagraphBreak(editor, doc, { blank = false } = {}) {
   const beforeBlocks = editor.children?.length ?? 0;
   let broke = false;
@@ -3997,59 +3885,6 @@ function appendPlainLine(editor, doc, line) {
     return true;
   }
   return false;
-}
-
-export function fillChatTicketDraft(editor, token, doc = document, { headerMode = false } = {}) {
-  const cleanToken = String(token ?? "").trim();
-  if (!TICKET_VALUE_RE.test(cleanToken)) throw new Error(tr("overlay.errInvalidToken"));
-  const marker = formatTicketMarker(cleanToken);
-  const before = getEditorPlainText(editor);
-  const existingTokens = extractTicketTokens(before);
-  if (existingTokens.some((value) => value.toLowerCase() !== cleanToken.toLowerCase())) {
-    throw new Error(tr("overlay.errOtherToken"));
-  }
-  if (existingTokens.length) return;
-  moveCaretToEnd(editor, doc);
-  if (editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
-    const addition = headerMode
-      ? (before.trim() ? "\n" : "") + marker + "\n\n"
-      : (before.trim() ? "\n" : "") + marker;
-    editor.setRangeText(addition, before.length, before.length, "end");
-    editor.dispatchEvent(makeInputEvent("input", "insertText", addition));
-    return;
-  }
-  // 方案 3 自然多行抬头：
-  // - headerMode（紧随 @工具芯片 后）：芯片换行 -> 「会话编号：...」 -> 空一行 -> 正文起始行
-  // - 普通模式（单独点「填入凭证」）：若有草稿则另起一行写入「会话编号：...」
-  if (headerMode) {
-    let anyDomFallback = false;
-    if (before.trim().length > 0) {
-      anyDomFallback = appendParagraphBreak(editor, doc) || anyDomFallback;
-    }
-    anyDomFallback = appendPlainLine(editor, doc, marker) || anyDomFallback;
-    anyDomFallback = appendParagraphBreak(editor, doc, { blank: true }) || anyDomFallback;
-    anyDomFallback = appendParagraphBreak(editor, doc) || anyDomFallback;
-    if (anyDomFallback) {
-      const inp = makeInputEvent("input", "insertText", `\n${marker}\n\n`);
-      if (inp) editor.dispatchEvent(inp);
-    }
-    moveCaretToEnd(editor, doc);
-    return;
-  }
-  let anyDomFallback = false;
-  if (before.trim().length > 0) {
-    anyDomFallback = appendParagraphBreak(editor, doc) || anyDomFallback;
-  }
-  const beforeInsertLen = getEditorPlainText(editor).length;
-  anyDomFallback = appendPlainLine(editor, doc, marker) || anyDomFallback;
-  if (getEditorPlainText(editor).length <= beforeInsertLen) {
-    throw new Error(tr("overlay.errCannotInsert"));
-  }
-  if (anyDomFallback) {
-    const inp = makeInputEvent("input", "insertText", marker);
-    if (inp) editor.dispatchEvent(inp);
-  }
-  moveCaretToEnd(editor, doc);
 }
 
 function extractBlockTextWithBreaks(node) {
@@ -4392,93 +4227,6 @@ function findMentionChipNode(editor, name) {
   return best;
 }
 
-function findFirstTicketTextNode(root) {
-  if (!root) return null;
-  const children = root.childNodes || root.children || [];
-  for (const ch of children) {
-    if (ch.nodeType === 3) {
-      const val = String(ch.nodeValue ?? "");
-      TICKET_MARKER.lastIndex = 0;
-      const m = TICKET_MARKER.exec(val);
-      TICKET_MARKER.lastIndex = 0;
-      if (m) return { node: ch, index: m.index, length: m[0].length };
-    } else if (ch.nodeType === 1 || ch.children) {
-      const found = findFirstTicketTextNode(ch);
-      if (found) return found;
-    }
-  }
-  return null;
-}
-
-function stripTicketMarkersFromText(text) {
-  return String(text ?? "").replace(new RegExp(`[ \\t]*${TICKET_MARKER.source}[ \\t]*`, "gi"), (m, _g1, _g2, offset, full) => {
-    const beforeCh = offset > 0 ? full[offset - 1] : "";
-    const afterCh = offset + m.length < full.length ? full[offset + m.length] : "";
-    return beforeCh && afterCh && !/\s/.test(beforeCh) && !/\s/.test(afterCh) ? " " : "";
-  });
-}
-
-function removeTicketMarkersFromEditor(editor, doc) {
-  let removedAny = false;
-  for (let guard = 0; guard < 6; guard++) {
-    const hit = findFirstTicketTextNode(editor);
-    if (!hit) break;
-    removedAny = true;
-    const { node, index, length } = hit;
-    const val = String(node.nodeValue ?? "");
-    let start = index;
-    let end = index + length;
-    // 顺手收掉凭证紧邻的一侧多余空格（优先收尾随空格，其次收前导空格）
-    if (end < val.length && /[ \t]/.test(val[end])) {
-      end += 1;
-    } else if (start > 0 && /[ \t]/.test(val[start - 1])) {
-      start -= 1;
-    }
-    let deletedByExec = false;
-    const sel = globalThis.getSelection?.() || doc.defaultView?.getSelection?.();
-    if (sel && typeof doc.createRange === "function" && typeof doc.execCommand === "function") {
-      try {
-        const range = doc.createRange();
-        range.setStart(node, start);
-        range.setEnd(node, end);
-        sel.removeAllRanges();
-        sel.addRange(range);
-        deletedByExec = Boolean(doc.execCommand("delete", false));
-      } catch {
-        deletedByExec = false;
-      }
-    }
-    if (
-      !deletedByExec ||
-      (node.isConnected !== false && extractTicketTokens(node.nodeValue).length > 0)
-    ) {
-      const nextVal = val.slice(0, start) + val.slice(end);
-      if (nextVal.length > 0) node.nodeValue = nextVal;
-      else node.remove?.();
-      const inp = makeInputEvent("input", "deleteContentBackward", null);
-      if (inp) editor.dispatchEvent(inp);
-    }
-  }
-  const stillRaw = getEditorPlainText(editor);
-  TICKET_MARKER.lastIndex = 0;
-  if (TICKET_MARKER.test(stillRaw)) {
-    TICKET_MARKER.lastIndex = 0;
-    const blocks = editor.children && editor.children.length > 0 ? [...editor.children] : [editor];
-    for (const b of blocks) {
-      const txt = String(b.textContent ?? "");
-      TICKET_MARKER.lastIndex = 0;
-      if (!TICKET_MARKER.test(txt)) continue;
-      TICKET_MARKER.lastIndex = 0;
-      b.textContent = stripTicketMarkersFromText(txt);
-      removedAny = true;
-    }
-    const inp = makeInputEvent("input", "deleteContentBackward", null);
-    if (inp) editor.dispatchEvent(inp);
-  }
-  TICKET_MARKER.lastIndex = 0;
-  return removedAny;
-}
-
 export function deactivateGeminiConnector({ doc = document, pillEl = null, targetName = "" } = {}) {
   const editor = findComposerEditor(doc, pillEl);
   const wanted = normalizeConnectorName(targetName);
@@ -4486,18 +4234,15 @@ export function deactivateGeminiConnector({ doc = document, pillEl = null, targe
     return { status: "deactivated", removedFromEditor: false, name: wanted };
   }
   const hasMention = hasConnectorMentionInEditor(editor, wanted);
-  TICKET_MARKER.lastIndex = 0;
-  const hasTicket = TICKET_MARKER.test(getEditorPlainText(editor));
-  TICKET_MARKER.lastIndex = 0;
-  if (!hasMention && !hasTicket) {
+  if (!hasMention) {
     return { status: "deactivated", removedFromEditor: false, name: wanted };
   }
 
   if (editor.tagName === "TEXTAREA" || editor.tagName === "INPUT") {
     const escaped = wanted.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const nextVal = stripTicketMarkersFromText(
-      String(editor.value ?? "").replace(new RegExp(`\\s*\\ufeff${escaped}\\ufeff\\s*`, "gi"), " ")
-    ).replace(/^[ \t]+|[ \t]+$/g, "");
+    const nextVal = String(editor.value ?? "")
+      .replace(new RegExp(`\\s*\\ufeff${escaped}\\ufeff\\s*`, "gi"), " ")
+      .replace(/^[ \t]+|[ \t]+$/g, "");
     editor.value = nextVal;
     const inp = makeInputEvent("input", "deleteContentBackward", null);
     if (inp) editor.dispatchEvent(inp);
@@ -4574,12 +4319,7 @@ export function deactivateGeminiConnector({ doc = document, pillEl = null, targe
     if (inp) editor.dispatchEvent(inp);
   }
 
-  // 一并移除草稿中注入的会话编号 / 旧格式凭证标记
-  if (removeTicketMarkersFromEditor(editor, doc)) {
-    removed = true;
-  }
-
-  // 清除因移除头部芯片与「会话编号：...」抬头而留下的顶部空白段落（保留用户正文内部的空行）
+  // 清除因移除头部芯片而留下的顶部空白段落（保留用户正文内部的空行）
   if (removed && editor.children && editor.children.length > 1) {
     let trimmedLeading = false;
     while (editor.children.length > 1) {
@@ -4767,13 +4507,8 @@ export async function activateGeminiConnector({
       }
     }
     if (stashedDraft) {
-      let textToRestore = stashedDraft;
-      const editorNow = getEditorPlainText(editor);
-      if (extractTicketTokens(editorNow).length > 0) {
-        textToRestore = stripTicketMarkersFromText(textToRestore).replace(/^(?:[ \t]*\n)+/, "").replace(/^[ \t]+/, "");
-      }
-      if (textToRestore.trim().length > 0) {
-        restoreEditorDraftText(editor, doc, textToRestore, { afterChip: true });
+      if (stashedDraft.trim().length > 0) {
+        restoreEditorDraftText(editor, doc, stashedDraft, { afterChip: true });
       } else {
         moveCaretToEnd(editor, doc);
       }
@@ -5018,7 +4753,14 @@ export function extractRevealableLocalPath(
   return null;
 }
 
-export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMode = "closed" }) {
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 25000;
+
+export function mountGeminiConnectOverlay({
+  transport,
+  theme = "dark",
+  shadowMode = "closed",
+  heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
+}) {
   const state = {
     theme,
     dashboard: null,
@@ -5048,11 +4790,9 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
 
     noteDraft: "",
     noteMode: "note",
-    noteScope: "session", // "session" | "global"
     noteCid: "*",
     noteSubmitting: false,
     cancellingNoteIds: new Set(),
-    sessionModeSaving: false,
     lastAnimatedDrawerTab: null,
 
     // 风险勾选确认框状态：{ kind: "auto_all" | "skip_web", checked: boolean } | null
@@ -5078,6 +4818,8 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
 
     // 是否自动跳过网页权限确认
     skipWebConsent: false,
+    // 网页端文件卡片快捷开关（默认开启，可由灵动岛快捷按钮随时切换）
+    fileCardsEnabled: true,
     // Gemini 网页 @ 菜单挂载的目标 MCP 连接名称（空字符串表示回退至 transport.defaultConnectorName）
     connectorName: "",
     connectorNameDraft: "",
@@ -5149,6 +4891,64 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
       renderTop();
       renderBottom();
       scanWebConsent();
+    });
+  }
+
+  let fileCardsPrefResolved = typeof transport.getFileCardsEnabled !== "function";
+  let fileCardsPrefTouched = false;
+  let unsubFileCardsStorage = null;
+  if (typeof transport.getFileCardsEnabled === "function") {
+    Promise.resolve(transport.getFileCardsEnabled())
+      .then((enabled) => {
+        fileCardsPrefResolved = true;
+        if (destroyed) return;
+        if (fileCardsPrefTouched) {
+          if (state.fileCardsEnabled && !document.hidden) {
+            startHeartbeat({ immediate: true });
+          }
+          return;
+        }
+        const nextVal = enabled !== false;
+        const changed = nextVal !== state.fileCardsEnabled;
+        state.fileCardsEnabled = nextVal;
+        if (!nextVal) {
+          stopHeartbeat();
+          clearFileCards();
+        } else {
+          startHeartbeat({ immediate: true });
+          scanFileCardBlocks();
+        }
+        if (changed) renderBottom();
+      })
+      .catch(() => {
+        fileCardsPrefResolved = true;
+        if (destroyed) return;
+        if (state.fileCardsEnabled && !document.hidden) {
+          startHeartbeat({ immediate: true });
+        }
+      });
+  } else if (transport.mode !== "extension") {
+    try {
+      const stored = localStorage.getItem("gemini_connect_file_cards_enabled_v1");
+      if (stored === "0") state.fileCardsEnabled = false;
+    } catch {}
+  }
+  if (typeof transport.onFileCardsEnabledChange === "function") {
+    unsubFileCardsStorage = transport.onFileCardsEnabledChange((nextVal) => {
+      if (destroyed) return;
+      fileCardsPrefTouched = true;
+      fileCardsPrefResolved = true;
+      const enabled = nextVal !== false;
+      if (enabled === state.fileCardsEnabled) return;
+      state.fileCardsEnabled = enabled;
+      if (!enabled) {
+        stopHeartbeat();
+        clearFileCards();
+      } else {
+        startHeartbeat({ immediate: true });
+        scanFileCardBlocks();
+      }
+      renderBottom();
     });
   }
 
@@ -5300,7 +5100,65 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
   let toastTimer = null;
   let pollTimer = null;
   let liveTimer = null;
+  let heartbeatTimer = null;
+  let heartbeatInFlight = false;
   let countdownTimer = null;
+  const heartbeatInterval =
+    Number.isFinite(heartbeatIntervalMs) && heartbeatIntervalMs > 0
+      ? heartbeatIntervalMs
+      : DEFAULT_HEARTBEAT_INTERVAL_MS;
+
+  function stopHeartbeat() {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  }
+
+  function sendHeartbeatNow() {
+    if (
+      destroyed ||
+      document.hidden ||
+      !state.fileCardsEnabled ||
+      heartbeatInFlight ||
+      typeof transport.sendHeartbeat !== "function"
+    ) {
+      return;
+    }
+    heartbeatInFlight = true;
+    try {
+      Promise.resolve(transport.sendHeartbeat())
+        .catch(() => {})
+        .finally(() => {
+          heartbeatInFlight = false;
+        });
+    } catch {
+      heartbeatInFlight = false;
+    }
+  }
+
+  function startHeartbeat({ immediate = true } = {}) {
+    stopHeartbeat();
+    if (
+      destroyed ||
+      document.hidden ||
+      !fileCardsPrefResolved ||
+      !state.fileCardsEnabled ||
+      typeof transport.sendHeartbeat !== "function"
+    ) {
+      return;
+    }
+    if (immediate) {
+      sendHeartbeatNow();
+    }
+    heartbeatTimer = setInterval(() => {
+      if (destroyed || document.hidden || !state.fileCardsEnabled) {
+        stopHeartbeat();
+        return;
+      }
+      sendHeartbeatNow();
+    }, heartbeatInterval);
+  }
   let recentCallTimer = null;
   let recentCallFadeTimer = null;
   let glowFadeTimer = null;
@@ -5618,6 +5476,31 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
     scanWebConsent();
   }
 
+  function setFileCardsEnabled(enabled, { notify = false } = {}) {
+    fileCardsPrefTouched = true;
+    fileCardsPrefResolved = true;
+    const nextVal = Boolean(enabled);
+    state.fileCardsEnabled = nextVal;
+    if (typeof transport.setFileCardsEnabled === "function") {
+      Promise.resolve(transport.setFileCardsEnabled(nextVal)).catch(() => {});
+    } else if (transport.mode !== "extension") {
+      try {
+        localStorage.setItem("gemini_connect_file_cards_enabled_v1", nextVal ? "1" : "0");
+      } catch {}
+    }
+    if (!nextVal) {
+      stopHeartbeat();
+      clearFileCards();
+    } else {
+      startHeartbeat({ immediate: true });
+      scanFileCardBlocks();
+    }
+    renderBottom();
+    if (notify) {
+      showToast(tr(nextVal ? "overlay.toastFileCardsEnabled" : "overlay.toastFileCardsDisabled"), "info");
+    }
+  }
+
   function closeDrawerWithSmoothIsland() {
     state.drawerTab = null;
     state.moreSettingsOpen = false;
@@ -5661,62 +5544,6 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
 
   const ACTIVATED_PATHS_KEY = "gemini_connect_activated_paths_v1";
   const DEACTIVATED_PATHS_KEY = "gemini_connect_deactivated_paths_v1";
-  let homeDraftKey = null;
-  let pendingHomeTicket = null;
-  const firstUserTurn = () => document.querySelector("user-query, [data-message-author-role='user']");
-  function bindSentHomeTicket(pathname) {
-    const pending = pendingHomeTicket;
-    if (!pending || isHomeUrlPath(pathname)) return;
-    if ((pending.expires && Date.now() > pending.expires) || !/^\/(?:u\/\d+\/)?app\/[\w-]+$/.test(pathname) ||
-        (pending.path && pending.path !== pathname)) {
-      pendingHomeTicket = null;
-      return;
-    }
-    pending.path = pathname;
-    pending.expires ??= Date.now() + 30000;
-    const first = firstUserTurn();
-    const firstText = first?.textContent || "";
-    if (!firstText.includes(pending.marker) && !extractTicketTokens(firstText).some((t) => t.toLowerCase() === pending.token.toLowerCase())) {
-      return;
-    }
-    pendingHomeTicket = null;
-    // Bind only if the user's sent message contains this tab's pending ticket.
-    // The explicit fill action also retries this local binding after reload.
-    transport.chatTicket(pending.cid, pathname, pending.token)
-      .then(() => refreshAll(false, true))
-      .catch(() => {});
-  }
-  async function fillCurrentChatTicket(pathname, cid, fallbackDraftToken = null, { headerMode = false } = {}) {
-    const editor = findComposerEditor(document, cachedFound?.pill || null);
-    if (!editor || !cid) throw new Error(tr("overlay.errSelectConnAndEditor"));
-    let key = pathname;
-    let draftToken;
-    let reply;
-    if (isHomeUrlPath(pathname)) {
-      homeDraftKey ??= "draft:" + crypto.randomUUID();
-      key = homeDraftKey;
-      draftToken = extractTicketTokens(getEditorPlainText(editor))[0] || fallbackDraftToken || undefined;
-    } else {
-      reply = await transport.chatTicket(cid, key, null, true);
-      if (location.pathname !== pathname || destroyed) throw new Error(tr("overlay.errChatSwitched"));
-      if (!reply.sessionToken) {
-        const firstTurn = firstUserTurn();
-        if (!firstTurn) throw new Error(tr("overlay.errWaitHistory"));
-        draftToken = extractTicketTokens(firstTurn.textContent || "")[0];
-      }
-    }
-    if (!reply?.sessionToken) reply = await transport.chatTicket(cid, key, draftToken);
-    if (destroyed || location.pathname !== pathname || cid !== state.selectedConnectionId ||
-        !editor.isConnected || editor !== findComposerEditor(document, cachedFound?.pill || null)) {
-      throw new Error(tr("overlay.errChatOrEditorSwitched"));
-    }
-    fillChatTicketDraft(editor, reply.sessionToken, document, { headerMode });
-    if (isHomeUrlPath(pathname)) {
-      pendingHomeTicket = { cid, token: reply.sessionToken, marker: formatTicketMarker(reply.sessionToken) };
-    }
-    showToast(tr("overlay.toastTokenFilled"), "ok");
-    refreshAll(false, true);
-  }
   function loadPathSet(key, targetSet, fallbackStorage = null) {
     try {
       const raw = globalThis.localStorage?.getItem(key) ?? fallbackStorage?.getItem?.(key);
@@ -5773,11 +5600,6 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
     for (const turn of turns) {
       const txt = String(turn?.textContent ?? "");
       if (!txt) continue;
-      if (TICKET_MARKER.test(txt)) {
-        TICKET_MARKER.lastIndex = 0;
-        return true;
-      }
-      TICKET_MARKER.lastIndex = 0;
       if (wanted && txt.toLowerCase().includes(wanted)) return true;
     }
     return false;
@@ -5789,7 +5611,6 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
     if (!isHomeUrlPath(curPath)) {
       if (state.activatedChatPaths.has(curPath)) return true;
       if (!state.deactivatedChatPaths.has(curPath)) {
-        if (currentChatSession()) return true;
         if (hasSentConnectorInChat(document, effectiveConnectorName())) {
           return true;
         }
@@ -5981,7 +5802,6 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
     });
     state.connectorDraftActive = false;
     state.pendingHomeActivatedAt = 0;
-    pendingHomeTicket = null;
     unmarkChatPathActivated(curPath);
     state.connectorPicker = null;
     showToast(
@@ -6002,20 +5822,10 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
     renderBottom();
     renderTop();
     try {
-      const shouldFillTicket = Boolean(state.dashboard?.capabilities?.sessionTickets && transport.chatTicket);
-      let ticketFilledInHook = false;
       const res = await activateGeminiConnector({
         doc: document,
         pillEl: cachedFound?.pill || findComposerPill(document)?.pill || null,
         targetName,
-        beforeRestore: shouldFillTicket
-          ? async ({ stashedDraft }) => {
-              if (destroyed || location.pathname !== activationPath || state.selectedConnectionId !== activationCid) return;
-              const stashedToken = stashedDraft ? extractTicketTokens(stashedDraft)[0] || null : null;
-              await fillCurrentChatTicket(activationPath, activationCid, stashedToken, { headerMode: true });
-              ticketFilledInHook = true;
-            }
-          : null,
       });
       if (destroyed || location.pathname !== activationPath || state.selectedConnectionId !== activationCid) return res;
       if (res.status === "activated" || res.status === "already_active") {
@@ -6031,11 +5841,7 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
         if (!wasActivated || res.status === "activated") {
           triggerActivateMorph();
         }
-        if (shouldFillTicket && !ticketFilledInHook) {
-          await fillCurrentChatTicket(activationPath, activationCid);
-        } else if (ticketFilledInHook) {
-          // fillCurrentChatTicket 已提示「凭证已填入草稿，请检查后发送」
-        } else if (res.status === "already_active") {
+        if (res.status === "already_active") {
           showToast(tr("overlay.toastAlreadyAttached", { name: res.name }), "ok");
         } else if (res.autoDetected) {
           showToast(tr("overlay.toastAutoDetected", { name: res.name }), "ok");
@@ -6723,8 +6529,6 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
     const curPath = location.pathname || "/";
     const pathChanged = curPath !== lastPathname;
     if (pathChanged) {
-      homeDraftKey = null;
-      if (isHomeUrlPath(curPath)) pendingHomeTicket = null;
       const prevPath = lastPathname;
       lastPathname = curPath;
       forceRescan = true;
@@ -6755,7 +6559,6 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
 
     // 低频同步主题与弹窗层 z-index（至多 1.5 秒查一次，绝不在 rAF 中反复调 getComputedStyle）
     if (forceRescan || now - lastMetaScanAt > 1500) {
-      bindSentHomeTicket(curPath);
       lastMetaScanAt = now;
       if (transport.mode === "extension") {
         const detected = detectPageTheme(document);
@@ -7059,13 +6862,32 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
     trackRaf = requestAnimationFrame(tick);
   }
 
+  function getRemoteConnections(dash) {
+    const list = Array.isArray(dash?.connections) ? dash.connections : [];
+    return list.filter((c) => c && c.id && c.id !== "local-cli");
+  }
+
+  function needsRemotePairing(dash) {
+    if (!dash || dash.enforcement !== "active") return false;
+    const remoteConns = getRemoteConnections(dash);
+    if (remoteConns.length > 0) return false;
+    const authMode = dash.authMode ?? dash.service?.authMode;
+    const remoteEnabled = dash.remoteEnabled ?? dash.service?.remoteEnabled;
+    if (remoteEnabled !== undefined || authMode !== undefined) {
+      return Boolean(remoteEnabled) && authMode === "oauth";
+    }
+    return (dash.connections?.length ?? 0) === 0;
+  }
+
   function syncPolicySelection(forceReset = false) {
     const dash = state.dashboard;
     if (!dash) return;
-    if (dash.connections.length === 0) {
+    const remoteConns = getRemoteConnections(dash);
+    if (remoteConns.length === 0) {
       state.selectedConnectionId = dash.enforcement === "active" ? "" : "preview";
-    } else if (!dash.connections.some((c) => c.id === state.selectedConnectionId)) {
-      state.selectedConnectionId = dash.connections[0].id;
+    } else if (!remoteConns.some((c) => c.id === state.selectedConnectionId)) {
+      const preferred = remoteConns.find((c) => c.id === "remote-secret") ?? remoteConns[0];
+      state.selectedConnectionId = preferred.id;
     }
     if (dash.projects.length === 0) {
       state.selectedProjectId = "";
@@ -7163,21 +6985,13 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
     state.noteSubmitting = true;
     renderTop();
     try {
-      const curPath = location.pathname || "/";
-      const curSess = currentChatSession(state.dashboard);
-      const useSessionScope = Boolean(!isHomeUrlPath(curPath) && curSess && state.noteScope !== "global");
-      const targetCid = useSessionScope
-        ? curSess.cid || state.selectedConnectionId || state.dashboard?.connections?.[0]?.id || "*"
-        : state.noteCid || "*";
-      const opts = useSessionScope ? { sessionPath: curPath, scope: "session" } : { scope: "global" };
-      await transport.enqueueNote(text, state.noteMode, targetCid, opts);
+      const targetCid = state.noteCid || "*";
+      await transport.enqueueNote(text, state.noteMode, targetCid);
       state.noteDraft = "";
       showToast(
         state.noteMode === "steer"
           ? tr("overlay.toastSteerSent")
-          : useSessionScope
-            ? tr("overlay.toastNoteSessionQueued")
-            : tr("overlay.toastNoteGlobalQueued"),
+          : tr("overlay.toastNoteGlobalQueued"),
         "ok"
       );
       await refreshAll(false, true);
@@ -7201,37 +7015,6 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
       showToast(error?.message || tr("overlay.errCancelNoteFailed"), "error");
     } finally {
       state.cancellingNoteIds.delete(noteId);
-      renderAll();
-    }
-  }
-
-  function currentChatSession(dash = state.dashboard) {
-    const cid = state.selectedConnectionId || dash?.connections?.[0]?.id || "";
-    const curPath = location.pathname || "/";
-    if (!cid || isHomeUrlPath(curPath)) return null;
-    const list = Array.isArray(dash?.chatSessions) ? dash.chatSessions : [];
-    return list.find((s) => s.cid === cid && s.path === curPath) || null;
-  }
-
-  async function submitSessionMode(mode) {
-    const dash = state.dashboard;
-    const cid = state.selectedConnectionId || dash?.connections?.[0]?.id || "";
-    const curPath = location.pathname || "/";
-    if (!cid || isHomeUrlPath(curPath) || state.sessionModeSaving || typeof transport.setSessionMode !== "function") {
-      return;
-    }
-    state.sessionModeSaving = true;
-    renderTop();
-    try {
-      await transport.setSessionMode(cid, curPath, mode);
-      const modeOpt = SESSION_MODE_OPTIONS.find((o) => o.value === mode);
-      const label = modeOpt ? tr(modeOpt.labelKey) : mode;
-      showToast(tr("overlay.toastSessionModeSet", { label }), "ok");
-      await refreshAll(false, true);
-    } catch (error) {
-      showToast(error?.message || tr("overlay.errSessionModeFailed"), "error");
-    } finally {
-      state.sessionModeSaving = false;
       renderAll();
     }
   }
@@ -7870,7 +7653,8 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
   function renderSetupGuideContent() {
     const dash = state.dashboard;
     const svcReady = !state.transportError && dash?.service?.state === "ready";
-    const needsPair = svcReady && dash?.enforcement === "active" && (dash?.connections?.length ?? 0) === 0;
+    const needsPair = svcReady && needsRemotePairing(dash);
+    const hasNoRemoteConn = svcReady && getRemoteConnections(dash).length === 0;
     const isOfflineOnly = !state.transportError && !svcReady;
     const isChromium = transport.browserKind === "chromium";
     const extId = transport.extensionId || "";
@@ -7882,9 +7666,11 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
     let introText;
     let statusHint;
 
-    if (needsPair) {
+    if (needsPair || hasNoRemoteConn) {
       const origin = dash?.service?.origin || "";
-      const hasPublicOrigin = /^https:\/\//i.test(origin);
+      const mcpEndpoint = dash?.mcpEndpoint || dash?.service?.mcpEndpoint || "";
+      const hasPublicOrigin = /^https:\/\//i.test(mcpEndpoint || origin);
+      const resolvedMcpUrl = mcpEndpoint || `${origin.replace(/\/$/, "")}${dash?.mcpPath || dash?.service?.mcpPath || "/mcp"}`;
       introText = hasPublicOrigin
         ? tr("overlay.setupReadyDesc")
         : tr("overlay.setupLocalOnlyDesc");
@@ -7896,7 +7682,7 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
             {
               num: "1",
               title: tr("overlay.setupStepCopyMcp"),
-              cmd: `${origin.replace(/\/$/, "")}/mcp`,
+              cmd: resolvedMcpUrl,
             },
             {
               num: "2",
@@ -8004,10 +7790,7 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
     const animateDrawer = state.drawerTab !== state.lastAnimatedDrawerTab;
     state.lastAnimatedDrawerTab = state.drawerTab;
     const svcReady = !state.transportError && state.dashboard?.service?.state === "ready";
-    const needsPair =
-      svcReady &&
-      state.dashboard?.enforcement === "active" &&
-      (state.dashboard?.connections?.length ?? 0) === 0;
+    const needsPair = svcReady && needsRemotePairing(state.dashboard);
     // 若原先打开着安装/配对引导抽屉，重新检测后已在线且已配对，则自动无缝切到权限设置
     if (state.drawerTab === "setup" && svcReady && !needsPair) {
       state.drawerTab = "settings";
@@ -8270,7 +8053,7 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
         } else {
           body.append(el("div", { class: "gc-empty", text: tr("overlay.noProjectHint", { path: sampleProjectPath() }) }));
         }
-      } else if (!notInstalled && dash.connections.length === 0) {
+      } else if (!notInstalled && (needsPair || getRemoteConnections(dash).length === 0)) {
         body.append(renderSetupGuideContent());
       } else if (state.riskConfirm) {
         // 统一的风险勾选确认页（打钩后才可点确认）
@@ -8283,49 +8066,6 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
         const effectivePolicy = state.policyBaseline || draft;
         const summary = describePolicySummary(effectivePolicy, project, installedPlugins);
         const simpleMode = summary.mode;
-
-        if (dash?.capabilities?.sessionModes && typeof transport.setSessionMode === "function") {
-          const curSess = currentChatSession(dash);
-          const curMode = curSess?.mode || "inherit";
-          const canSwitch = Boolean(curSess) && !state.sessionModeSaving;
-          const seg = el("div", { class: "gc-session-seg", role: "group", "aria-label": tr("overlay.sessionPermTitle") });
-          for (const opt of SESSION_MODE_OPTIONS) {
-            const btn = el("button", {
-              type: "button",
-              class: "gc-session-seg-btn",
-              "data-action": "session-mode",
-              "data-mode": opt.value,
-              "aria-pressed": String(curMode === opt.value),
-              disabled: !canSwitch,
-              text: tr(opt.labelKey),
-            });
-            btn.addEventListener("click", () => {
-              if (opt.value !== curMode) submitSessionMode(opt.value);
-            });
-            seg.append(btn);
-          }
-          body.append(
-            el("div", { class: "gc-session-box", "data-section": "session-mode" }, [
-              el("div", { class: "gc-session-head" }, [
-                el("h4", { class: "gc-session-title", text: tr("overlay.sessionPermTitle") }),
-                curSess && curMode !== "inherit"
-                  ? el("span", {
-                      class: "gc-chip",
-                      "data-tone": curMode === "disabled" ? "danger" : "cobalt",
-                      text: SESSION_MODE_BADGE_KEYS[curMode] ? tr(SESSION_MODE_BADGE_KEYS[curMode]) : curMode,
-                    })
-                  : null,
-              ]),
-              seg,
-              el("p", {
-                class: "gc-session-hint",
-                text: curSess
-                  ? tr("overlay.sessionPermDescActive")
-                  : tr("overlay.sessionPermDescNoTicket"),
-              }),
-            ])
-          );
-        }
 
         // 1. 默认摘要：审批 / 自动放行（完全放开）二选一
         const approveCard = el(
@@ -8481,9 +8221,10 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
         if (state.moreSettingsOpen) {
           const adv = el("div", { class: "gc-advanced-wrap" });
 
-          if (dash.connections.length > 1) {
+          const remoteConns = getRemoteConnections(dash);
+          if (remoteConns.length > 1) {
             const connSel = el("select", { class: "gc-select", "aria-label": tr("overlay.connIdentityAria") });
-            for (const c of dash.connections) {
+            for (const c of remoteConns) {
               const opt = el("option", { value: c.id, text: c.label || c.id });
               if (c.id === state.selectedConnectionId) opt.selected = true;
               connSel.append(opt);
@@ -8746,52 +8487,11 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
         renderTop();
       });
 
-      const curPath = location.pathname || "/";
-      const curSess = currentChatSession(dash);
-      const canScopeSession = Boolean(!isHomeUrlPath(curPath) && curSess);
-      const effectiveScope = canScopeSession && state.noteScope !== "global" ? "session" : "global";
-
-      const scopeSeg = canScopeSession
-        ? (() => {
-            const sessBtn = el("button", {
-              type: "button",
-              class: "gc-notes-seg-btn",
-              "data-scope": "session",
-              "aria-pressed": String(effectiveScope === "session"),
-              disabled: submitting,
-              text: tr("overlay.noteScopeSession"),
-            });
-            const globalBtn = el("button", {
-              type: "button",
-              class: "gc-notes-seg-btn",
-              "data-scope": "global",
-              "aria-pressed": String(effectiveScope === "global"),
-              disabled: submitting,
-              text: tr("overlay.noteScopeGlobal"),
-            });
-            sessBtn.addEventListener("click", () => {
-              state.noteScope = "session";
-              renderTop();
-            });
-            globalBtn.addEventListener("click", () => {
-              state.noteScope = "global";
-              renderTop();
-            });
-            return el("div", { class: "gc-notes-seg", role: "group", "aria-label": tr("overlay.noteScopeAria") }, [sessBtn, globalBtn]);
-          })()
-        : null;
-
-      const visibleNotes = notes.filter((n) => {
-        if (n.scope === "session" && n.sessionPath && !isHomeUrlPath(curPath)) {
-          return n.sessionPath === curPath;
-        }
-        return true;
-      });
+      const visibleNotes = notes;
       const queuedCount = visibleNotes.filter((n) => n.status === "queued").length;
       wrap.append(
         el("div", { class: "gc-notes-bar" }, [
           el("div", { class: "gc-notes-seg", role: "group", "aria-label": tr("overlay.noteTypeAria") }, [modeNoteBtn, modeSteerBtn]),
-          scopeSeg,
           queuedCount > 0 ? el("span", { class: "gc-chip", "data-tone": "cobalt", text: tr("overlay.noteQueuedCount", { count: queuedCount }) }) : null,
         ]),
         el("p", {
@@ -8881,8 +8581,6 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
           ];
           if (note.scope === "global") {
             tagChildren.push(el("span", { class: "gc-chip", "data-tone": "neutral", text: tr("overlay.noteTagBroadcast") }));
-          } else if (note.scope === "session") {
-            tagChildren.push(el("span", { class: "gc-chip", "data-tone": "neutral", text: tr("overlay.noteScopeSession") }));
           }
           if (isAgentSender) {
             tagChildren.push(
@@ -9697,10 +9395,7 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
       }
     }
 
-    const needsPair =
-      svcState === "ready" &&
-      dash?.enforcement === "active" &&
-      (dash?.connections?.length ?? 0) === 0;
+    const needsPair = svcState === "ready" && needsRemotePairing(dash);
 
     if (svcState === "error" || svcState === "offline" || needsPair) {
       const guideBtn = el(
@@ -9794,9 +9489,7 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
           disabled: state.activatingConnector,
           title: isActivated
             ? tr("overlay.barActivatedTitle", { name: targetConnName })
-            : dash?.capabilities?.sessionTickets
-              ? tr("overlay.barActivateWithTicketTitle")
-              : tr("overlay.barAttachTitle", { name: targetConnName }),
+            : tr("overlay.barAttachTitle", { name: targetConnName }),
           "aria-label": isActivated ? tr("overlay.barDeactivateAria", { name: targetConnName }) : tr("overlay.barActivateAria", { name: targetConnName }),
         },
         activateContent
@@ -9804,47 +9497,14 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
       if (isMorphing) {
         activateBtn.style.animationDelay = `-${(morphElapsed / 1000).toFixed(3)}s`;
       }
-      activateBtn.addEventListener("click", (event) => {
-        if (transport.mode === "extension" && dash?.capabilities?.sessionTickets && !event.isTrusted) return;
+      activateBtn.addEventListener("click", () => {
         if (isConnectorActiveNow()) triggerDeactivateConnector();
         else triggerActivateConnector();
       });
       right.append(activateBtn);
-      if (dash?.capabilities?.sessionTickets && transport.chatTicket) {
-        const fill = el(
-          "button",
-          {
-            type: "button",
-            class: "gc-bar-btn gc-bar-icon-btn",
-            "data-action": "fill-chat-ticket",
-            disabled: state.activatingConnector,
-            "aria-label": tr("overlay.barFillTicket"),
-            title: tr("overlay.barFillTicketTitle"),
-          },
-          [svgIcon("key", 13)]
-        );
-        fill.addEventListener("click", (event) => {
-          if (transport.mode === "extension" && !event.isTrusted) return;
-          triggerActivateConnector()
-            .then((res) => {
-              if (res?.status === "menu_timeout") {
-                return fillCurrentChatTicket(location.pathname, state.selectedConnectionId);
-              }
-            })
-            .catch((err) => showToast(err.message, "error"));
-        });
-        right.append(fill);
-      }
 
       if (typeof transport.enqueueNote === "function") {
-        const curBarPath = location.pathname || "/";
-        const queuedNotes = (Array.isArray(dash?.ownerNotes) ? dash.ownerNotes : []).filter((n) => {
-          if (n.status !== "queued") return false;
-          if (n.scope === "session" && n.sessionPath && !isHomeUrlPath(curBarPath)) {
-            return n.sessionPath === curBarPath;
-          }
-          return true;
-        });
+        const queuedNotes = (Array.isArray(dash?.ownerNotes) ? dash.ownerNotes : []).filter((n) => n.status === "queued");
         const hasQueuedSteer = queuedNotes.some((n) => n.mode === "steer");
         const shownNoteCount = syncNoteCountDisplay(queuedNotes.length, hasQueuedSteer);
         const countTicking = Boolean(
@@ -9885,7 +9545,31 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
         right.append(notesBtn);
       }
 
-      // 唯一的权限与项目设置入口：用语义图标 + 色彩表达权限状态，文字仅保留项目名（仅会话覆盖时附短标）
+      if (
+        dash?.capabilities?.fileCards === true ||
+        typeof transport.resolveFileCard === "function" ||
+        typeof transport.setFileCardsEnabled === "function"
+      ) {
+        const fcOn = Boolean(state.fileCardsEnabled);
+        const fcBtn = el(
+          "button",
+          {
+            type: "button",
+            class: "gc-bar-btn gc-bar-icon-btn",
+            "data-action": "toggle-file-cards",
+            "data-enabled": String(fcOn),
+            "data-tone": fcOn ? "cobalt" : null,
+            "aria-pressed": String(fcOn),
+            "aria-label": tr("overlay.barFileCardsAria"),
+            title: fcOn ? tr("overlay.barFileCardsOnTitle") : tr("overlay.barFileCardsOffTitle"),
+          },
+          [svgIcon("file", 13)]
+        );
+        fcBtn.addEventListener("click", () => setFileCardsEnabled(!state.fileCardsEnabled, { notify: true }));
+        right.append(fcBtn);
+      }
+
+      // 唯一的权限与项目设置入口：用语义图标 + 色彩表达权限状态，文字仅保留项目名
       let settingsLabel = tr("overlay.barSettings");
       let settingsIcon = "sliders";
       let settingsTone = null;
@@ -9893,16 +9577,8 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
       if (state.selectedProjectId && dash) {
         const proj = dash.projects.find((p) => p.id === state.selectedProjectId);
         const summary = describePolicySummary(state.policyBaseline || state.policyDraft, proj, dash.plugins ?? []);
-        const curSess = currentChatSession(dash);
-        const sessBadge = curSess?.mode && curSess.mode !== "inherit" && SESSION_MODE_BADGE_KEYS[curSess.mode] ? tr(SESSION_MODE_BADGE_KEYS[curSess.mode]) : "";
-        settingsLabel = sessBadge ? `${state.selectedProjectId} · ${sessBadge}` : state.selectedProjectId;
-        if (curSess?.mode === "disabled") {
-          settingsTone = "warn";
-          settingsIcon = "shield";
-        } else if (curSess?.mode && curSess.mode !== "inherit") {
-          settingsTone = "cobalt";
-          settingsIcon = "shield";
-        } else if (summary.mode === "auto") {
+        settingsLabel = state.selectedProjectId;
+        if (summary.mode === "auto") {
           settingsTone = "auto";
           settingsIcon = "bolt";
         } else if (summary.elevated) {
@@ -9913,7 +9589,6 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
         }
         const modeDesc = summary.detail || summary.barLabel;
         settingsTitle = modeDesc ? `${state.selectedProjectId} · ${modeDesc}` : state.selectedProjectId;
-        if (sessBadge) settingsTitle = tr("overlay.barSettingsSessionPrefix", { badge: sessBadge, title: settingsTitle });
       } else if (dash && dash.projects.length === 0 && canAddWorkspace(dash)) {
         settingsLabel = tr("overlay.addWorkspaceBtn");
         settingsTitle = tr("overlay.barAddFirstWsTitle");
@@ -9943,6 +9618,24 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
       );
       settingsBtn.addEventListener("click", () => openOrToggleDrawer("settings"));
       right.append(settingsBtn);
+    }
+
+    if (typeof transport.openSidebar === "function") {
+      const consoleBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "gc-bar-btn gc-bar-icon-btn",
+          "data-action": "open-console",
+          "aria-label": tr("overlay.barOpenConsoleTitle"),
+          title: tr("overlay.barOpenConsoleTitle"),
+        },
+        [svgIcon("sidebar", 13)]
+      );
+      consoleBtn.addEventListener("click", () => {
+        Promise.resolve(transport.openSidebar()).catch(() => {});
+      });
+      right.append(consoleBtn);
     }
 
     let barNode;
@@ -10186,12 +9879,23 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
   let pathRevealToastTimer = null;
 
   function canUseFileCards() {
+    if (!state.fileCardsEnabled) return false;
     const dash = state.dashboard;
+    if (dash?.webFileCards === "off" || dash?.service?.webFileCards === "off") return false;
     return (
       dash?.capabilities?.fileCards === true &&
       typeof transport.resolveFileCard === "function" &&
       typeof transport.revealFileCard === "function"
     );
+  }
+
+  function clearFileCards() {
+    for (const cardsEl of document.querySelectorAll('[data-gc-file-cards="1"]')) {
+      cardsEl.remove();
+    }
+    for (const hiddenHost of document.querySelectorAll('[data-gc-file-cards-hidden="1"]')) {
+      hiddenHost.removeAttribute("data-gc-file-cards-hidden");
+    }
   }
 
   function canRevealPath() {
@@ -10304,13 +10008,12 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
     return allResp.length > 0 && allResp[allResp.length - 1] === resp;
   }
 
-  function createFileCardButton(item, chatPath) {
+  function createFileCardButton(item) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "gc-file-card-btn";
     btn.setAttribute("data-gc-file-card", "1");
     btn.setAttribute("data-gc-file-ref", item.fileRef);
-    btn.setAttribute("data-gc-chat-path", chatPath);
     btn.setAttribute("data-state", "idle");
     const defaultTitle = tr("overlay.revealPathTitle", { path: item.path || item.label });
     btn.setAttribute("title", defaultTitle);
@@ -10332,11 +10035,10 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
       event?.stopPropagation?.();
       if (btn.getAttribute("data-state") === "busy") return;
       if (!canUseFileCards()) return;
-      if ((location.pathname || "/") !== chatPath) return;
       clearTimeout(resetTimer);
       btn.setAttribute("data-state", "busy");
       try {
-        await transport.revealFileCard(item.fileRef, chatPath);
+        await transport.revealFileCard(item.fileRef);
         btn.setAttribute("data-state", "ok");
         iconWrap.replaceChildren(svgIcon("check", 14));
         btn.setAttribute("title", tr("overlay.revealPathDone", { path: item.path || item.label }));
@@ -10361,31 +10063,28 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
     return btn;
   }
 
-  function applyResolvedFileCards(blockHost, preEl, resolvedItems, chatPath, rawText) {
+  function applyResolvedFileCards(blockHost, preEl, resolvedItems, rawText) {
     if (!blockHost?.parentElement) return;
     const prevSibling = blockHost.previousSibling;
     const hasCards =
       prevSibling &&
       prevSibling.nodeType === 1 &&
-      prevSibling.getAttribute?.("data-gc-file-cards") === "1" &&
-      prevSibling.getAttribute?.("data-gc-chat-path") === chatPath;
+      prevSibling.getAttribute?.("data-gc-file-cards") === "1";
     if (!hasCards) {
       const cardsEl = document.createElement("div");
       cardsEl.className = "gc-file-cards";
       cardsEl.setAttribute("data-gc-file-cards", "1");
-      cardsEl.setAttribute("data-gc-chat-path", chatPath);
       for (const item of resolvedItems) {
-        cardsEl.append(createFileCardButton(item, chatPath));
+        cardsEl.append(createFileCardButton(item));
       }
       blockHost.parentElement.insertBefore(cardsEl, blockHost);
     }
     blockHost.setAttribute("data-gc-file-cards-hidden", "1");
-    fileCardBlockState.set(preEl, { chatPath, rawText, status: "done" });
+    fileCardBlockState.set(preEl, { rawText, status: "done" });
   }
 
   function scanFileCardBlocks({ cacheOnly = false } = {}) {
     if (!canUseFileCards()) return;
-    const chatPath = location.pathname || "/";
     const pres = document.querySelectorAll("pre");
     for (const preEl of pres) {
       if (!preEl || !preEl.parentElement) continue;
@@ -10406,20 +10105,20 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
       const blockHost = cb && cb.querySelectorAll?.("pre")?.length === 1 ? cb : preEl;
       if (!blockHost?.parentElement) continue;
 
-      const cacheKey = `${chatPath}\0${rawText}`;
+      const cacheKey = rawText;
       const cachedItems = resolvedFileCardsCache.get(cacheKey);
       if (cachedItems) {
-        applyResolvedFileCards(blockHost, preEl, cachedItems, chatPath, rawText);
+        applyResolvedFileCards(blockHost, preEl, cachedItems, rawText);
         continue;
       }
       if (cacheOnly) continue;
       if (failedFileCardsCache.has(cacheKey)) {
-        fileCardBlockState.set(preEl, { chatPath, rawText, status: "failed" });
+        fileCardBlockState.set(preEl, { rawText, status: "failed" });
         continue;
       }
 
       const prev = fileCardBlockState.get(preEl);
-      if (prev && prev.chatPath === chatPath && prev.rawText === rawText) {
+      if (prev && prev.rawText === rawText) {
         continue;
       }
 
@@ -10427,30 +10126,29 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
       if (parsed === null) continue;
       if (!parsed.valid) {
         failedFileCardsCache.add(cacheKey);
-        fileCardBlockState.set(preEl, { chatPath, rawText, status: "failed" });
+        fileCardBlockState.set(preEl, { rawText, status: "failed" });
         continue;
       }
 
-      fileCardBlockState.set(preEl, { chatPath, rawText, status: "pending" });
+      fileCardBlockState.set(preEl, { rawText, status: "pending" });
       (async () => {
         const resolvedItems = [];
         for (const item of parsed.files) {
-          if (destroyed || (location.pathname || "/") !== chatPath || !preEl.isConnected || !blockHost.isConnected) {
-            failedFileCardsCache.add(cacheKey);
-            fileCardBlockState.set(preEl, { chatPath, rawText, status: "failed" });
+          if (destroyed || !preEl.isConnected || !blockHost.isConnected) {
+            fileCardBlockState.delete(preEl);
             return;
           }
           let res;
           try {
-            res = await transport.resolveFileCard(item.fileRef, chatPath);
+            res = await transport.resolveFileCard(item.fileRef);
           } catch {
             failedFileCardsCache.add(cacheKey);
-            fileCardBlockState.set(preEl, { chatPath, rawText, status: "failed" });
+            fileCardBlockState.set(preEl, { rawText, status: "failed" });
             return;
           }
           if (!res || typeof res.path !== "string" || !res.path) {
             failedFileCardsCache.add(cacheKey);
-            fileCardBlockState.set(preEl, { chatPath, rawText, status: "failed" });
+            fileCardBlockState.set(preEl, { rawText, status: "failed" });
             return;
           }
           resolvedItems.push({
@@ -10463,17 +10161,15 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
         if (
           destroyed ||
           !canUseFileCards() ||
-          (location.pathname || "/") !== chatPath ||
           !preEl.isConnected ||
           !blockHost.isConnected ||
           !blockHost.parentElement
         ) {
-          failedFileCardsCache.add(cacheKey);
-          fileCardBlockState.set(preEl, { chatPath, rawText, status: "failed" });
+          fileCardBlockState.delete(preEl);
           return;
         }
         resolvedFileCardsCache.set(cacheKey, resolvedItems);
-        applyResolvedFileCards(blockHost, preEl, resolvedItems, chatPath, rawText);
+        applyResolvedFileCards(blockHost, preEl, resolvedItems, rawText);
       })();
     }
   }
@@ -10770,12 +10466,19 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
 
   const onResize = () => scheduleTrack(200, true);
   const onPopState = () => scheduleTrack(640, true);
-  const onPageShow = () => scheduleTrack(640, true);
-  const onPageHide = () => {
+  const onPageShow = () => {
+    scheduleTrack(640, true);
+    if (!document.hidden) startHeartbeat({ immediate: true });
+  };
+  const persistCurrentDockState = () => {
     const rect = shuttleState.active
       ? { left: shuttleState.cx - shuttleState.w / 2, top: shuttleState.y, width: shuttleState.w }
       : lastStableRect || snapshotBottomRect();
     persistDockState(rect, lastIsHomeMode, true);
+  };
+  const onPageHide = () => {
+    stopHeartbeat();
+    persistCurrentDockState();
   };
   const onTransitionEnd = () => syncAnchors(false);
   const onPageClick = (event) => {
@@ -10796,7 +10499,7 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
       }
     }
     // 提前刷新停泊坐标接力（防止点击 <a> 发起新对话触发跨文档重载时丢掉起飞位置）
-    onPageHide();
+    persistCurrentDockState();
     if (state.allowMenuItemId || state.projectMenuOpen) {
       state.allowMenuItemId = null;
       state.projectMenuOpen = false;
@@ -10822,6 +10525,7 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
   const onVisibilityChange = () => {
     if (destroyed) return;
     if (document.hidden) {
+      stopHeartbeat();
       if (trackRaf) {
         cancelAnimationFrame(trackRaf);
         trackRaf = 0;
@@ -10829,6 +10533,7 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
       clearTimeout(mutateTimer);
       return;
     }
+    startHeartbeat({ immediate: true });
     const hadPending = pendingVisibleRescan;
     pendingVisibleRescan = false;
     syncAnchors(true);
@@ -10984,6 +10689,9 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
   scheduleTrack(600);
   refreshAll(true, false);
   scanWebConsent();
+  if (fileCardsPrefResolved) {
+    startHeartbeat({ immediate: true });
+  }
   if (typeof transport.checkUpdate === "function" || transport.mode === "extension") {
     const initialDelay = typeof transport.checkUpdate === "function" && transport.mode !== "extension" ? 0 : 2400;
     updateCheckTimer = setTimeout(() => {
@@ -10997,6 +10705,7 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
     document.removeEventListener?.("gemini-connect:overlay-replace", onOverlayReplace);
     unsubLangChange?.();
     unsubSkipStorage?.();
+    unsubFileCardsStorage?.();
     unsubConnectorStorage?.();
     bottomRoot.removeEventListener("mouseenter", onIslandMouseEnter);
     bottomRoot.removeEventListener("mouseleave", onIslandMouseLeave);
@@ -11020,10 +10729,12 @@ export function mountGeminiConnectOverlay({ transport, theme = "dark", shadowMod
       elNode.removeAttribute("data-gc-hijacked");
     }
     clearRevealablePathButtons();
+    clearFileCards();
     document.documentElement?.removeAttribute?.("data-gc-activating-mention");
     hijackStyle?.remove();
     clearInterval(pollTimer);
     clearInterval(routeWatchTimer);
+    stopHeartbeat();
     clearTimeout(liveTimer);
     clearTimeout(recentCallTimer);
     clearTimeout(recentCallFadeTimer);

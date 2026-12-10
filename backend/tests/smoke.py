@@ -101,6 +101,7 @@ async def verify_command_cancellation(base, project, tokens, native):
 
 
 async def smoke(folder, mode, record):
+    folder = Path(folder).resolve()
     home = folder / "home"
     home.mkdir()
     state = home / "state"
@@ -166,7 +167,7 @@ async def smoke(folder, mode, record):
         )
         (project / "main.tscn").write_text('[gd_scene format=3]\n[node name="BridgeFixture" type="Node2D"]\n')
 
-    launch_args = [*CLI, "serve", "--port", str(port)]
+    launch_args = [*CLI, "serve", "--port", str(port), "--auth", "oauth"]
     if mode == "disabled":
         launch_args += ["--no-plugins"]
     with (folder / "service.log").open("w+") as log, httpx.Client(trust_env=False) as http:
@@ -199,10 +200,11 @@ async def smoke(folder, mode, record):
             tokens = [authenticate(http, base, cli) for _ in range(2)]
             for _ in range(120):
                 dash = native("dashboard.get")
-                if len(dash["connections"]) == 2:
+                oauth_conns = [c for c in dash["connections"] if c["id"] != "local-cli"]
+                if len(oauth_conns) == 2:
                     break
                 await asyncio.sleep(0.05)
-            assert len(dash["connections"]) == 2
+            assert len([c for c in dash["connections"] if c["id"] != "local-cli"]) == 2
             auth = OwnerAuth(state / "owner.sqlite3", base, "fixture")
             identity = (await auth.load_access_token(tokens[0])).subject
 

@@ -1,10 +1,8 @@
+"""Global Owner Notes queuing, cancellation, expiration, and MCP delivery."""
 import asyncio
 import base64
 import json
 from itertools import count
-import os
-from contextlib import redirect_stdout
-from io import StringIO
 import sqlite3
 import tempfile
 import time
@@ -17,8 +15,7 @@ from unittest.mock import patch
 import httpx
 import jsonschema
 
-from gemini_connect.cli import main as cli
-from gemini_connect.control_store import Problem, Store
+from gemini_connect.control_store import Store
 from gemini_connect.i18n import save_ui_lang_pref
 from gemini_connect.native_host import dispatch
 from gemini_connect.owner_auth import secret_connection_id
@@ -33,25 +30,28 @@ class OwnerNotesTests(unittest.TestCase):
         self.state.mkdir()
         self.store = Store(self.state / "control.sqlite3")
 
-    def test_session_and_broadcast_each_deliver_once(self):
+    def test_global_and_connection_targeted_notes_deliver_once_per_connection(self):
         self.store.sync_links("", {"A": "Demo", "B": "Other"})
-        a, b = (self.store.chat_ticket("", "A", "/app/" + suffix)["sessionToken"] for suffix in ("a", "b"))
-        shared = self.store.enqueue_note("广播", cid="A", scope="global")
-        target = self.store.enqueue_note("只给 b", cid="A", session_path="/app/b", mode="steer")
-        report = self.store.enqueue_note("未指定目标", sender="codex")
-        self.assertEqual((report["scope"], report["sessionPath"]), ("unassigned", None))
+        broadcast = self.store.enqueue_note("广播给所有连接")
+        targeted = self.store.enqueue_note("只给 B", cid="B", mode="steer")
+        self.assertNotIn("sessionPath", broadcast)
+        self.assertEqual((broadcast["cid"], broadcast["status"]), ("*", "queued"))
+        self.assertEqual((targeted["cid"], targeted["mode"]), ("B", "steer"))
+
         with ThreadPoolExecutor(2) as pool:
-            batches = list(pool.map(lambda _: self.store.claim_pending_notes("A", "read_file", a), range(2)))
+            batches = list(pool.map(lambda _: self.store.claim_pending_notes("A", "read_file"), range(2)))
         self.assertEqual(sorted(map(len, batches)), [0, 1])
-        self.assertEqual((batches[0] or batches[1])[0]["id"], shared["id"])
+        self.assertEqual((batches[0] or batches[1])[0]["id"], broadcast["id"])
+        self.assertEqual(self.store.claim_pending_notes("A", "read_file"), [])
+
         with self.store.tx() as db:
-            self.assertFalse(self.store.pending_steer(db, "A", time.time(), a))
-            self.assertTrue(self.store.pending_steer(db, "A", time.time(), b))
-        self.assertEqual([n["id"] for n in self.store.claim_pending_notes("A", "read_file", b)],
-                         [shared["id"], target["id"]])
-        self.assertEqual(self.store.claim_pending_notes("B", "read_file", b), [])
-        self.assertEqual(self.store.claim_pending_notes("A", "read_file", b), [])
-        self.assertNotIn(b, json.dumps(self.store.list_notes()))
+            self.assertFalse(self.store.pending_steer(db, "A", time.time()))
+            self.assertTrue(self.store.pending_steer(db, "B", time.time()))
+        self.assertEqual(
+            [n["id"] for n in self.store.claim_pending_notes("B", "read_file")],
+            [broadcast["id"], targeted["id"]],
+        )
+        self.assertEqual(self.store.claim_pending_notes("B", "read_file"), [])
 
     def test_existing_unaddressed_notes_remain_on_dashboard(self):
         path = self.state / "legacy.sqlite3"
@@ -63,13 +63,12 @@ class OwnerNotesTests(unittest.TestCase):
         with ThreadPoolExecutor(2) as pool:
             first, second = pool.map(Store, (path, path))
         old, = first.list_notes()
-        self.assertEqual((old["id"], old["text"], old["from"]), ("old", "旧留言", "owner"))
+        self.assertEqual((old["id"], old["text"], old["from"], old["status"]), ("old", "旧留言", "owner", "unassigned"))
         self.assertEqual(second.claim_pending_notes("A", "read_file"), [])
-        self.assertEqual((old["scope"], old["status"]), ("unassigned", "unassigned"))
 
-    def test_cancel_and_expire(self):
+    def test_cancel_partially_delivered_and_expire(self):
         with patch("gemini_connect.control_store.time.time", return_value=10):
-            old = self.store.enqueue_note("过期", mode="steer", scope="global")
+            old = self.store.enqueue_note("过期", mode="steer")
         note = self.store.enqueue_note("撤回")
         self.assertEqual(self.store.cancel_note(note["id"])["status"], "cancelled")
         self.assertIsNone(self.store.cancel_note(note["id"]))
@@ -77,46 +76,19 @@ class OwnerNotesTests(unittest.TestCase):
         expired = self.store.list_notes()[-1]
         self.assertEqual((expired["id"], expired["status"]), (old["id"], "expired"))
 
-    def test_draft_rename_and_cancel_partially_delivered_broadcast(self):
-        origin, cid = "", "A"
-        self.store.sync_links(origin, {cid: "Gemini"})
-        draft = "draft:00000000-0000-4000-8000-000000000001"
-        token = self.store.chat_ticket(origin, cid, draft)["sessionToken"]
-        self.store.enqueue_note("draft note", cid=cid, session_path=draft)
-        self.store.chat_ticket(origin, cid, "/app/renamed", draft_token=token)
-        self.assertEqual(self.store.list_notes()[0]["sessionPath"], "/app/renamed")
-        other = self.store.chat_ticket(origin, cid, "/app/b")["sessionToken"]
-        broadcast = self.store.enqueue_note("all", cid=cid, scope="global")
-        self.assertEqual(len(self.store.claim_pending_notes(cid, "read_file", token)), 2)
+        # Cancelling a global broadcast after A claimed it prevents B from receiving it.
+        broadcast = self.store.enqueue_note("只发一半", cid="*")
+        self.assertEqual([n["id"] for n in self.store.claim_pending_notes("A", "read_file")], [broadcast["id"]])
         self.assertEqual(self.store.cancel_note(broadcast["id"])["status"], "cancelled")
-        self.assertEqual(self.store.claim_pending_notes(cid, "read_file", other), [])
+        self.assertEqual(self.store.claim_pending_notes("B", "read_file"), [])
 
-    def test_binding_is_atomic_scoped_and_expires(self):
-        store = Store(self.store.path, note_instance="alpha")
-        other = Store(self.store.path, note_instance="beta")
-        store.sync_links("alpha", {"cid": "one"})
-        other.sync_links("beta", {"another": "two"})
-        token = store.chat_ticket("alpha", "cid", "/app/A")["sessionToken"]
-        with self.assertRaises(Problem):
-            other.enqueue_note("wrong service", cid="cid", session_path="/app/A")
-        with self.assertRaises(Problem):
-            store.enqueue_note("unknown chat", cid="cid", session_path="/app/B")
-        key = store.issue_reply("cid", token, "codex")
-        self.assertEqual(other.receive_reply(key, "wrong instance")["scope"], "unassigned")
-        with ThreadPoolExecutor(2) as pool:
-            responses = list(pool.map(lambda _: store.receive_reply(key, "A 完成", "owner"), range(2)))
-        self.assertEqual(responses[0]["id"], responses[1]["id"])
-        self.assertEqual(responses[0]["from"], "codex")
-        self.assertEqual(store.claim_pending_notes("cid", "read_file"), [])
-        self.assertEqual(len(store.claim_pending_notes("cid", "read_file", token)), 1)
-        with patch("gemini_connect.note_routing.time.time", return_value=1):
-            expired = store.issue_reply("cid", token, "codex")
-        for unknown in (expired, None, "unknown"):
-            self.assertEqual(store.receive_reply(unknown, "no current chat", "test")["scope"], "unassigned")
-        revoked = store.issue_reply("cid", token, "codex")
-        store.sync_links("alpha", {})
-        self.assertEqual(store.receive_reply(revoked, "revoked")["scope"], "unassigned")
-        self.assertEqual(store.claim_pending_notes("cid", "read_file", token), [])
+    def test_notes_are_isolated_by_service_instance(self):
+        alpha = Store(self.store.path, note_instance="alpha")
+        beta = Store(self.store.path, note_instance="beta")
+        note = alpha.enqueue_note("仅 alpha 可见")
+        self.assertEqual(beta.list_notes(), [])
+        self.assertEqual(beta.claim_pending_notes("cid", "read_file"), [])
+        self.assertEqual([n["id"] for n in alpha.claim_pending_notes("cid", "read_file")], [note["id"]])
 
     def test_native_dashboard_and_mcp_delivery(self):
         save_ui_lang_pref(self.state, "zh-CN")
@@ -129,9 +101,12 @@ class OwnerNotesTests(unittest.TestCase):
         app = build_app(self.state, 48765, origin, nonce="fixture", plugins=[],
                         auth_mode="secret-url", secret_token=secret)
 
-        def native(op, **fields):
+        def raw_native(op, **fields):
             with patch("gemini_connect.native_host.health", return_value=(origin, {})):
-                reply = dispatch({"v": 1, "op": op, **fields}, self.state)
+                return dispatch({"v": 1, "op": op, **fields}, self.state)
+
+        def native(op, **fields):
+            reply = raw_native(op, **fields)
             self.assertTrue(reply["ok"], reply)
             return reply["data"]
 
@@ -153,43 +128,43 @@ class OwnerNotesTests(unittest.TestCase):
                     return response.json()["result"]
 
                 async def call(name, **arguments):
-                    result = await request("tools/call", name=name, arguments={**arguments, "session_token": ticket})
+                    result = await request("tools/call", name=name, arguments=arguments)
                     self.assertFalse(result["isError"], result)
                     return result
 
                 cid = policy["connectionId"]
-                ticket = native("session.ticket", cid=cid, path="/app/A")["sessionToken"]
-                queued = native("notes.enqueue", text="先看目录", cid=cid, sessionPath="/app/A")["note"]
-                self.assertEqual(queued["from"], "owner")
-                report = native("notes.enqueue", text="[Codex 完成] 检查通过",
-                                cid=cid, **{"from": "codex"})["note"]
-                self.assertEqual((report["from"], report["mode"]), ("codex", "note"))
-                self.assertEqual(native("dashboard.get")["ownerNotes"], [report, queued])
+                # Legacy session fields on notes.enqueue are rejected.
+                rejected = raw_native("notes.enqueue", text="旧字段", cid=cid, sessionPath="/app/A")
+                self.assertFalse(rejected["ok"])
+                self.assertEqual(rejected["error"]["code"], "invalid_request")
+
+                queued = native("notes.enqueue", text="先看目录", cid=cid)["note"]
+                self.assertEqual((queued["from"], queued["status"]), ("owner", "queued"))
+                self.assertEqual(native("dashboard.get")["ownerNotes"], [queued])
                 result = await call("list_directory", path=".")
                 self.assertEqual([(n["id"], n["from"]) for n in result["structuredContent"]["_owner_messages"]],
                                  [(queued["id"], "owner")])
-                last_report, delivered = native("dashboard.get")["ownerNotes"]
-                self.assertEqual((last_report["id"], last_report["from"], last_report["status"]),
-                                 (report["id"], "codex", "unassigned"))
-                self.assertEqual((queued["status"], delivered["status"], delivered["deliveredTool"]),
-                                 ("queued", "delivered", "list_directory"))
+                delivered, = native("dashboard.get")["ownerNotes"]
+                self.assertEqual((delivered["id"], delivered["status"], delivered["deliveredTool"]),
+                                 (queued["id"], "delivered", "list_directory"))
                 self.assertIsNotNone(delivered["deliveredAt"])
+
                 cancelled = native("notes.enqueue", text="撤销")["note"]
                 self.assertEqual(native("notes.cancel", id=cancelled["id"])["note"]["status"], "cancelled")
 
                 (project / "small.gif").write_bytes(base64.b64decode(
                     "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="))
-                native("notes.enqueue", text="保留原图", cid=cid, sessionPath="/app/A", **{"from": "codex"})
+                native("notes.enqueue", text="保留原图")
                 result = await call("read_image", path="small.gif")
                 self.assertIn("image", [block["type"] for block in result["content"][:-1]])
                 image_note, = json.loads(result["content"][-1]["text"])["_owner_messages"]
-                self.assertEqual((image_note["text"], image_note["from"]), ("保留原图", "codex"))
+                self.assertEqual((image_note["text"], image_note["from"]), ("保留原图", "owner"))
 
                 tools = {tool["name"]: tool for tool in (await request("tools/list"))["tools"]}
                 for name, args in [("write_file", dict(path="stop.txt", content="no")),
                                    ("run_command", dict(command="echo no > stop.txt"))]:
-                    native("notes.enqueue", text="补充", scope="global")
-                    native("notes.enqueue", text="换方向", cid=cid, sessionPath="/app/A", mode="steer")
+                    native("notes.enqueue", text="补充")
+                    native("notes.enqueue", text="换方向", cid=cid, mode="steer")
                     data = (await call(name, **args))["structuredContent"]
                     self.assertTrue(data["interrupted_by_owner"])
                     self.assertEqual([n["mode"] for n in data["_owner_messages"]], ["note", "steer"])
@@ -197,64 +172,9 @@ class OwnerNotesTests(unittest.TestCase):
                 self.assertFalse((project / "stop.txt").exists())
                 self.assertEqual(native("dashboard.get")["pendingCount"], 0)
 
-                # Two chats dispatch concurrently through the same authenticated MCP connection.
-                ticket_b = native("session.ticket", cid=cid, path="/app/B")["sessionToken"]
-
-                async def call_as(chat_token, command):
-                    reply = await request("tools/call", name="run_command",
-                                          arguments={"session_token": chat_token, "command": command})
-                    self.assertFalse(reply["isError"], reply)
-                    return reply["structuredContent"]
-
-                def send_reply(key, message):
-                    with patch("gemini_connect.native_host.health", return_value=(origin, {})), redirect_stdout(StringIO()) as out:
-                        cli(["reply", "--state-dir", str(self.state), "--from", "codex", key, message])
-                    return json.loads(out.getvalue())
-
-                env_cmd = ('Write-Output $env:GEMINI_CONNECT_REPLY_ID' if os.name == "nt"
-                           else 'printf %s "$GEMINI_CONNECT_REPLY_ID"')
-                one, two = await asyncio.gather(call_as(ticket, env_cmd), call_as(ticket_b, env_cmd))
-                key_a, key_b = (r["stdout_tail"].strip() for r in (one, two))
-                self.assertTrue(key_a and key_b and key_a != key_b)
-                self.assertNotIn(ticket, key_a)
-                self.assertEqual(send_reply(key_b, "完成 B")["sessionPath"], "/app/B")
-                self.assertEqual(send_reply(key_a, "完成 A")["sessionPath"], "/app/A")
-                for chat_token, msg in ((ticket_b, "完成 B"), (ticket, "完成 A")):
-                    response = await request("tools/call", name="list_directory",
-                                             arguments={"session_token": chat_token, "path": "."})
-                    self.assertEqual([n["text"] for n in response["structuredContent"]["_owner_messages"]], [msg])
-
-                # The worker mints a binding on approved execution, tied to the original chat.
-                native("session.mode", cid=cid, path="/app/B", mode="ask")
-                waiting = await call_as(ticket_b, env_cmd)
-                items = native("approvals.list")["items"]
-                self.assertIn("环境变量", next(r["impact"] for r in items if r["id"] == waiting["id"]))
-                store = Store(self.state / "control.sqlite3", note_instance=origin)
-                with store.tx() as db:
-                    before = db.execute("SELECT count(*) FROM reply_bindings").fetchone()[0]
-                rejected = await call_as(ticket_b, "python3 -c \"print('noop')\"")
-                item = next(r for r in native("approvals.list")["items"] if r["id"] == rejected["id"])
-                self.assertIn("环境变量", item["impact"])
-                self.assertEqual(item["command"], "python3 -c \"print('noop')\"")
-                native("approvals.decide", id=rejected["id"], decision="deny")
-                with store.tx() as db:
-                    self.assertEqual(before, db.execute("SELECT count(*) FROM reply_bindings").fetchone()[0])
-                native("approvals.decide", id=waiting["id"], decision="allow_once")
-                async with asyncio.timeout(5):
-                    while True:
-                        done = await request("tools/call", name="approval_status",
-                                             arguments={"session_token": ticket_b, "id": waiting["id"]})
-                        status = done["structuredContent"]
-                        if status["status"] == "succeeded":
-                            break
-                        await asyncio.sleep(.05)
-                self.assertEqual(send_reply(status["result"]["stdout_tail"].strip(), "审批后完成")["sessionPath"], "/app/B")
-                self.assertNotIn("_owner_messages", json.dumps(await call("list_directory", path=".")))
-                self.assertEqual([r["text"] for r in store.claim_pending_notes(cid, "read_file", ticket_b)], ["审批后完成"])
-
                 # A steer arriving after submission must also stop the approval worker.
                 receipt = (await call("write_file", path="later.txt", content="no"))["structuredContent"]
-                native("notes.enqueue", text="先停一下", scope="global", mode="steer")
+                native("notes.enqueue", text="先停一下", mode="steer")
                 native("approvals.decide", id=receipt["id"], decision="allow_once")
                 async with asyncio.timeout(5):
                     while not any(item["status"] == "interrupted" and item["action"] == "write_file"
@@ -266,3 +186,7 @@ class OwnerNotesTests(unittest.TestCase):
                 self.assertFalse((project / "later.txt").exists())
 
         asyncio.run(exercise())
+
+
+if __name__ == "__main__":
+    unittest.main()

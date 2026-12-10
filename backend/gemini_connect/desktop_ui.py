@@ -8,8 +8,10 @@
 
 from __future__ import annotations
 
+import errno
 import functools
 import http.server
+import inspect
 import json
 import logging
 import os
@@ -19,15 +21,53 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from urllib.parse import urlsplit
 
-from . import native_host
+from . import autostart as autostart_mod
+from . import cli_integration, native_host, proxy_wizard
+from .config import (
+    DEFAULT_CONFIG,
+    LOCAL_CLI_APPROVAL_MODES,
+    PROXY_MODES,
+    REMOTE_AUTH_MODES,
+    WEB_FILE_CARDS_MODES,
+    load_config,
+    read_secret_url_token,
+    safe_config_view,
+    save_config,
+    validate_config,
+)
 from .control_store import Store
 from .i18n import load_ui_lang_pref, resolve_lang, t
-from .owner_auth import OwnerAuth, TICKET, ensure_secret_url_token
-from .settings import read_json, state_dir, state_lock, write_json
+from .owner_auth import (
+    LOCAL_CONNECTION_ID,
+    LOCAL_CONNECTION_LABEL,
+    LOCAL_MCP_PATH,
+    REMOTE_SECRET_CONNECTION_ID,
+    REMOTE_SECRET_CONNECTION_LABEL,
+    OwnerAuth,
+    TICKET,
+    ensure_secret_url_token,
+)
+from .permission_scope import (
+    PERMISSION_PRESETS,
+    expand_permission_preset,
+    infer_permission_preset,
+    permission_presets_metadata,
+)
+from .proxy_adapters import (
+    CloudflaredTunnelAdapter,
+    HealthProbeAdapter,
+    ProcessTunnelHandle,
+    TunnelAdapter,
+    TunnelHandle,
+    UrllibHealthProbeAdapter,
+)
+from .settings import DEFAULT_PORT, port_number, read_json, state_dir, state_lock, write_json
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +105,14 @@ def resolve_ui_dir(*, directory: Path | None = None) -> Path:
     # 仓库结构：<repo>/backend/gemini_connect/desktop_ui.py -> <repo>/extension/src
     if len(pkg_dir.parents) >= 2:
         candidates.append(pkg_dir.parents[1] / "extension" / "src")
+    # 旧版安装布局：<site-packages>/gemini_connect/ui_assets（仅作兼容，普通重装会抹掉）
     candidates.append(pkg_dir / "ui_assets")
+    if directory is not None:
+        # 安装目录形态：<state>/install/ui_assets（install.sh --desktop / install.ps1 -Desktop，
+        # 写入持久化状态目录，可跨普通重装存活）
+        candidates.append(Path(directory) / "install" / "ui_assets")
+        # 状态目录形态：<state>/ui_assets
+        candidates.append(Path(directory) / "ui_assets")
     for candidate in candidates:
         if (candidate / "index.html").is_file() and (candidate / "panel.js").is_file():
             return candidate.resolve()
@@ -210,19 +257,131 @@ class LocalStaticAssetServer:
 
 
 DEFAULT_DESKTOP_PREFS = {
-    "mode": "tunnel",
-    "authMode": "oauth",
+    "mode": "serve",
+    "authMode": "secret-url",
     "origin": "",
     "tunnelToken": "",
     "port": None,
 }
+_RUNTIME_ONLY_KEYS = frozenset({"noPlugins", "plugins", "enablePower"})
+
+
+def config_to_legacy_prefs(cfg: Mapping[str, Any], *, mask_tunnel_token: bool = False) -> dict[str, Any]:
+    """Project unified config into the backwards-compatible desktop prefs shape."""
+    proxy_mode = cfg.get("proxy_mode", DEFAULT_CONFIG["proxy_mode"])
+    remote_enabled = bool(cfg.get("remote_enabled", False))
+    mode = "tunnel" if (remote_enabled and proxy_mode in ("cloudflare_quick", "cloudflare_named")) else "serve"
+    raw_token = str(cfg.get("tunnel_token") or "")
+    return {
+        "mode": mode,
+        "authMode": cfg.get("remote_auth", DEFAULT_CONFIG["remote_auth"]),
+        "origin": cfg.get("origin", ""),
+        "tunnelToken": "" if mask_tunnel_token else raw_token,
+        "hasTunnelToken": bool(raw_token),
+        "port": cfg.get("local_port"),
+    }
+
+
+def normalize_service_config_patch(
+    current_cfg: Mapping[str, Any],
+    patch: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Merge a unified or legacy desktop config patch onto current unified config."""
+    merged = dict(DEFAULT_CONFIG)
+    merged.update({k: current_cfg[k] for k in DEFAULT_CONFIG if k in current_cfg})
+    if not isinstance(patch, Mapping):
+        return merged
+
+    src = {k: v for k, v in patch.items() if k not in _RUNTIME_ONLY_KEYS}
+    if not src:
+        return merged
+
+    if "local_port" in src:
+        merged["local_port"] = src["local_port"]
+    elif "port" in src:
+        merged["local_port"] = src["port"]
+
+    if "remote_auth" in src:
+        merged["remote_auth"] = src["remote_auth"]
+    elif "authMode" in src:
+        merged["remote_auth"] = src["authMode"]
+
+    if "origin" in src:
+        merged["origin"] = "" if src["origin"] is None else str(src["origin"]).strip()
+
+    if "tunnel_token" in src:
+        merged["tunnel_token"] = "" if src["tunnel_token"] is None else str(src["tunnel_token"]).strip()
+    elif "tunnelToken" in src:
+        merged["tunnel_token"] = "" if src["tunnelToken"] is None else str(src["tunnelToken"]).strip()
+
+    if "web_file_cards" in src:
+        merged["web_file_cards"] = src["web_file_cards"]
+    elif "webFileCards" in src:
+        merged["web_file_cards"] = src["webFileCards"]
+
+    if "local_cli_approval" in src:
+        merged["local_cli_approval"] = src["local_cli_approval"]
+    elif "localCliApproval" in src:
+        merged["local_cli_approval"] = src["localCliApproval"]
+
+    has_explicit_proxy = "proxy_mode" in src or "proxyMode" in src
+    has_explicit_remote = "remote_enabled" in src or "remoteEnabled" in src
+
+    if has_explicit_proxy:
+        proxy_mode = src["proxy_mode"] if "proxy_mode" in src else src["proxyMode"]
+        merged["proxy_mode"] = proxy_mode
+        if not has_explicit_remote:
+            merged["remote_enabled"] = proxy_mode != "none"
+        if proxy_mode == "none":
+            if "origin" not in src:
+                merged["origin"] = ""
+            if "tunnel_token" not in src and "tunnelToken" not in src:
+                merged["tunnel_token"] = ""
+        elif proxy_mode == "cloudflare_quick":
+            if "origin" not in src:
+                merged["origin"] = ""
+            if "tunnel_token" not in src and "tunnelToken" not in src:
+                merged["tunnel_token"] = ""
+        elif proxy_mode == "self_hosted":
+            if "tunnel_token" not in src and "tunnelToken" not in src:
+                merged["tunnel_token"] = ""
+
+    if has_explicit_remote:
+        remote_val = src["remote_enabled"] if "remote_enabled" in src else src["remoteEnabled"]
+        merged["remote_enabled"] = remote_val
+        if remote_val is False and not has_explicit_proxy:
+            merged["proxy_mode"] = "none"
+
+    if not has_explicit_proxy and "mode" in src:
+        legacy_mode = src["mode"]
+        if legacy_mode == "tunnel":
+            merged["remote_enabled"] = True
+            if merged["tunnel_token"] and merged["origin"]:
+                merged["proxy_mode"] = "cloudflare_named"
+            else:
+                merged["proxy_mode"] = "cloudflare_quick"
+                if "origin" not in src:
+                    merged["origin"] = ""
+                if "tunnel_token" not in src and "tunnelToken" not in src:
+                    merged["tunnel_token"] = ""
+        elif legacy_mode == "serve":
+            if merged["origin"]:
+                merged["proxy_mode"] = "self_hosted"
+                merged["remote_enabled"] = True
+            else:
+                merged["proxy_mode"] = "none"
+                merged["remote_enabled"] = False
+            if "tunnel_token" not in src and "tunnelToken" not in src:
+                merged["tunnel_token"] = ""
+
+    return merged
 
 
 def sanitize_desktop_prefs(raw: dict | None) -> dict:
-    """校验并规范化桌面伴侣服务启动配置。"""
+    """校验并规范化桌面伴侣旧版偏好结构（兼容辅助）。"""
     src = raw if isinstance(raw, dict) else {}
     mode = src.get("mode") if src.get("mode") in ("tunnel", "serve") else "tunnel"
-    auth_mode = src.get("authMode") if src.get("authMode") in ("oauth", "secret-url") else "oauth"
+    auth_mode = src.get("authMode") if src.get("authMode") in ("oauth", "secret-url") else "secret-url"
     origin = str(src.get("origin") or "").strip()
     tunnel_token = str(src.get("tunnelToken") or "").strip()
     port_raw = src.get("port")
@@ -244,15 +403,18 @@ def sanitize_desktop_prefs(raw: dict | None) -> dict:
 
 
 def load_desktop_prefs(directory: Path) -> dict:
-    raw = read_json(directory / "desktop_prefs.json", {})
-    return sanitize_desktop_prefs(raw)
+    """Read unified config (with legacy desktop_prefs.json fallback) as a legacy prefs view."""
+    return config_to_legacy_prefs(load_config(directory))
 
 
 def save_desktop_prefs(directory: Path, prefs: dict) -> dict:
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    """Persist legacy prefs updates into unified config.json."""
+    state = Path(directory)
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
     cleaned = sanitize_desktop_prefs(prefs)
-    write_json(directory / "desktop_prefs.json", cleaned)
-    return cleaned
+    merged = normalize_service_config_patch(load_config(state), cleaned)
+    saved = save_config(state, merged)
+    return config_to_legacy_prefs(saved)
 
 
 LOG_LIMIT = 256 * 1024
@@ -282,205 +444,420 @@ def log_startup_failure(directory: Path, exc: BaseException) -> None:
         pass
 
 
-class ServiceController:
-    """托管后台 MCP 服务（serve/tunnel）与授权模式（oauth/secret-url）的启停控制器。"""
+def _runner_accepts_external_tunnel(run_fn) -> bool:
+    try:
+        sig = inspect.signature(run_fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "external_tunnel":
+            return True
+    return False
 
-    def __init__(self, directory: Path, initial_config: dict | None = None, *, runner=None):
-        self.directory = directory
+
+def _probe_available_port(preferred_port: int) -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        opt = socket.SO_EXCLUSIVEADDRUSE if os.name == "nt" else socket.SO_REUSEADDR
+        probe.setsockopt(socket.SOL_SOCKET, opt, 1)
+        try:
+            probe.bind(("127.0.0.1", preferred_port))
+            return preferred_port
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in (10013, 10048) or getattr(exc, "errno", None) == errno.EADDRINUSE:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as eph:
+                    eph.setsockopt(socket.SOL_SOCKET, opt, 1)
+                    eph.bind(("127.0.0.1", 0))
+                    return eph.getsockname()[1]
+            raise
+
+
+class DesktopServiceController:
+    """托管本地守护服务与可选远程隧道双通道生命周期的统一控制器（读写 config.json）。"""
+
+    def __init__(
+        self,
+        directory: Path | str,
+        initial_config: dict | None = None,
+        *,
+        runner=None,
+        tunnel_adapter: TunnelAdapter | None = None,
+        probe_adapter: HealthProbeAdapter | None = None,
+        platform: str | None = None,
+    ):
+        self.directory = Path(directory)
         self._runner = runner
+        self._tunnel_adapter = tunnel_adapter
+        self._probe_adapter = probe_adapter
+        self._platform = platform
         self._lock = threading.RLock()
-        base = load_desktop_prefs(directory)
-        if isinstance(initial_config, dict):
-            base = sanitize_desktop_prefs({**base, **initial_config})
+        if isinstance(initial_config, Mapping):
             self._no_plugins = bool(initial_config.get("noPlugins", False))
             self._plugins = list(initial_config.get("plugins") or [])
             self._enable_power = bool(initial_config.get("enablePower", False))
+            overrides = {k: v for k, v in initial_config.items() if k not in _RUNTIME_ONLY_KEYS}
+            self._initial_overrides: dict[str, Any] | None = overrides or None
         else:
             self._no_plugins = False
             self._plugins = []
             self._enable_power = False
-        self._prefs = base
+            self._initial_overrides = None
+
+        cfg = load_config(self.directory)
         self._lifecycle = "stopped"
         self._origin = ""
         self._mcp_path = ""
-        self._active_mode = base["mode"]
-        self._active_auth = base["authMode"]
+        self._active_port: int | None = cfg.get("local_port")
+        self._active_remote_enabled = bool(cfg["remote_enabled"]) and cfg["proxy_mode"] != "none"
+        self._active_proxy_mode = cfg["proxy_mode"] if self._active_remote_enabled else "none"
+        self._active_mode = (
+            "tunnel"
+            if (self._active_remote_enabled and self._active_proxy_mode in ("cloudflare_quick", "cloudflare_named"))
+            else "serve"
+        )
+        self._active_auth = cfg["remote_auth"]
         self._error = ""
         self._stop_event: threading.Event | None = None
+        self._run_stop_event: threading.Event | None = None
         self._service = None
         self._worker: threading.Thread | None = None
         self._run_seq = 0
-        self._tunnel_proc = None
+        self._tunnel_handle: TunnelHandle | None = None
         self._tunnel_origin = ""
         self._tunnel_key = None
 
-    def status(self) -> dict:
+    @property
+    def tunnel_adapter(self) -> TunnelAdapter | None:
+        return self._tunnel_adapter
+
+    @property
+    def probe_adapter(self) -> HealthProbeAdapter | None:
+        return self._probe_adapter
+
+    @property
+    def platform(self) -> str | None:
+        return self._platform
+
+    def _effective_tunnel_adapter(self) -> TunnelAdapter:
+        return self._tunnel_adapter if self._tunnel_adapter is not None else CloudflaredTunnelAdapter()
+
+    def _stop_tunnel_handle(self, handle: TunnelHandle | None) -> None:
+        if handle is None:
+            return
+        try:
+            handle.stop()
+        except Exception:
+            logger.warning("Failed to stop tunnel handle cleanly", exc_info=True)
+
+    def status(self) -> dict[str, Any]:
         with self._lock:
+            cfg = load_config(self.directory)
+            runtime = read_json(self.directory / "runtime.json", {})
+            lifecycle = self._lifecycle
+            running = lifecycle == "running"
+            active_in_flight = lifecycle in ("starting", "running", "stopping")
+
+            if active_in_flight:
+                remote_enabled = self._active_remote_enabled
+                proxy_mode = self._active_proxy_mode
+                mode = self._active_mode
+                auth_mode = self._active_auth
+            else:
+                remote_enabled = bool(cfg["remote_enabled"]) and cfg["proxy_mode"] != "none"
+                proxy_mode = cfg["proxy_mode"] if remote_enabled else "none"
+                mode = (
+                    "tunnel"
+                    if (remote_enabled and proxy_mode in ("cloudflare_quick", "cloudflare_named"))
+                    else "serve"
+                )
+                auth_mode = cfg["remote_auth"]
+
             origin = self._origin
             mcp_path = self._mcp_path
-            lifecycle = self._lifecycle
-            if not origin and lifecycle == "running":
-                rt = read_json(self.directory / "runtime.json", {})
-                origin = rt.get("origin") or ""
-                mcp_path = rt.get("mcpPath") or "/mcp"
+            if running and remote_enabled and not origin:
+                rt_origin = runtime.get("origin") or ""
+                if rt_origin.startswith("https://"):
+                    origin = rt_origin
+                mcp_path = runtime.get("mcpPath") or ("/mcp" if (origin and auth_mode == "oauth") else "")
+            if not remote_enabled:
+                origin = ""
+                mcp_path = ""
+
+            active_port = self._active_port if active_in_flight else (cfg.get("local_port") or DEFAULT_PORT)
+            if running and runtime.get("port"):
+                active_port = runtime["port"]
+            local_url = f"http://127.0.0.1:{active_port}{LOCAL_MCP_PATH}" if active_port else ""
+
+            tunnel_running = bool(self._tunnel_handle is not None and self._tunnel_handle.is_running())
             return {
                 "lifecycle": lifecycle,
-                "mode": self._active_mode,
-                "authMode": self._active_auth,
+                "mode": mode,
+                "proxyMode": proxy_mode,
+                "remoteEnabled": bool(remote_enabled),
+                "authMode": auth_mode,
                 "origin": origin,
                 "mcpPath": mcp_path,
-                "mcpEndpoint": f"{origin}{mcp_path}" if (origin and mcp_path) else "",
+                "mcpEndpoint": f"{origin}{mcp_path}" if (remote_enabled and origin and mcp_path) else "",
+                "localPort": active_port,
+                "localChannel": {
+                    "enabled": running,
+                    "running": running,
+                    "port": active_port,
+                    "path": LOCAL_MCP_PATH,
+                    "url": local_url,
+                    "connectionId": LOCAL_CONNECTION_ID,
+                    "approvalMode": cfg["local_cli_approval"],
+                },
+                "tunnelRunning": tunnel_running,
                 "error": self._error,
-                "prefs": dict(self._prefs),
+                "config": safe_config_view(cfg),
+                "prefs": config_to_legacy_prefs(cfg, mask_tunnel_token=True),
             }
 
-    def start(self, config: dict | None = None) -> dict:
+    def start(self, config: dict | None = None) -> dict[str, Any]:
         with self._lock:
-            if config is not None:
-                self._prefs = save_desktop_prefs(self.directory, {**self._prefs, **config})
-            else:
-                self._prefs = save_desktop_prefs(self.directory, self._prefs)
             if self._worker is not None and self._worker.is_alive():
                 return {
                     **self.status(),
                     "ok": False,
                     "error": t("desktop.service_already_running", directory=self.directory),
                 }
-            prefs = dict(self._prefs)
+
+            current_cfg = load_config(self.directory)
+            patch = config
+            if patch is None and self._initial_overrides is not None:
+                patch = self._initial_overrides
+                self._initial_overrides = None
+            elif patch is not None:
+                self._initial_overrides = None
+
+            try:
+                if patch is not None:
+                    merged = normalize_service_config_patch(current_cfg, patch)
+                    cfg = save_config(self.directory, merged)
+                elif not (self.directory / "config.json").is_file() and (self.directory / "desktop_prefs.json").is_file():
+                    cfg = save_config(self.directory, current_cfg)
+                else:
+                    cfg = current_cfg
+            except ValueError as exc:
+                return {**self.status(), "ok": False, "error": str(exc)}
+
+            remote_enabled = bool(cfg["remote_enabled"]) and cfg["proxy_mode"] != "none"
+            proxy_mode = cfg["proxy_mode"] if remote_enabled else "none"
+            auth_mode = cfg["remote_auth"]
+            legacy_mode = (
+                "tunnel"
+                if (remote_enabled and proxy_mode in ("cloudflare_quick", "cloudflare_named"))
+                else "serve"
+            )
+            needs_tunnel = remote_enabled and proxy_mode in ("cloudflare_quick", "cloudflare_named")
+            deferred_stop: TunnelHandle | None = None
+            if not needs_tunnel and self._tunnel_handle is not None:
+                deferred_stop = self._tunnel_handle
+                self._tunnel_handle = None
+                self._tunnel_origin = ""
+                self._tunnel_key = None
+
             self._run_seq += 1
             seq = self._run_seq
             stop_event = threading.Event()
+            run_stop_event = threading.Event()
             self._stop_event = stop_event
+            self._run_stop_event = run_stop_event
             self._service = None
             self._lifecycle = "starting"
-            self._active_mode = prefs["mode"]
-            self._active_auth = prefs["authMode"]
+            self._active_mode = legacy_mode
+            self._active_proxy_mode = proxy_mode
+            self._active_remote_enabled = remote_enabled
+            self._active_auth = auth_mode
+            prior_active_port = self._active_port
+            self._active_port = cfg["local_port"] or DEFAULT_PORT
             self._origin = ""
             self._mcp_path = ""
             self._error = ""
 
             args = SimpleNamespace(
-                command=prefs["mode"],
-                mode=prefs["mode"],
-                auth=prefs["authMode"],
-                origin=prefs["origin"] or None,
-                tunnel_token=prefs["tunnelToken"] or None,
-                port=prefs["port"],
+                command=legacy_mode,
+                mode=legacy_mode,
+                proxy_mode=proxy_mode,
+                remote_enabled=remote_enabled,
+                local_only=not remote_enabled,
+                auth=auth_mode,
+                origin=(cfg["origin"] or None) if remote_enabled else None,
+                tunnel_token=(cfg["tunnel_token"] or None) if proxy_mode == "cloudflare_named" else None,
+                port=cfg["local_port"],
                 no_plugins=self._no_plugins,
                 plugin=list(self._plugins) if self._plugins else None,
                 enable_power=self._enable_power,
             )
 
-            def on_ready(origin, service, mcp_path="/mcp", auth_mode="oauth"):
+            def on_ready(origin, service, mcp_path="/mcp", auth_mode=auth_mode):
                 with self._lock:
                     if self._run_seq != seq or stop_event.is_set():
                         return
                     self._service = service
-                    self._origin = origin
-                    self._mcp_path = mcp_path
                     self._active_auth = auth_mode
+                    if remote_enabled:
+                        self._origin = origin or ""
+                        self._mcp_path = mcp_path or ""
+                    else:
+                        self._origin = ""
+                        self._mcp_path = ""
+                    rt = read_json(self.directory / "runtime.json", {})
+                    if rt.get("port"):
+                        self._active_port = int(rt["port"])
+                    elif isinstance(origin, str) and origin.startswith("http://127.0.0.1:"):
+                        try:
+                            parsed = urlsplit(origin)
+                            if parsed.port:
+                                self._active_port = parsed.port
+                        except ValueError:
+                            pass
+                    elif args.port is not None:
+                        self._active_port = int(args.port)
                     self._lifecycle = "running"
                     self._error = ""
 
             def worker():
                 run_fn = self._runner
-                use_managed_tunnel = run_fn is None and prefs["mode"] == "tunnel"
+                use_managed_tunnel = needs_tunnel and (self._tunnel_adapter is not None or run_fn is None)
                 if run_fn is None:
                     from .cli import run as run_fn
-                created_tunnel_proc = None
+                created_tunnel_handle: TunnelHandle | None = None
+                active_handle: TunnelHandle | None = None
+                run_finished = threading.Event()
+                tunnel_exit_code: list[int | None] = [None]
                 try:
                     external_tunnel = None
                     if use_managed_tunnel:
-                        from .cli import (
-                            start_named_tunnel_process,
-                            start_quick_tunnel_process,
-                            stop_tunnel_process,
+                        resolved_port = port_number(cfg["local_port"])
+                        if (
+                            self._runner is None
+                            and cfg["local_port"] is None
+                            and not os.environ.get("GEMINI_CONNECT_PORT")
+                        ):
+                            prior_port: int | None = None
+                            with self._lock:
+                                if (
+                                    self._tunnel_handle is not None
+                                    and self._tunnel_handle.is_running()
+                                    and self._tunnel_key is not None
+                                    and self._tunnel_key[0] == proxy_mode
+                                    and prior_active_port
+                                ):
+                                    prior_port = int(prior_active_port)
+                            # A kept tunnel still points at the originally negotiated
+                            # fallback port; reuse it instead of probing a new one.
+                            resolved_port = (
+                                prior_port if prior_port is not None else _probe_available_port(resolved_port)
+                            )
+                        args.port = resolved_port
+                        with self._lock:
+                            if self._run_seq == seq:
+                                self._active_port = resolved_port
+                        token_val = (
+                            (cfg["tunnel_token"] or os.environ.get("GEMINI_CONNECT_TUNNEL_TOKEN") or "")
+                            if proxy_mode == "cloudflare_named"
+                            else ""
                         )
-                        from .settings import port_number
-
-                        resolved_port = port_number(prefs["port"])
-                        if prefs["port"] is None and not os.environ.get("GEMINI_CONNECT_PORT"):
-                            import socket
-
-                            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                                opt = socket.SO_EXCLUSIVEADDRUSE if os.name == "nt" else socket.SO_REUSEADDR
-                                probe.setsockopt(socket.SOL_SOCKET, opt, 1)
-                                try:
-                                    probe.bind(("127.0.0.1", resolved_port))
-                                except OSError as exc:
-                                    if getattr(exc, "winerror", None) in (10013, 10048) or getattr(exc, "errno", None) == 98:
-                                        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as eph:
-                                            eph.setsockopt(socket.SOL_SOCKET, opt, 1)
-                                            eph.bind(("127.0.0.1", 0))
-                                            resolved_port = eph.getsockname()[1]
-                                        args.port = resolved_port
-                                    else:
-                                        raise
-                        token_val = prefs["tunnelToken"] or os.environ.get("GEMINI_CONNECT_TUNNEL_TOKEN") or ""
-                        origin_val = prefs["origin"] or os.environ.get("GEMINI_CONNECT_ORIGIN") or ""
-                        tkey = (resolved_port, token_val, origin_val if token_val else "")
+                        origin_val = (
+                            (cfg["origin"] or os.environ.get("GEMINI_CONNECT_ORIGIN") or "")
+                            if proxy_mode == "cloudflare_named"
+                            else ""
+                        )
+                        tkey = (proxy_mode, resolved_port, token_val, origin_val)
+                        prior_handle: TunnelHandle | None = None
                         with self._lock:
                             reusable = (
-                                self._tunnel_proc is not None
-                                and self._tunnel_proc.poll() is None
+                                self._tunnel_handle is not None
+                                and self._tunnel_handle.is_running()
                                 and self._tunnel_key == tkey
-                                and self._tunnel_origin
+                                and bool(self._tunnel_origin)
                             )
                             if reusable:
-                                external_tunnel = (self._tunnel_origin, self._tunnel_proc)
+                                active_handle = self._tunnel_handle
                             else:
-                                old_proc = self._tunnel_proc
-                                self._tunnel_proc = None
+                                prior_handle = self._tunnel_handle
+                                self._tunnel_handle = None
                                 self._tunnel_origin = ""
                                 self._tunnel_key = None
-                                stop_tunnel_process(old_proc)
-                        if external_tunnel is None:
-                            if token_val:
-                                t_origin, t_proc = start_named_tunnel_process(
-                                    token_val, origin_val, resolved_port, directory=self.directory
+                        if prior_handle is not None:
+                            self._stop_tunnel_handle(prior_handle)
+                        if active_handle is None:
+                            adapter = self._effective_tunnel_adapter()
+                            if proxy_mode == "cloudflare_named":
+                                handle = adapter.start_named_tunnel(
+                                    token_val,
+                                    origin_val,
+                                    resolved_port,
+                                    stop_event=stop_event,
+                                    platform=self._platform,
+                                    directory=self.directory,
                                 )
                             else:
-                                t_origin, t_proc = start_quick_tunnel_process(
-                                    resolved_port, stop_event=stop_event, directory=self.directory
+                                handle = adapter.start_quick_tunnel(
+                                    resolved_port,
+                                    stop_event=stop_event,
+                                    platform=self._platform,
+                                    directory=self.directory,
                                 )
-                            created_tunnel_proc = t_proc
+                            created_tunnel_handle = handle
                             with self._lock:
                                 if not stop_event.is_set():
-                                    self._tunnel_proc = t_proc
-                                    self._tunnel_origin = t_origin
+                                    self._tunnel_handle = handle
+                                    self._tunnel_origin = handle.origin
                                     self._tunnel_key = tkey
-                                    external_tunnel = (t_origin, t_proc)
-                            if external_tunnel is None:
-                                stop_tunnel_process(t_proc)
-                                created_tunnel_proc = None
+                                    active_handle = handle
+                            if active_handle is None:
+                                self._stop_tunnel_handle(handle)
+                                created_tunnel_handle = None
                                 raise InterruptedError(t("desktop.tunnel_cancelled", directory=self.directory))
-                    if external_tunnel is not None:
-                        run_fn(
-                            self.directory,
-                            args,
-                            mode=prefs["mode"],
-                            on_ready=on_ready,
-                            stop_event=stop_event,
-                            external_tunnel=external_tunnel,
+                        args.origin = active_handle.origin
+                        tunnel_obj = (
+                            active_handle.process
+                            if isinstance(active_handle, ProcessTunnelHandle)
+                            else active_handle
                         )
-                    else:
-                        run_fn(
-                            self.directory,
-                            args,
-                            mode=prefs["mode"],
-                            on_ready=on_ready,
-                            stop_event=stop_event,
-                        )
-                except BaseException as exc:
-                    if created_tunnel_proc is not None:
-                        from .cli import stop_tunnel_process
+                        external_tunnel = (active_handle.origin, tunnel_obj)
 
+                        def watch_tunnel(monitored: TunnelHandle) -> None:
+                            while not stop_event.is_set() and not run_finished.is_set():
+                                if not monitored.is_running():
+                                    if stop_event.is_set() or run_finished.is_set():
+                                        return
+                                    code = monitored.returncode
+                                    tunnel_exit_code[0] = code if code is not None else -1
+                                    with self._lock:
+                                        if self._tunnel_handle is monitored:
+                                            self._tunnel_handle = None
+                                            self._tunnel_origin = ""
+                                            self._tunnel_key = None
+                                        svc = self._service
+                                    if svc is not None:
+                                        svc.should_exit = True
+                                    run_stop_event.set()
+                                    return
+                                run_finished.wait(0.05)
+
+                        threading.Thread(target=watch_tunnel, args=(active_handle,), daemon=True).start()
+
+                    call_kwargs: dict[str, Any] = {
+                        "mode": legacy_mode,
+                        "on_ready": on_ready,
+                        "stop_event": run_stop_event,
+                    }
+                    if external_tunnel is not None and _runner_accepts_external_tunnel(run_fn):
+                        call_kwargs["external_tunnel"] = external_tunnel
+                    run_fn(self.directory, args, **call_kwargs)
+                except BaseException as exc:
+                    if created_tunnel_handle is not None:
                         with self._lock:
-                            if self._tunnel_proc is created_tunnel_proc:
-                                self._tunnel_proc = None
+                            if self._tunnel_handle is created_tunnel_handle:
+                                self._tunnel_handle = None
                                 self._tunnel_origin = ""
                                 self._tunnel_key = None
-                        stop_tunnel_process(created_tunnel_proc)
+                        self._stop_tunnel_handle(created_tunnel_handle)
                     if not isinstance(exc, KeyboardInterrupt):
                         log_startup_failure(self.directory, exc)
                     with self._lock:
@@ -491,38 +868,62 @@ class ServiceController:
                             self._mcp_path = ""
                             self._service = None
                             return
+                finally:
+                    run_finished.set()
                 with self._lock:
                     if self._run_seq == seq:
-                        if self._lifecycle != "error":
+                        if tunnel_exit_code[0] is not None and not stop_event.is_set():
+                            self._error = t(
+                                "desktop.tunnel_exited",
+                                directory=self.directory,
+                                code=tunnel_exit_code[0],
+                            )
+                            self._lifecycle = "error"
+                        elif self._lifecycle != "error":
                             self._lifecycle = "stopped"
                         self._origin = ""
                         self._mcp_path = ""
                         self._service = None
 
             self._worker = threading.Thread(target=worker, daemon=True)
-            self._worker.start()
-            return {"ok": True, **self.status()}
+            start_error: BaseException | None = None
+            try:
+                self._worker.start()
+                response = {"ok": True, **self.status()}
+            except BaseException as exc:  # noqa: BLE001 - cleanup must survive any failure
+                # Defer re-raising until the detached tunnel is stopped outside the lock,
+                # otherwise a status()/Thread.start() failure leaks the old tunnel process.
+                start_error = exc
+        # Tunnel teardown can block for seconds (process kill/reap); never do it
+        # while holding the controller lock, or status/stop calls stall behind it.
+        if deferred_stop is not None:
+            self._stop_tunnel_handle(deferred_stop)
+        if start_error is not None:
+            raise start_error
+        return response
 
-    def _stop_worker(self, *, keep_tunnel: bool = False) -> dict:
+    def _stop_worker(self, *, keep_tunnel: bool = False) -> dict[str, Any]:
         with self._lock:
             worker = self._worker
             stop_event = self._stop_event
+            run_stop_event = self._run_stop_event
             svc = self._service
             if worker is not None and worker.is_alive():
                 self._lifecycle = "stopping"
                 if stop_event is not None:
                     stop_event.set()
+                if run_stop_event is not None:
+                    run_stop_event.set()
                 if svc is not None:
                     svc.should_exit = True
         if worker is not None and worker.is_alive():
             worker.join(timeout=8)
         still_alive = worker is not None and worker.is_alive()
+        handoff_handle: TunnelHandle | None = None
         with self._lock:
-            if not keep_tunnel and self._tunnel_proc is not None:
-                from .cli import stop_tunnel_process
-
-                stop_tunnel_process(self._tunnel_proc)
-                self._tunnel_proc = None
+            if not keep_tunnel and self._tunnel_handle is not None:
+                handoff_handle = self._tunnel_handle
+                self._tunnel_handle = None
                 self._tunnel_origin = ""
                 self._tunnel_key = None
             if not still_alive:
@@ -532,6 +933,8 @@ class ServiceController:
                 self._service = None
                 if not keep_tunnel:
                     self._error = ""
+        if handoff_handle is not None:
+            self._stop_tunnel_handle(handoff_handle)
         if still_alive:
             return {
                 **self.status(),
@@ -540,29 +943,81 @@ class ServiceController:
             }
         return {"ok": True, **self.status()}
 
-    def stop(self) -> dict:
+    def stop(self) -> dict[str, Any]:
         return self._stop_worker(keep_tunnel=False)
 
-    def restart(self, config: dict | None = None) -> dict:
+    def restart(self, config: dict | None = None) -> dict[str, Any]:
         with self._lock:
-            next_prefs = sanitize_desktop_prefs({**self._prefs, **(config or {})})
-            keep = next_prefs["mode"] == "tunnel" and self._tunnel_proc is not None and self._tunnel_proc.poll() is None
+            current_cfg = load_config(self.directory)
+            try:
+                next_cfg = (
+                    validate_config(normalize_service_config_patch(current_cfg, config), strict=True)
+                    if config is not None
+                    else current_cfg
+                )
+            except ValueError as exc:
+                return {**self.status(), "ok": False, "error": str(exc)}
+            next_remote = bool(next_cfg["remote_enabled"]) and next_cfg["proxy_mode"] != "none"
+            next_proxy = next_cfg["proxy_mode"] if next_remote else "none"
+            next_port = port_number(next_cfg["local_port"])
+            if (
+                next_proxy in ("cloudflare_quick", "cloudflare_named")
+                and next_cfg["local_port"] is None
+                and self._tunnel_handle is not None
+                and self._tunnel_handle.is_running()
+                and self._active_port
+            ):
+                # Under port fallback the live tunnel is bound to _active_port, not
+                # the configured/default port; match that key so it can be kept.
+                next_port = int(self._active_port)
+            next_token = next_cfg["tunnel_token"] if next_proxy == "cloudflare_named" else ""
+            next_origin = next_cfg["origin"] if next_proxy == "cloudflare_named" else ""
+            next_tkey = (next_proxy, next_port, next_token, next_origin)
+            keep = (
+                next_proxy in ("cloudflare_quick", "cloudflare_named")
+                and self._tunnel_handle is not None
+                and self._tunnel_handle.is_running()
+                and self._tunnel_key == next_tkey
+            )
         stopped = self._stop_worker(keep_tunnel=keep)
         if not stopped.get("ok"):
             return stopped
         return self.start(config)
 
-    def rotate_secret(self) -> dict:
-        ensure_secret_url_token(self.directory, rotate=True)
+    def rotate_secret(self, *, custom_token: str | None = None) -> dict[str, Any]:
+        try:
+            token = ensure_secret_url_token(
+                self.directory,
+                rotate=(custom_token is None),
+                custom_token=custom_token,
+            )
+        except ValueError as exc:
+            return {**self.status(), "ok": False, "error": str(exc)}
         with self._lock:
             should_restart = (
                 self._worker is not None
                 and self._worker.is_alive()
+                and self._active_remote_enabled
                 and self._active_auth == "secret-url"
             )
         if should_restart:
-            return self.restart()
-        return {"ok": True, **self.status()}
+            res = self.restart()
+            return {
+                **res,
+                "connectionId": REMOTE_SECRET_CONNECTION_ID,
+                "mcpPath": f"/mcp/{token}",
+                "restarted": bool(res.get("ok")),
+            }
+        return {
+            "ok": True,
+            **self.status(),
+            "connectionId": REMOTE_SECRET_CONNECTION_ID,
+            "mcpPath": f"/mcp/{token}",
+            "restarted": False,
+        }
+
+
+ServiceController = DesktopServiceController
 
 
 class DesktopBridgeApi:
@@ -573,13 +1028,29 @@ class DesktopBridgeApi:
         directory: Path | None = None,
         *,
         managed_state: dict | None = None,
-        controller: ServiceController | None = None,
+        controller: DesktopServiceController | None = None,
         skill_dir: Path | None = None,
+        cli_settings_path: Path | str | None = None,
+        autostart_platform: str | None = None,
+        autostart_launch_agents_dir: Path | str | None = None,
+        autostart_runner=None,
+        autostart_executable=None,
+        tunnel_adapter: TunnelAdapter | None = None,
+        probe_adapter: HealthProbeAdapter | None = None,
+        platform: str | None = None,
     ):
         self._directory = directory
         self._managed_state = managed_state if managed_state is not None else {}
         self._controller = controller
         self._skill_dir = skill_dir if skill_dir is not None else resolve_skill_dir()
+        self._cli_settings_path = cli_settings_path
+        self._autostart_platform = autostart_platform
+        self._autostart_launch_agents_dir = autostart_launch_agents_dir
+        self._autostart_runner = autostart_runner
+        self._autostart_executable = autostart_executable
+        self._tunnel_adapter = tunnel_adapter
+        self._probe_adapter = probe_adapter
+        self._platform = platform
         self._window = None
         self._user_pinned = False
 
@@ -594,6 +1065,129 @@ class DesktopBridgeApi:
     def user_pinned(self) -> bool:
         return self._user_pinned
 
+    def _effective_tunnel_adapter(self) -> TunnelAdapter | None:
+        if self._tunnel_adapter is not None:
+            return self._tunnel_adapter
+        if self._controller is not None:
+            return self._controller.tunnel_adapter
+        return None
+
+    def _effective_probe_adapter(self) -> HealthProbeAdapter | None:
+        if self._probe_adapter is not None:
+            return self._probe_adapter
+        if self._controller is not None:
+            return self._controller.probe_adapter
+        return None
+
+    def _effective_platform(self) -> str | None:
+        if self._platform is not None:
+            return self._platform
+        if self._controller is not None:
+            return self._controller.platform
+        return None
+
+    def _running_active_port(self) -> int | None:
+        """Return the live port (including ephemeral fallback) while the service runs."""
+        if self._controller is None:
+            return None
+        try:
+            status = self._controller.status()
+        except Exception:
+            return None
+        if status.get("lifecycle") not in ("running", "starting"):
+            return None
+        port = status.get("localPort")
+        if port is None:
+            return None
+        try:
+            return int(port)
+        except (TypeError, ValueError):
+            return None
+
+    def _safe_cli_status(self, *, port: int | None = None, server_name: str = cli_integration.DEFAULT_SERVER_NAME) -> dict[str, Any]:
+        try:
+            return cli_integration.gemini_cli_status(
+                self.directory,
+                settings_path=self._cli_settings_path,
+                port=port,
+                server_name=server_name,
+            )
+        except (ValueError, OSError) as exc:
+            return {
+                "server_name": server_name,
+                "configured": False,
+                "in_sync": False,
+                "status": "error",
+                "error": str(exc),
+                "reasons": ["invalid_settings"],
+            }
+
+    def _safe_autostart_status(self, *, port: int | None = None) -> dict[str, Any]:
+        try:
+            return autostart_mod.autostart_status(
+                self.directory,
+                platform=self._autostart_platform,
+                launch_agents_dir=self._autostart_launch_agents_dir,
+                executable=self._autostart_executable,
+                port=port,
+                runner=self._autostart_runner,
+            )
+        except (ValueError, OSError) as exc:
+            return {
+                "supported": False,
+                "installed": False,
+                "loaded": False,
+                "in_sync": False,
+                "status": "error",
+                "error": str(exc),
+            }
+
+    def _safe_cloudflared_status(self) -> dict[str, Any]:
+        try:
+            return proxy_wizard.check_cloudflared(
+                tunnel_adapter=self._effective_tunnel_adapter(),
+                platform=self._effective_platform(),
+                directory=self.directory,
+            )
+        except Exception as exc:
+            return {
+                "installed": False,
+                "executable": None,
+                "version": None,
+                "platform": self._effective_platform() or sys.platform,
+                "installHint": "",
+                "error": str(exc),
+            }
+
+    def _resolve_oauth_pairing_state(self) -> tuple[bool, str]:
+        """Return (oauth_pairing_allowed, active_origin) from controller, runtime, or config."""
+        directory = self.directory
+        runtime = read_json(directory / "runtime.json", {})
+        cfg = load_config(directory)
+
+        if self._controller is not None:
+            st = self._controller.status()
+            if st["lifecycle"] == "running":
+                allowed = bool(st["remoteEnabled"]) and st["authMode"] == "oauth"
+                origin = st["origin"] or runtime.get("origin") or ""
+                return allowed, origin
+
+        if runtime and runtime.get("origin"):
+            rt_origin = str(runtime["origin"])
+            remote_enabled = runtime.get("remoteEnabled")
+            if remote_enabled is None:
+                remote_enabled = bool(runtime.get("mcpPath", "/mcp")) and rt_origin.startswith("https://")
+            if "authMode" in runtime:
+                auth_mode = runtime["authMode"]
+            elif remote_enabled and runtime.get("mcpPath", "/mcp") == "/mcp":
+                auth_mode = "oauth"
+            else:
+                auth_mode = cfg["remote_auth"]
+            return bool(remote_enabled) and auth_mode == "oauth", rt_origin
+
+        remote_enabled = bool(cfg["remote_enabled"]) and cfg["proxy_mode"] != "none"
+        return remote_enabled and cfg["remote_auth"] == "oauth", ""
+
     def dispatch(self, request: dict) -> dict:
         """与浏览器 Native Messaging 完全一致的控制面分发（显式传递状态目录，无全局 env 竞态）。"""
         return native_host.dispatch(request, directory=self._directory)
@@ -601,44 +1195,134 @@ class DesktopBridgeApi:
     def get_desktop_info(self) -> dict:
         directory = self.directory
         runtime = read_json(directory / "runtime.json", {})
+        cfg = load_config(directory)
+        web_file_cards = (
+            cfg["web_file_cards"]
+            if (directory / "config.json").is_file()
+            else (runtime.get("webFileCards") or cfg["web_file_cards"])
+        )
+        has_secret_token = bool(read_secret_url_token(directory))
+        has_tunnel_token = bool(cfg.get("tunnel_token"))
+
         if self._controller is not None:
             st = self._controller.status()
-            origin = st["origin"] or runtime.get("origin") or ""
-            mcp_path = st["mcpPath"] or runtime.get("mcpPath") or ("/mcp" if origin else "")
-            auth_mode = runtime.get("authMode") or st["authMode"]
-            return {
-                "origin": origin,
-                "mcpPath": mcp_path,
-                "mcpEndpoint": f"{origin}{mcp_path}" if (origin and mcp_path) else "",
-                "authMode": auth_mode,
-                "mode": st["mode"],
-                "lifecycle": st["lifecycle"],
-                "prefs": st["prefs"],
-                "canControlService": True,
-                "pendingLinks": count_pending_links(directory) if auth_mode == "oauth" else 0,
-                "alwaysOnTop": self._user_pinned,
-                "skillDir": str(self._skill_dir) if self._skill_dir else "",
-                "startupError": st["error"],
-                "managedService": True,
-            }
-        origin = runtime.get("origin") or self._managed_state.get("origin") or ""
-        mcp_path = runtime.get("mcpPath") or ("/mcp" if origin else "")
-        auth_mode = runtime.get("authMode") or "oauth"
-        prefs = load_desktop_prefs(directory)
+            lifecycle = st["lifecycle"]
+            running = lifecycle == "running"
+            remote_enabled = bool(st["remoteEnabled"])
+            proxy_mode = st["proxyMode"]
+            auth_mode = st["authMode"]
+            origin = st["origin"] if remote_enabled else ""
+            mcp_path = st["mcpPath"] if remote_enabled else ""
+            mcp_endpoint = st["mcpEndpoint"] if remote_enabled else ""
+            local_channel = dict(st["localChannel"])
+            active_port = st["localPort"]
+            tunnel_running = bool(st["tunnelRunning"])
+            mode = st["mode"]
+            prefs = st["prefs"]
+            startup_error = st["error"]
+            can_control = True
+            managed_service = True
+        else:
+            rt_origin = runtime.get("origin") or self._managed_state.get("origin") or ""
+            has_runtime = bool(runtime.get("port") or rt_origin)
+            lifecycle = "running" if has_runtime else "stopped"
+            running = has_runtime
+            remote_enabled = runtime.get("remoteEnabled")
+            if remote_enabled is None:
+                if rt_origin:
+                    remote_enabled = bool(runtime.get("mcpPath", "/mcp")) and rt_origin.startswith("https://")
+                else:
+                    remote_enabled = bool(cfg["remote_enabled"]) and cfg["proxy_mode"] != "none"
+            remote_enabled = bool(remote_enabled)
+            if "authMode" in runtime:
+                auth_mode = runtime["authMode"]
+            elif rt_origin and remote_enabled and runtime.get("mcpPath", "/mcp") == "/mcp":
+                auth_mode = "oauth"
+            else:
+                auth_mode = cfg["remote_auth"]
+            if not remote_enabled:
+                origin = ""
+                mcp_path = ""
+            else:
+                origin = rt_origin if rt_origin.startswith("https://") else (cfg["origin"] or rt_origin)
+                if "mcpPath" in runtime:
+                    mcp_path = runtime["mcpPath"]
+                else:
+                    # `/mcp` is only valid for OAuth; a stopped controller-less
+                    # secret-url deployment must not advertise an invalid path.
+                    mcp_path = "/mcp" if (origin and auth_mode == "oauth") else ""
+            mcp_endpoint = f"{origin}{mcp_path}" if (remote_enabled and origin and mcp_path) else ""
+            proxy_mode = cfg["proxy_mode"]
+            active_port = runtime.get("port") or cfg.get("local_port") or DEFAULT_PORT
+            raw_local = runtime.get("localChannel")
+            if isinstance(raw_local, dict):
+                local_channel = {
+                    "enabled": bool(raw_local.get("enabled", True)),
+                    "running": running,
+                    "port": runtime.get("port") or active_port,
+                    "path": raw_local.get("path") or LOCAL_MCP_PATH,
+                    "url": raw_local.get("url")
+                    or (f"http://127.0.0.1:{runtime['port']}{LOCAL_MCP_PATH}" if runtime.get("port") else ""),
+                    "connectionId": raw_local.get("connectionId") or LOCAL_CONNECTION_ID,
+                    "approvalMode": cfg["local_cli_approval"],
+                }
+            else:
+                local_channel = {
+                    "enabled": bool(runtime.get("port")),
+                    "running": running,
+                    "port": runtime.get("port") or active_port,
+                    "path": LOCAL_MCP_PATH,
+                    "url": f"http://127.0.0.1:{runtime['port']}{LOCAL_MCP_PATH}" if runtime.get("port") else "",
+                    "connectionId": LOCAL_CONNECTION_ID,
+                    "approvalMode": cfg["local_cli_approval"],
+                }
+            tunnel_running = False
+            prefs = config_to_legacy_prefs(cfg, mask_tunnel_token=True)
+            mode = prefs["mode"]
+            startup_error = self._managed_state.get("error") or ""
+            can_control = False
+            managed_service = bool(self._managed_state.get("managed", False))
+
+        oauth_allowed = bool(remote_enabled and auth_mode == "oauth")
+        remote_running = bool(running and remote_enabled)
+        remote_channel = {
+            "enabled": remote_enabled,
+            "running": remote_running,
+            "proxyMode": proxy_mode,
+            "origin": origin,
+            "authMode": auth_mode,
+            "connectionId": REMOTE_SECRET_CONNECTION_ID if (remote_enabled and auth_mode == "secret-url") else "",
+            "mcpPath": mcp_path,
+            "mcpEndpoint": mcp_endpoint,
+            "hasTunnelToken": has_tunnel_token,
+            "hasSecretToken": has_secret_token,
+            "tunnelRunning": tunnel_running,
+            "oauthPairingAllowed": oauth_allowed,
+        }
         return {
             "origin": origin,
             "mcpPath": mcp_path,
-            "mcpEndpoint": f"{origin}{mcp_path}" if (origin and mcp_path) else "",
+            "mcpEndpoint": mcp_endpoint,
+            "remoteEnabled": remote_enabled,
+            "proxyMode": proxy_mode,
             "authMode": auth_mode,
-            "mode": prefs["mode"],
-            "lifecycle": "running" if origin else "stopped",
+            "localChannel": local_channel,
+            "remoteChannel": remote_channel,
+            "webFileCards": web_file_cards,
+            "config": safe_config_view(cfg),
+            "mode": mode,
+            "lifecycle": lifecycle,
             "prefs": prefs,
-            "canControlService": False,
-            "pendingLinks": count_pending_links(directory) if auth_mode == "oauth" else 0,
+            "canControlService": can_control,
+            "pendingLinks": count_pending_links(directory) if oauth_allowed else 0,
             "alwaysOnTop": self._user_pinned,
             "skillDir": str(self._skill_dir) if self._skill_dir else "",
-            "startupError": self._managed_state.get("error") or "",
-            "managedService": bool(self._managed_state.get("managed", False)),
+            "startupError": startup_error,
+            "managedService": managed_service,
+            "cliIntegration": self._safe_cli_status(port=active_port if running else None),
+            "autostart": self._safe_autostart_status(port=None),
+            "cloudflared": self._safe_cloudflared_status(),
+            "permissionPresets": permission_presets_metadata(directory=directory),
         }
 
     def start_service(self, config: dict | None = None) -> dict:
@@ -656,23 +1340,409 @@ class DesktopBridgeApi:
             return {"ok": False, "error": t("desktop.standalone_mode", directory=self.directory)}
         return self._controller.restart(config)
 
-    def rotate_secret_url(self) -> dict:
+    def set_local_cli_approval(self, mode: str) -> dict:
+        if mode not in LOCAL_CLI_APPROVAL_MODES:
+            return {"ok": False, "error": f"local_cli_approval must be one of {LOCAL_CLI_APPROVAL_MODES}."}
+        try:
+            saved = save_config(self.directory, {"local_cli_approval": mode})
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {
+            "ok": True,
+            "localCliApproval": saved["local_cli_approval"],
+            "config": safe_config_view(saved),
+        }
+
+    def set_web_file_cards(self, mode: str) -> dict:
+        if mode not in WEB_FILE_CARDS_MODES:
+            return {"ok": False, "error": f"web_file_cards must be one of {WEB_FILE_CARDS_MODES}."}
+        try:
+            saved = save_config(self.directory, {"web_file_cards": mode})
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {
+            "ok": True,
+            "webFileCards": saved["web_file_cards"],
+            "config": safe_config_view(saved),
+        }
+
+    def rotate_remote_secret(self, custom_token: str | None = None) -> dict:
         directory = self.directory
         if self._controller is not None:
-            res = self._controller.rotate_secret()
-            return {"ok": True, "message": t("desktop.secret_rotated", directory=directory), **res}
-        ensure_secret_url_token(directory, rotate=True)
-        return {"ok": True, "message": t("desktop.secret_rotated_after_restart", directory=directory)}
+            res = self._controller.rotate_secret(custom_token=custom_token)
+            if not res.get("ok"):
+                return res
+            msg_key = "desktop.secret_rotated" if res.get("restarted") else "desktop.secret_rotated_after_restart"
+            return {"message": t(msg_key, directory=directory), **res}
+        try:
+            token = ensure_secret_url_token(
+                directory,
+                rotate=(custom_token is None),
+                custom_token=custom_token,
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        cfg = load_config(directory)
+        origin = cfg.get("origin") or ""
+        return {
+            "ok": True,
+            "connectionId": REMOTE_SECRET_CONNECTION_ID,
+            "mcpPath": f"/mcp/{token}",
+            "mcpEndpoint": f"{origin}/mcp/{token}" if origin else "",
+            "restarted": False,
+            "message": t("desktop.secret_rotated_after_restart", directory=directory),
+        }
+
+    def rotate_secret_url(self, custom_token: str | None = None) -> dict:
+        """Backwards-compatible alias for rotate_remote_secret."""
+        return self.rotate_remote_secret(custom_token=custom_token)
+
+    def get_cli_integration_status(
+        self,
+        *,
+        port: int | None = None,
+        server_name: str = cli_integration.DEFAULT_SERVER_NAME,
+    ) -> dict:
+        try:
+            effective_port = port if port is not None else self._running_active_port()
+            result = cli_integration.gemini_cli_status(
+                self.directory,
+                settings_path=self._cli_settings_path,
+                port=effective_port,
+                server_name=server_name,
+            )
+            return {"ok": True, **result}
+        except (ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def install_cli_integration(
+        self,
+        *,
+        port: int | None = None,
+        server_name: str = cli_integration.DEFAULT_SERVER_NAME,
+        rotate_token: bool = False,
+    ) -> dict:
+        try:
+            effective_port = port if port is not None else self._running_active_port()
+            result = cli_integration.install_gemini_cli(
+                self.directory,
+                settings_path=self._cli_settings_path,
+                port=effective_port,
+                server_name=server_name,
+                rotate_token=rotate_token,
+            )
+        except (ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc)}
+        restarted = False
+        if rotate_token and self._controller is not None:
+            st = self._controller.status()
+            if st["lifecycle"] in ("running", "starting"):
+                restart_res = self._controller.restart()
+                restarted = bool(restart_res.get("ok"))
+        return {"ok": True, "restarted": restarted, **result}
+
+    def uninstall_cli_integration(self, *, server_name: str = cli_integration.DEFAULT_SERVER_NAME) -> dict:
+        try:
+            result = cli_integration.uninstall_gemini_cli(
+                self.directory,
+                settings_path=self._cli_settings_path,
+                server_name=server_name,
+            )
+            return {"ok": True, **result}
+        except (ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def get_autostart_status(self, *, port: int | None = None) -> dict:
+        try:
+            result = autostart_mod.autostart_status(
+                self.directory,
+                platform=self._autostart_platform,
+                launch_agents_dir=self._autostart_launch_agents_dir,
+                executable=self._autostart_executable,
+                port=port,
+                runner=self._autostart_runner,
+            )
+            return {"ok": True, **result}
+        except (ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def install_autostart(self, *, port: int | None = None) -> dict:
+        try:
+            result = autostart_mod.install_autostart(
+                self.directory,
+                platform=self._autostart_platform,
+                launch_agents_dir=self._autostart_launch_agents_dir,
+                executable=self._autostart_executable,
+                port=port,
+                runner=self._autostart_runner,
+            )
+        except (ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc)}
+        if not result.get("supported", False):
+            return {"ok": False, "error": result.get("message", ""), **result}
+        return {"ok": True, **result}
+
+    def uninstall_autostart(self) -> dict:
+        try:
+            result = autostart_mod.uninstall_autostart(
+                self.directory,
+                platform=self._autostart_platform,
+                launch_agents_dir=self._autostart_launch_agents_dir,
+                executable=self._autostart_executable,
+                runner=self._autostart_runner,
+            )
+        except (ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc)}
+        if not result.get("supported", False):
+            return {"ok": False, "error": result.get("message", ""), **result}
+        return {"ok": True, **result}
+
+    def get_proxy_wizard_state(self) -> dict:
+        state = proxy_wizard.get_wizard_state(
+            self.directory,
+            tunnel_adapter=self._effective_tunnel_adapter(),
+            platform=self._effective_platform(),
+        )
+        # get_wizard_state already returns a sanitized config view plus a
+        # top-level hasTunnelToken flag; re-deriving from the masked config would
+        # always report False.
+        return {"ok": True, **state}
+
+    def render_proxy_template(self, kind: str, origin: str, local_port: int | None = None) -> dict:
+        try:
+            cfg = load_config(self.directory)
+            resolved_port = port_number(
+                local_port if local_port is not None else (cfg.get("local_port") or DEFAULT_PORT)
+            )
+            rendered = proxy_wizard.render_reverse_proxy_template(kind, origin, local_port=resolved_port)
+            normalized_kind = (kind or "").strip().lower()
+            return {
+                "ok": True,
+                "kind": normalized_kind,
+                "origin": origin.strip().rstrip("/"),
+                "localPort": resolved_port,
+                "template": rendered,
+            }
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def check_cloudflared(self) -> dict:
+        status = self._safe_cloudflared_status()
+        if "error" in status:
+            return {"ok": False, **status}
+        return {"ok": True, **status}
+
+    def probe_proxy_origin(self, origin: str, timeout: float = 8.0) -> dict:
+        try:
+            return proxy_wizard.probe_public_origin(
+                origin,
+                probe_adapter=self._effective_probe_adapter(),
+                timeout=timeout,
+                directory=self.directory,
+            )
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "status": "invalid_origin",
+                "url": "",
+                "httpStatus": None,
+                "detail": str(exc),
+                "hint": str(exc),
+                "error": str(exc),
+            }
+
+    def save_proxy_wizard(self, payload: dict) -> dict:
+        if not isinstance(payload, Mapping):
+            return {"ok": False, "error": "Wizard payload must be an object."}
+        existing_cfg = load_config(self.directory)
+        proxy_mode = payload.get("proxyMode", payload.get("proxy_mode", existing_cfg["proxy_mode"]))
+        origin = payload.get("origin")
+        if origin is None:
+            origin = existing_cfg["origin"] if proxy_mode in ("cloudflare_named", "self_hosted") else ""
+        tunnel_token = payload.get("tunnelToken", payload.get("tunnel_token"))
+        if tunnel_token is None or (isinstance(tunnel_token, str) and not tunnel_token.strip()):
+            tunnel_token = existing_cfg["tunnel_token"] if proxy_mode == "cloudflare_named" else ""
+        remote_auth = payload.get("remoteAuth", payload.get("remote_auth", "secret-url"))
+        secret_token = payload.get("secretToken", payload.get("secret_token"))
+        if isinstance(secret_token, str) and not secret_token.strip():
+            secret_token = None
+        rotate_secret = bool(payload.get("rotateSecret", payload.get("rotate_secret", False)))
+        has_local_port = "localPort" in payload or "local_port" in payload
+        local_port = payload.get("localPort", payload.get("local_port")) if has_local_port else None
+        template_kind = payload.get("templateKind", payload.get("template_kind"))
+        probe = bool(payload.get("probe", False))
+        start_tunnel = bool(payload.get("startTunnel", payload.get("start_tunnel", False)))
+        restart_if_running = bool(payload.get("restartIfRunning", payload.get("restart_if_running", True)))
+
+        apply_kwargs = {
+            "proxy_mode": proxy_mode,
+            "origin": str(origin or ""),
+            "tunnel_token": str(tunnel_token or ""),
+            "remote_auth": str(remote_auth or "secret-url"),
+            "secret_token": secret_token,
+            "rotate_secret": rotate_secret,
+            "template_kind": template_kind,
+            "probe": probe,
+            "start_tunnel": start_tunnel,
+            "probe_adapter": self._effective_probe_adapter(),
+            "tunnel_adapter": self._effective_tunnel_adapter(),
+            "platform": self._effective_platform(),
+        }
+        # Sentinel distinction: absent means "leave saved value untouched";
+        # explicit null/empty means "clear local_port".
+        if has_local_port:
+            apply_kwargs["local_port"] = local_port
+
+        try:
+            result = proxy_wizard.apply_wizard_config(self.directory, **apply_kwargs)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        restarted = False
+        if restart_if_running and self._controller is not None:
+            st = self._controller.status()
+            if st["lifecycle"] in ("running", "starting"):
+                restart_res = self._controller.restart()
+                restarted = bool(restart_res.get("ok"))
+
+        # apply_wizard_config already returns a sanitized config plus hasTunnelToken.
+        return {"ok": True, **result, "restarted": restarted}
+
+    def get_permission_presets(self) -> dict:
+        return {
+            "ok": True,
+            "presets": permission_presets_metadata(directory=self.directory),
+        }
+
+    def apply_permission_preset(
+        self,
+        project_id: str,
+        preset: str,
+        *,
+        connection_id: str | None = None,
+        revision: int | None = None,
+    ) -> dict:
+        directory = self.directory
+        pid = (project_id or "").strip()
+        if not pid:
+            return {"ok": False, "code": "invalid_policy", "error": t("approval.invalid_policy", directory=directory)}
+        if not isinstance(preset, str) or preset not in PERMISSION_PRESETS:
+            return {"ok": False, "code": "invalid_preset", "error": t("approval.invalid_preset", directory=directory)}
+
+        dash_reply = self.dispatch({"v": 1, "op": "dashboard.get"})
+        dash = dash_reply.get("data") if dash_reply.get("ok") else None
+        online = isinstance(dash, dict) and (dash.get("service") or {}).get("state") == "ready"
+
+        if online:
+            target_cid = (connection_id or "").strip()
+            if not target_cid:
+                conns = dash.get("connections") or []
+                if any(c.get("id") == REMOTE_SECRET_CONNECTION_ID for c in conns):
+                    target_cid = REMOTE_SECRET_CONNECTION_ID
+                elif conns:
+                    target_cid = conns[0].get("id") or ""
+            if not target_cid:
+                return {"ok": False, "code": "unknown_connection", "error": t("approval.unknown_connection", directory=directory)}
+            current_rev = revision
+            if current_rev is None:
+                existing = next(
+                    (
+                        row
+                        for row in (dash.get("policies") or [])
+                        if row.get("projectId") == pid and (row.get("policy") or {}).get("connectionId") == target_cid
+                    ),
+                    None,
+                )
+                current_rev = int(existing["revision"]) if existing is not None else 0
+            reply = self.dispatch(
+                {
+                    "v": 1,
+                    "op": "policy.applyPreset",
+                    "projectId": pid,
+                    "connectionId": target_cid,
+                    "preset": preset,
+                    "revision": current_rev,
+                }
+            )
+            if reply.get("ok"):
+                return {"ok": True, **(reply.get("data") or {})}
+            err = reply.get("error") or {}
+            return {
+                "ok": False,
+                "code": err.get("code") or "invalid_policy",
+                "error": err.get("message") or t("approval.invalid_policy", directory=directory),
+            }
+
+        # Offline fallback: write expanded preset directly to control.sqlite3.
+        target_cid = (connection_id or REMOTE_SECRET_CONNECTION_ID).strip()
+        registry = read_json(directory / "projects.json", {"projects": {}, "default": None})
+        projects_map = registry.get("projects") if isinstance(registry, dict) else {}
+        if not isinstance(projects_map, dict) or pid not in projects_map:
+            return {"ok": False, "code": "invalid_policy", "error": t("approval.invalid_policy", directory=directory)}
+        proj_tasks = projects_map[pid].get("tasks") if isinstance(projects_map[pid], dict) else {}
+        expanded = expand_permission_preset(
+            preset,
+            connection_id=target_cid,
+            tasks=proj_tasks or (),
+            plugins=(),
+            commands=True,
+        )
+        store = Store(directory / "control.sqlite3")
+        with store.tx() as db:
+            saved_rev, _ = store.policy(db, target_cid, pid)
+            expected_rev = saved_rev if revision is None else int(revision)
+            if saved_rev != expected_rev:
+                return {
+                    "ok": False,
+                    "code": "revision_conflict",
+                    "error": t("approval.policy_revision_conflict", directory=directory),
+                }
+            label = (
+                LOCAL_CONNECTION_LABEL
+                if target_cid == LOCAL_CONNECTION_ID
+                else REMOTE_SECRET_CONNECTION_LABEL
+                if target_cid == REMOTE_SECRET_CONNECTION_ID
+                else target_cid
+            )
+            db.execute("INSERT OR IGNORE INTO connections VALUES (?,?)", (target_cid, label))
+            next_rev = expected_rev + 1
+            db.execute(
+                "INSERT OR REPLACE INTO policies VALUES (?,?,?,?)",
+                (target_cid, pid, next_rev, json.dumps(expanded)),
+            )
+            store.event(
+                db,
+                None,
+                target_cid,
+                pid,
+                "policy.save",
+                "succeeded",
+                t("activity.policy_saved", directory=directory, revision=next_rev),
+            )
+            store.stale_approvals(db, target_cid, pid)
+        return {
+            "ok": True,
+            "projectId": pid,
+            "policy": expanded,
+            "revision": next_rev,
+            "preset": preset,
+        }
 
     def approve_link(self, raw_code: str) -> dict:
         directory = self.directory
+        oauth_allowed, active_origin = self._resolve_oauth_pairing_state()
+        if not oauth_allowed:
+            return {
+                "ok": False,
+                "code": "oauth_disabled",
+                "error": t("desktop.oauth_pairing_disabled", directory=directory),
+            }
         code = extract_approval_code(raw_code)
         if not code:
             return {"ok": False, "error": t("desktop.pairing_code_missing", directory=directory)}
-        runtime = read_json(directory / "runtime.json", {})
-        if not runtime or not runtime.get("origin"):
+        if not active_origin:
             return {"ok": False, "error": t("desktop.pairing_service_unavailable", directory=directory)}
-        auth = OwnerAuth(directory / "owner.sqlite3", runtime["origin"], "registered project permissions")
+        auth = OwnerAuth(directory / "owner.sqlite3", active_origin, "registered project permissions")
         if not auth.approve(code):
             return {"ok": False, "error": t("desktop.pairing_code_invalid", directory=directory)}
         return {"ok": True, "message": t("desktop.pairing_approved", directory=directory)}

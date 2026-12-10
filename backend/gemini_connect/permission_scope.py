@@ -34,6 +34,120 @@ FILES = {
     "create_download_urls": "read",
 }
 POWER = {"shutdown_pc", "suspend_pc", "power_status", "cancel_power_request"}
+
+PERMISSION_PRESET_IDS = ("readonly", "standard", "full_trust")
+_BASE_POLICY_KEYS = ("read", "write", "delete", "push", "power")
+PERMISSION_PRESETS = {
+    "readonly": {
+        "read": "allow",
+        "write": "deny",
+        "delete": "deny",
+        "push": "deny",
+        "power": "deny",
+        "command": "deny",
+        "tasks": "deny",
+        "plugins": "deny",
+    },
+    "standard": {
+        "read": "allow",
+        "write": "ask",
+        "delete": "ask",
+        "push": "ask",
+        "power": "deny",
+        "command": "ask",
+        "tasks": "ask",
+        "plugins": "ask",
+    },
+    "full_trust": {
+        "read": "allow",
+        "write": "allow",
+        "delete": "allow",
+        "push": "allow",
+        "power": "allow",
+        "command": "allow",
+        "tasks": "allow",
+        "plugins": "allow",
+    },
+}
+
+
+def expand_permission_preset(
+    preset_id: str,
+    *,
+    connection_id: str,
+    tasks=(),
+    plugins=(),
+    commands: bool = True,
+) -> dict:
+    """Expand a beginner permission preset into a fine-grained policy dictionary."""
+    if not isinstance(preset_id, str) or preset_id not in PERMISSION_PRESETS:
+        raise ValueError(f"Unknown permission preset: {preset_id!r}. Choose from {PERMISSION_PRESET_IDS}.")
+    if not isinstance(connection_id, str) or not connection_id.strip():
+        raise ValueError("connection_id must be a non-empty string.")
+    spec = PERMISSION_PRESETS[preset_id]
+    policy = {
+        "connectionId": connection_id,
+        "read": spec["read"],
+        "write": spec["write"],
+        "delete": spec["delete"],
+        "push": spec["push"],
+        "power": spec["power"],
+        "tasks": {name: spec["tasks"] for name in tasks},
+        "plugins": {key: spec["plugins"] for key in plugins},
+    }
+    if commands:
+        policy["command"] = spec["command"]
+        policy["commandAllowPrefixes"] = []
+    return policy
+
+
+def infer_permission_preset(
+    policy: dict | None,
+    *,
+    tasks=(),
+    plugins=(),
+    commands: bool = True,
+) -> str:
+    """Infer which beginner preset matches a fine-grained policy, or 'custom'."""
+    if not isinstance(policy, dict) or not policy:
+        return "custom"
+    raw_tasks = policy.get("tasks") if isinstance(policy.get("tasks"), dict) else {}
+    raw_plugins = policy.get("plugins") if isinstance(policy.get("plugins"), dict) else {}
+    all_tasks = set(tasks) | set(raw_tasks.keys())
+    all_plugins = set(plugins) | set(raw_plugins.keys())
+    check_command = commands or ("command" in policy)
+    prefixes = policy.get("commandAllowPrefixes")
+    has_prefixes = isinstance(prefixes, list) and len(prefixes) > 0
+
+    for preset_id in PERMISSION_PRESET_IDS:
+        spec = PERMISSION_PRESETS[preset_id]
+        if not all(policy.get(key) == spec[key] for key in _BASE_POLICY_KEYS):
+            continue
+        if check_command:
+            cmd_mode = policy.get("command", "ask")
+            if cmd_mode != spec["command"]:
+                continue
+            if spec["command"] != "allow" and has_prefixes:
+                continue
+        if any(raw_tasks.get(name, "deny") != spec["tasks"] for name in all_tasks):
+            continue
+        if any(raw_plugins.get(key, "deny") != spec["plugins"] for key in all_plugins):
+            continue
+        return preset_id
+    return "custom"
+
+
+def permission_presets_metadata(*, lang=None, directory=None) -> list[dict]:
+    """Return localized preset metadata for Desktop Companion and Extension Side Panel."""
+    return [
+        {
+            "id": preset_id,
+            "label": t(f"preset.{preset_id}.label", lang=lang, directory=directory),
+            "description": t(f"preset.{preset_id}.description", lang=lang, directory=directory),
+            "rules": dict(PERMISSION_PRESETS[preset_id]),
+        }
+        for preset_id in PERMISSION_PRESET_IDS
+    ]
 # This text predates i18n and is part of the persisted approval recheck.
 # Keep it fixed; editable display text lives in the locale catalog.
 _LEGACY_IMPACT_DETAILS = {

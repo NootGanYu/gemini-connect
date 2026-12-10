@@ -44,6 +44,7 @@
   const SKIP_KEY = "gemini_connect_skip_web_consent_v2";
   const CONNECTOR_NAME_KEY = "gemini_connect_connector_name";
   const DISMISSED_UPDATE_KEY = "gemini_connect_dismissed_update_v1";
+  const FILE_CARDS_ENABLED_KEY = "gemini_connect_file_cards_enabled_v1";
 
   function storageGetRaw(key, fallback) {
     const area = ext?.storage?.local;
@@ -107,13 +108,14 @@
       }
       return sendOp("path.reveal", { path, projectId });
     },
-    resolveFileCard: (fileRef, chatPath) => sendOp("fileCards.resolve", { fileRef, chatPath }),
-    revealFileCard: async (fileRef, chatPath) => {
+    resolveFileCard: (fileRef) => sendOp("fileCards.resolve", { fileRef }),
+    revealFileCard: async (fileRef) => {
       if (!navigator.userActivation?.isActive) {
         throw Object.assign(new Error("请点击文件卡片上的打开位置按钮。"), { code: "invalid_request" });
       }
-      return sendOp("fileCards.reveal", { fileRef, chatPath });
+      return sendOp("fileCards.reveal", { fileRef });
     },
+    sendHeartbeat: () => sendOp("extension.heartbeat"),
     addWorkspace: (path, name = "", makeDefault = false) => sendOp("projects.add", { path, name, makeDefault }),
     removeWorkspace: (projectId) => sendOp("projects.remove", { projectId }),
     getDashboard: () => sendOp("dashboard.get"),
@@ -123,24 +125,21 @@
     decideApproval: (id, decision) => sendOp("approvals.decide", { id, decision }),
     listActivity: (cursor = null) => sendOp("activity.list", { cursor }),
     stopCall: (id) => sendOp("calls.stop", { id }),
-    enqueueNote: (text, mode = "note", cid = "*", options = {}) =>
+    enqueueNote: (text, mode = "note", cid = "*") =>
       sendOp("notes.enqueue", {
         text,
         mode,
         cid,
-        ...(options?.sessionPath ? { sessionPath: options.sessionPath } : {}),
-        ...(options?.scope ? { scope: options.scope } : {}),
-        ...(options?.from ? { from: options.from } : {}),
       }),
     cancelNote: (id) => sendOp("notes.cancel", { id }),
-    chatTicket: (cid, path, draftToken, lookupOnly = false) =>
-      sendOp("session.ticket", { cid, path, lookupOnly, ...(draftToken ? {draftToken} : {}) }),
-    setSessionMode: (cid, path, mode) => sendOp("session.mode", { cid, path, mode }),
     checkUpdate: (force = false) => sendOp("update.check", { force: Boolean(force) }),
     getDismissedUpdateVersion: () => storageGetRaw(DISMISSED_UPDATE_KEY, "").then((v) => String(v ?? "").trim()),
     setDismissedUpdateVersion: (value) => storageSetRaw(DISMISSED_UPDATE_KEY, String(value ?? "").trim()),
     openSidebar: () => sendOp("sidebar.open").catch(() => ({ opened: false })),
     setLanguage: (lang) => sendOp("prefs.setLanguage", { lang }),
+    getFileCardsEnabled: () => storageGetRaw(FILE_CARDS_ENABLED_KEY, true).then((v) => v !== false),
+    setFileCardsEnabled: (value) => storageSetRaw(FILE_CARDS_ENABLED_KEY, Boolean(value)),
+    onFileCardsEnabledChange: (listener) => storageOnChangeRaw(FILE_CARDS_ENABLED_KEY, (v) => listener(v !== false)),
     getSkipWebConsent: () => storageGetRaw(SKIP_KEY, false).then(Boolean),
     setSkipWebConsent: (value) => storageSetRaw(SKIP_KEY, Boolean(value)),
     onSkipWebConsentChange: (listener) => storageOnChangeRaw(SKIP_KEY, (v) => listener(Boolean(v))),

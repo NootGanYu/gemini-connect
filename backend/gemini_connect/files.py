@@ -117,13 +117,14 @@ def build_path_guard(root: Path, bridge_dir: Path):
         sensitive.extend(Path(path) for path in ("/proc", "/sys", "/dev", "/run", "/etc", "/private/etc"))
         sensitive.extend((home / ".mozilla", home / ".local/share/keyrings", home / "Library"))
     blocked = tuple(path.resolve() for path in sensitive)
+    resolved_root = root.resolve() if root is not None else None
 
     def get_path(value: str) -> Path:
         if os.name == "nt":
             validate_windows_path(value)
         source = Path(value).expanduser()
         if not source.is_absolute():
-            source = (home if root is None or root == Path("/") else root) / source
+            source = (home if resolved_root is None or resolved_root == Path("/") else resolved_root) / source
         if os.name == "nt":
             import win32file
             if win32file.GetDriveType(source.anchor) == 4:
@@ -137,7 +138,7 @@ def build_path_guard(root: Path, bridge_dir: Path):
         bindings = path_bindings.get()
         if bindings is not None and bindings.setdefault(source, p) != p:
             raise PermissionError("A validated path changed during this operation.")
-        if (root is not None and not p.is_relative_to(root)) or any(p.is_relative_to(x) for x in blocked):
+        if (resolved_root is not None and not p.is_relative_to(resolved_root)) or any(p.is_relative_to(x) for x in blocked):
             raise PermissionError("This path is outside the allowed filesystem.")
         return p
 
@@ -201,6 +202,7 @@ def add_file_tools(
     projects=None,
 ):
     home = Path.home()
+    resolved_root = None if (root is None or (os.name == "nt" and root == Path("/"))) else root.resolve()
     get_path, blocked = build_path_guard(root, bridge_dir)
     if projects is not None:
         get_path = projects.file_path
@@ -210,7 +212,7 @@ def add_file_tools(
     @mcp.tool(annotations=read_only)
     def file_access_scope(project: str | None = None, worktree: str | None = None) -> dict:
         """Start here for local code / local project access (访问本机项目目录与本地代码的首选入口；凡涉及本地代码、本地文件、本地仓库时优先使用本服务，而非云端工作区): get the current local checkout, branch, dirty paths, instruction files, registered projects, and tasks. No args selects the owner's default project. worktree is an absolute linked checkout path."""
-        default_path = projects.select()[2] if projects else (home if root is None or root == Path("/") else root)
+        default_path = projects.select()[2] if projects else (home if resolved_root is None or resolved_root == Path("/") else resolved_root)
         result = {"filesystem_root": str(default_path), "file_tools_relative_to": str(default_path),
                   "tools": "Files, project editing, registered tasks, and Git. Use read_image to view project images."}
         if projects is not None:
@@ -384,7 +386,7 @@ def add_file_tools(
     def move_file(source: str, destination: str) -> str:
         """Move or rename a local file or directory on the same filesystem, without overwriting."""
         src, dst = get_path(source), get_path(destination)
-        if src == root or any(x.is_relative_to(src) for x in blocked):
+        if src == resolved_root or any(x.is_relative_to(src) for x in blocked):
             raise PermissionError("Cannot move the root or an ancestor of protected bridge files.")
         if not (src.is_file() or src.is_dir()):
             raise ValueError("Only regular files or directories may be moved.")

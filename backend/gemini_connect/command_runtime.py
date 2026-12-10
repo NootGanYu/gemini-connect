@@ -90,7 +90,7 @@ class CommandJobs:
             raise PermissionError("Unknown command job for this connection.")
         return job
 
-    async def run(self, command, cwd, cid, project, timeout, background, bind_job=None, prepare_command=None):
+    async def run(self, command, cwd, cid, project, timeout, background, bind_job=None):
         active = self.starting + sum(not job.done.is_set() for job in self.jobs.values())
         if active >= MAX_ACTIVE:
             raise ValueError("Too many commands are running. Stop a job and retry.")
@@ -102,9 +102,6 @@ class CommandJobs:
                 env = {key: os.environ[key] for key in (
                     "HOME", "PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
                 ) if key in os.environ}
-                reply_env = {}
-                if prepare_command:
-                    command, reply_env = prepare_command(cid, command)
                 argv = ["/bin/sh", "-c", command]
                 options = {"start_new_session": True}
                 handle = None
@@ -113,7 +110,6 @@ class CommandJobs:
                     handle, argv = windows_jobs.powershell_job(command)
                     options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
                     env = windows_jobs.environment()
-                env.update(reply_env)
                 # Register the spawned process even if cancellation arrives during startup.
                 with anyio.CancelScope(shield=True):
                     try:
@@ -252,8 +248,7 @@ def register_commands(ctx):
         """Run an owner-approved local shell command in a local project directory (在本机项目目录运行终端命令、测试或构建脚本，需本机确认). The working directory is project-scoped; commands use the local OS account. Use regular file and Git tools for those operations. Supply background=true for a local dev server. If it outlives the foreground wait, use command_status or stop_command with job_id."""
         cid, scope, _ = ctx.current_call()
         return await jobs.run(command, Path(scope.targets[0]), cid, scope.project, timeout_seconds, background,
-                              bind_job=getattr(ctx.mcp.permissions, "bind_job", None),
-                              prepare_command=getattr(ctx.mcp.permissions, "prepare_command", None))
+                              bind_job=getattr(ctx.mcp.permissions, "bind_job", None))
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def command_status(job_id: str, tail_bytes: Annotated[int, Field(ge=1, le=LOG_LIMIT)] = 8000) -> CommandResult:

@@ -13,7 +13,7 @@ class ProjectSearchTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
+        root = Path(temp.name).resolve()
         self.project = root / "测试 项目"
         self.project.mkdir()
         state = root / "state"

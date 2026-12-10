@@ -30,7 +30,7 @@ class ReadImageTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
+        root = Path(temp.name).resolve()
         self.project = root / "project"
         self.project.mkdir()
         state = root / "state"

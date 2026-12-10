@@ -1,0 +1,380 @@
+# Gemini Connect
+
+English | [简体中文](README.zh-CN.md)
+
+**Gemini Connect** is a local-first MCP (Model Context Protocol) daemon and approval control plane that connects **Gemini CLI**, **Gemini Web**, and **Gemini Desktop** to your local workspaces, source code, Git repositories, and owner-approved commands.
+
+Built around **Local-first, Remote-minimal, Layered Security**:
+
+- **Single Local Daemon (`127.0.0.1`)**: One loopback service hosts both channels and enforces workspace boundaries, permission policies, approvals, real-time stop, and SQLite audit logs.
+- **Local Channel (Recommended)**: First-class local integration for **Gemini CLI** at `/mcp/local` — zero public tunnel, independent 256-bit local Bearer token, one-click setup (`gemini-connect cli install`).
+- **Remote Channel (Optional)**: Step-by-step **Proxy Setup Wizard** (`gemini-connect setup` or Desktop Companion) for **Gemini Web** & **Gemini Desktop**, supporting Cloudflare Quick/Named Tunnels and self-hosted Nginx/Caddy reverse proxies, defaulting to a 256-bit `secret-url` with optional **OAuth 2.1**.
+
+---
+
+## Architecture Overview
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    Local Daemon (127.0.0.1:47645)                       │
+│                                                                         │
+│  [Local Channel]   /mcp/local                                           │
+│    • Loopback-only, independent 256-bit Bearer token (local_token.json) │
+│    • Connection identity: local-cli                                     │
+│    • Default approval: delegate_cli (switchable to desktop_approval)    │
+│    • File Cards (GC_FILES_V1): hard-disabled (zero protocol noise)      │
+│                                                                         │
+│  [Remote Channel]  (optional, via Tunnel or HTTPS Reverse Proxy)        │
+│    • Default auth: secret-url  -> /mcp/<256-bit-token> (cid: remote-secret)
+│    • Advanced auth: oauth      -> /mcp (OAuth 2.1 + local pairing)      │
+│    • File Cards (GC_FILES_V1): extension heartbeat gated (auto/on/off)  │
+│                                                                         │
+│  [Control Plane]   Native Messaging / In-process Desktop Bridge ONLY    │
+│    • Never exposed over HTTP                                            │
+│    • 3-view UI shared by Desktop Companion & Browser Extension Panel    │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+> Canonical domain terms are defined in [`GLOSSARY.md`](GLOSSARY.md).
+
+---
+
+## Quick Install
+
+### Prerequisites
+
+- **Python 3.11+**
+- **Node.js 18+** (only required if building or testing the browser extension from source)
+- **Optional:** [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) for Cloudflare Quick Tunnel / Named Tunnel
+
+### macOS & Linux
+
+```bash
+bash scripts/install.sh
+```
+
+Options:
+- `--desktop` — install Desktop Companion dependencies (`pywebview`, `pystray`, `Pillow`) and sync UI assets & built-in Skill
+- `--godot` — install the optional Godot plugin
+- `--web` — install the optional headless Web inspection plugin (Playwright)
+- `--chrome-id <32-CHAR-ID>` — register the native messaging host for a Chromium-family browser extension
+
+The installer creates an isolated virtualenv (`~/Library/Application Support/Gemini Connect/install/venv` on macOS, `~/.local/share/gemini-connect/venv` on Linux), links `~/.local/bin/gemini-connect`, initializes local state, and registers browser native host manifests.
+
+To use the graphical **Desktop Companion** (`gemini-connect app` / `gemini-connect desktop`) on macOS or Linux, run the installer with `--desktop`:
+
+```bash
+bash scripts/install.sh --desktop
+```
+
+This installs the `desktop` extra and copies the complete UI source tree (`extension/src`, including `i18n.js` and `locales/`) plus the built-in Skill into the persistent install directory (`<state>/install/ui_assets`, e.g. `~/Library/Application Support/Gemini Connect/install/ui_assets` on macOS). The assets live outside site-packages, so a later plain `bash scripts/install.sh` re-install does not remove them, and `gemini-connect desktop` works without setting `GEMINI_CONNECT_UI_DIR`. Alternatively, install the extra manually into the virtualenv:
+
+```bash
+# Example on macOS (dependencies only; then point GEMINI_CONNECT_UI_DIR at extension/src):
+"~/Library/Application Support/Gemini Connect/install/venv/bin/pip" install "./backend[desktop]"
+```
+
+### Windows (PowerShell)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Desktop -Shortcut
+```
+
+Options:
+- `-Desktop` — install Desktop Companion dependencies (`pywebview`, `pystray`, `Pillow`) and sync UI assets & built-in Skill
+- `-Shortcut` — create a **Gemini Connect** desktop shortcut launching `gemini-connect app`
+- `-Web` — install the optional Web plugin
+- `-ChromeId <ID>` — register native host for a Chromium extension ID (comma-separated or repeatable)
+- `-PythonExe <PATH>` — specify an explicit Python 3.11+ executable
+
+The Windows installer mirrors the same complete UI source tree into `%LOCALAPPDATA%\GeminiConnect\install\ui_assets`, so it survives ordinary re-installs.
+
+### Register Your First Workspace
+
+Gemini Connect never accesses directories outside explicitly registered **Workspaces**:
+
+```bash
+gemini-connect add /path/to/your/project --default
+gemini-connect projects
+```
+
+You can also add or remove folders at any time inside the **Workspaces** view of the Desktop Companion or Extension Side Panel.
+
+---
+
+## Path 1 (Recommended): One-Click Local Gemini CLI Integration
+
+Use this path when working locally with **Gemini CLI**. No public tunnel, no domain, and no OAuth setup are required.
+
+### 1. Start the Local Daemon
+
+Run the daemon in local-only mode:
+
+```bash
+gemini-connect serve --local-only
+```
+
+Or launch the unified **Desktop Companion** (manages the daemon, workspaces, approvals, and activity in one window):
+
+```bash
+gemini-connect app
+```
+
+### 2. Connect Gemini CLI in One Command
+
+```bash
+gemini-connect cli install
+```
+
+Or click the one-click **Configure Gemini CLI** button on the **Connect** view of the Desktop Companion.
+
+What this does:
+- Generates (or reuses) a dedicated 256-bit local Bearer token stored in `local_token.json` (`0600` on POSIX).
+- Non-destructively merges `mcpServers.gemini-connect` (`httpUrl: http://127.0.0.1:<port>/mcp/local` + `Authorization: Bearer <local_token>`) into `~/.gemini/settings.json`, preserving all your existing settings and other MCP servers.
+- Safe to re-run idempotently whenever you change ports or rotate tokens.
+
+Useful management commands:
+
+```bash
+gemini-connect cli status                   # Check sync status (never prints plaintext token)
+gemini-connect cli install --rotate-token   # Rotate local Bearer token & update settings.json
+gemini-connect cli uninstall                # Remove only the gemini-connect entry
+```
+
+All `cli` subcommands support `--settings-path`, `--server-name`, and `--json`; `--port` is supported by `install` and `status` (`uninstall` does not take `--port`).
+
+### 3. Local Approval Strategy (`delegate_cli` vs `desktop_approval`)
+
+| Strategy | Behavior |
+|---|---|
+| **`delegate_cli`** *(default)* | Delegates interactive tool confirmation to Gemini CLI itself for registered workspaces so you don't get double-prompted. Still strictly enforces workspace boundaries, sensitive-path blocks, SQLite activity auditing, and one-click stop from the Desktop Companion. |
+| **`desktop_approval`** | Routes local CLI tool calls through your per-project permission policy matrix and Desktop Companion approval prompts for high-risk actions. |
+
+Switch between `delegate_cli` and `desktop_approval` at any time on the **Connect** view of the Console.
+
+---
+
+## Path 2 (Optional): Remote Access for Gemini Web & Gemini Desktop
+
+Use the unified **Proxy Setup Wizard** to expose the Remote Channel safely to **Gemini Web** or **Gemini Desktop**. Both the CLI wizard and the Desktop Companion graphical wizard read and write the exact same unified `config.json`.
+
+### Launch the Wizard
+
+- **CLI (interactive):**
+  ```bash
+  gemini-connect setup
+  ```
+- **Desktop Companion:** Open **Connect → Remote Web / Desktop → Proxy Setup Wizard**.
+- **Scripted / automation mode:** `gemini-connect setup --json` writes exactly one JSON document to stdout (interactive prompts go to stderr). The raw tunnel token is never echoed back — use `hasTunnelToken` / `config.has_tunnel_token` to detect whether one is stored. Omitting `--port` keeps the previously saved port.
+
+### Supported Proxy Modes
+
+#### Option A: Cloudflare Quick Tunnel (`cloudflare_quick`) — Zero Domain
+
+Best for getting started in seconds without owning a domain:
+
+```bash
+gemini-connect setup --mode cloudflare_quick
+gemini-connect tunnel
+```
+
+- Automatically checks whether `cloudflared` is installed (and prints OS-specific install commands if missing).
+- Starts a temporary `https://*.trycloudflare.com` HTTPS tunnel and prints the ready-to-copy MCP URL.
+- Uses HTTP/2 over TCP (`--protocol http2`) by default so tunnels survive UDP-blocking proxies/firewalls (override via `GEMINI_CONNECT_TUNNEL_PROTOCOL=quic` or `auto`).
+
+#### Option B: Cloudflare Named Tunnel (`cloudflare_named`) — Fixed Domain
+
+Keep a permanent HTTPS endpoint across restarts using a Cloudflare Tunnel Token:
+
+```bash
+gemini-connect setup --mode cloudflare_named \
+  --origin https://mcp.example.com \
+  --tunnel-token "<CLOUDFLARE_TUNNEL_TOKEN>"
+gemini-connect tunnel
+```
+
+You can also pass `--origin` and `--tunnel-token` (or `GEMINI_CONNECT_ORIGIN` / `GEMINI_CONNECT_TUNNEL_TOKEN`) directly to `gemini-connect tunnel` or `gemini-connect app`.
+
+#### Option C: Self-Hosted Reverse Proxy (`self_hosted`) — Nginx / Caddy
+
+If you already run Nginx or Caddy on a server/VPS forwarding traffic to the Local Daemon:
+
+```bash
+# Save config, render a minimal reverse-proxy config template, and probe https://mcp.example.com/healthz
+gemini-connect setup --mode self_hosted \
+  --origin https://mcp.example.com \
+  --template nginx   # or --template caddy
+
+gemini-connect serve
+```
+
+Key guarantees of the built-in templates:
+- **Streamable HTTP ready:** Disables proxy buffering (`proxy_buffering off`, `proxy_request_buffering off` in Nginx; `flush_interval -1` in Caddy) and raises streaming timeouts.
+- **Secret URL log protection:** Explicitly disables access logging on `/mcp/` (`access_log off;` in Nginx; `log_skip /mcp/*` in Caddy) so your 256-bit Secret URL Token is never written to proxy access logs.
+- **Automatic public `/healthz` probe:** Verifies end-to-end reachability and reports specific failures (DNS lookup, TLS certificate error, proxy not forwarding to the local port, etc.).
+
+> Note: Gemini Connect does not bundle SSH reverse-tunnel, `autossh`, or `frp` clients; self-hosted mode provides Nginx/Caddy templates and public `/healthz` diagnostics.
+
+---
+
+## Remote Authentication & Security Model
+
+### Default: `secret-url` (256-bit Secret URL Token)
+
+Remote access defaults to `secret-url` for zero-friction onboarding:
+
+- Endpoint format: `https://<your-origin>/mcp/<256-bit-token>` (stored with `0600` permissions in `secret_url.json`).
+- **Auto-generated or custom:** The wizard automatically generates a 256-bit URL-safe token, or you can supply your own (`--secret <>=32 chars>`).
+- **Trailing-slash tolerant:** Both `/mcp/<token>` and `/mcp/<token>/` are handled directly with `200 OK` — no `307` redirect failures.
+- **Rotate without losing permissions:** All `secret-url` requests map to the stable connection identity `remote-secret`. Rotating the token (`gemini-connect setup --mode <mode> --rotate-secret` or clicking **Rotate Secret** in the Console) immediately invalidates the old URL while preserving every workspace permission policy you already configured.
+- **One-click copy everywhere:** Copy the active remote MCP URL from either the Desktop Companion or the Browser Extension Side Panel.
+- When `remote_auth = "secret-url"`, OAuth discovery (`/.well-known/oauth-*`) and `/owner/{ticket}` routes are disabled.
+
+### Optional Advanced: `oauth` (OAuth 2.1)
+
+When exposing Gemini Connect behind a public proxy and you want **per-client isolation**, **local pairing confirmation**, and **individual device revocation**, enable OAuth 2.1:
+
+```bash
+gemini-connect setup --mode self_hosted --origin https://mcp.example.com --auth oauth
+# Or toggle "Enable OAuth 2.1 Advanced Auth" in the Desktop Companion wizard
+```
+
+- Preserves full OAuth 2.1 dynamic client registration, Google callback allowlisting, PKCE, and per-device `/revoke`.
+- Confirm pairing requests via `gemini-connect approve <code>` or the OAuth pairing box in the Console (hidden by default until `oauth` mode is enabled).
+- Switching `remote_auth` between `secret-url` and `oauth` **never** affects the Local Channel (`local-cli`).
+- One-time file transfer tickets (`/upload/{ticket}`, `/download/{ticket}`) remain available in both authentication modes.
+
+---
+
+## 3-View Console, Permission Presets & File Cards
+
+### Isomorphic 3-View Console
+
+Both the **Desktop Companion** (`gemini-connect app` / `gemini-connect desktop`) and the **Browser Extension Side Panel** share the same 3-view interface:
+
+1. **Connect** — Live daemon status indicator & start/stop, **Local Gemini CLI (Recommended)** card (one-click setup & `delegate_cli` / `desktop_approval` toggle), **Remote Web / Desktop** card (Proxy Setup Wizard, copy MCP URL, rotate secret, File Cards mode), and OAuth pairing (shown only in `oauth` mode).
+2. **Workspaces** — Add/remove local folders, switch connection identity (`local-cli` vs remote), apply **3 beginner permission presets** — **Read-only**, **Standard Dev**, and **Full Trust** — or expand the fine-grained matrix (`read`, `write`, `delete`, `push`, `command`, `tasks`, `plugins`, `power`).
+3. **Activity** — Pending approval cards pinned at the top with diff/command preview, **Global Owner Notes** input (delivered to subsequent tool calls via `_owner_messages`), one-click stop for active commands/tasks, and searchable audit history.
+
+### Slim Web Overlay & `GC_FILES_V1` File Cards
+
+When using **Gemini Web** with the browser extension:
+
+- **Direct tool calls, no session tickets:** Connect once and start chatting immediately — no `GC-` session IDs to copy or maintain.
+- **Slim Web Overlay:** The floating pill on `gemini.google.com` stays unobtrusive, showing only connection status, quick approval actions, and Console shortcuts.
+- **Dual-Layer Anti-Pollution Gating for File Cards (`GC_FILES_V1`):**
+  1. **Local Channel hard-off:** `/mcp/local` never injects `GC_FILES_V1` prompt rules and never attaches `file_cards` metadata — Gemini CLI stays completely clean.
+  2. **Remote Channel heartbeat gating (`web_file_cards`):**
+     - `auto` *(default)*: Emits `file_cards` only while the browser extension is actively sending heartbeats from `gemini.google.com` (~60s TTL). If you are using Gemini Desktop without the web extension open, no raw `GC_FILES_V1` JSON is emitted and replies use normal inline backtick paths instead.
+     - `on`: Always emit `file_cards` on the Remote Channel.
+     - `off`: Never emit `file_cards`.
+- **Works from turn 1 & macOS Finder reveal:** File cards are bound to the active daemon instance (working even on the first turn from the Gemini home page) and open/highlight the target file directly in **macOS Finder (`open -R`)**, **Windows Explorer**, or your **Linux file manager** after verifying workspace containment and symlink safety.
+
+### Browser Extension Installation
+
+Build both Firefox and Chromium packages from `extension/src/`:
+
+```bash
+node extension/build.mjs
+# Outputs:
+#   dist/firefox/  + dist/gemini-connect-firefox.zip
+#   dist/chromium/ + dist/gemini-connect-chromium.zip
+```
+
+Load the unpacked folder (`dist/chromium/` in Chrome/Edge/Brave Developer Mode, or `dist/firefox/` in Firefox), then register the native messaging host with your Chromium extension ID (32 lowercase letters `a`–`p`):
+
+```bash
+gemini-connect install-host --chrome-id <YOUR_EXTENSION_ID>
+```
+
+---
+
+## Background Autostart (macOS `launchd` & Windows Notes)
+
+### macOS (`launchd` LaunchAgent)
+
+Manage lightweight user-level background autostart for the Local Daemon (writes `~/Library/LaunchAgents/com.geminiconnect.daemon.plist`, logs to `<state_dir>/logs/`):
+
+```bash
+gemini-connect autostart install     # Install & load LaunchAgent (optional: --port, --label)
+gemini-connect autostart status      # Check plist sync and launchctl load status
+gemini-connect autostart uninstall   # Bootout & remove LaunchAgent
+```
+
+### Windows & Linux Compatibility
+
+Gemini Connect defines a cross-platform `AutostartBackend` interface (`backend/gemini_connect/autostart.py`), but **this release implements built-in autostart for macOS `launchd` only**.
+
+- On **Windows**, running `gemini-connect autostart status` or `install` explicitly reports unsupported with guidance. To start on login, either run `gemini-connect serve` / `gemini-connect app` manually, copy the shortcut created by `scripts\install.ps1 -Desktop -Shortcut` into `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`, or create a Windows Task Scheduler logon task.
+- On **Linux**, manage `gemini-connect serve` with a `systemd --user` service unit or start it manually.
+
+---
+
+## Seamless Migration from Legacy `Gemini Bridge`
+
+Upgrading from the older **Gemini Bridge** package is automatic and non-destructive:
+
+- On the first invocation of `gemini-connect`, if the new state directory is not yet initialized and a legacy `Gemini Bridge` directory exists, Gemini Connect copies `projects.json`, `control.sqlite3`, `owner.sqlite3` (using safe SQLite online backup), `secret_url.json`, `ui_prefs.json`, and `desktop_prefs.json` into the new directory and writes a `.migrated_from_gemini_bridge` marker.
+- **Legacy data is never modified or deleted** — your old `Gemini Bridge` directory remains intact as a backup.
+- If the new state directory already has initialized files (or the migration marker), migration is skipped automatically.
+
+| Platform | Legacy State Directory | New State Directory |
+|---|---|---|
+| **macOS** | `~/Library/Application Support/Gemini Bridge` | `~/Library/Application Support/Gemini Connect` |
+| **Windows** | `%LOCALAPPDATA%\GeminiBridge` | `%LOCALAPPDATA%\GeminiConnect` |
+| **Linux** | `${XDG_STATE_HOME:-~/.local/state}/gemini-bridge` | `${XDG_STATE_HOME:-~/.local/state}/gemini-connect` |
+
+---
+
+## CLI Quick Reference
+
+| Command | Purpose |
+|---|---|
+| `gemini-connect init` | Initialize state directory and `projects.json` |
+| `gemini-connect add <path> [--name ID] [--default] [--replace] [--tasks-file FILE]` | Register a workspace directory |
+| `gemini-connect remove <name>` | Unregister a workspace and revoke its policies |
+| `gemini-connect projects` | Print registered workspaces as JSON |
+| `gemini-connect serve [--local-only] [--port PORT] [--origin URL] [--auth secret-url\|oauth]` | Run the Local Daemon (loopback / self-hosted proxy) |
+| `gemini-connect tunnel [--origin URL] [--tunnel-token TOKEN] [--auth secret-url\|oauth]` | Run the Local Daemon with Cloudflare Quick or Named Tunnel |
+| `gemini-connect app [--mode serve\|tunnel] [--auth ...] [--no-autostart] [--no-tray] [--start-hidden]` | Launch the unified Desktop Companion + Local Daemon |
+| `gemini-connect desktop [--no-tray] [--start-hidden]` | Launch the standalone Desktop Companion UI |
+| `gemini-connect cli install\|status\|uninstall [--rotate-token] [--settings-path FILE] [--json]` | Manage one-click Gemini CLI local MCP integration |
+| `gemini-connect setup [--mode none\|cloudflare_quick\|cloudflare_named\|self_hosted] [--template nginx\|caddy] [--probe\|--no-probe] [--json]` | Interactive or scripted Proxy Setup Wizard |
+| `gemini-connect autostart install\|status\|uninstall [--port PORT] [--label LABEL] [--json]` | Manage macOS `launchd` background autostart |
+| `gemini-connect approve <code>` | Approve a local OAuth 2.1 pairing code (`oauth` mode) |
+| `gemini-connect install-host [--chrome-id ID]` | Register user-level browser native messaging host manifests |
+
+---
+
+## Development & Verification
+
+Run the unified repository check (backend unit tests + frontend regression tests + Firefox/Chromium extension ZIP build & verification):
+
+```bash
+python3 scripts/check.py
+```
+
+Run individual suites:
+
+```bash
+# Backend unit tests
+PYTHONPATH=backend python3 -m unittest discover -s backend/tests -v
+
+# Frontend zero-dependency regression tests
+node extension/test_frontend.mjs
+
+# Build Firefox & Chromium extension bundles
+node extension/build.mjs
+
+# Isolated end-to-end MCP + Native Host smoke test (run from an installed venv)
+python3 backend/tests/smoke.py core
+python3 backend/tests/smoke.py disabled
+```
+
+Built-in assistant guidance skill: [`skills/gemini-connect-local-code/SKILL.md`](skills/gemini-connect-local-code/SKILL.md).
+
+---
+
+## License
+
+Licensed under the **MIT License**. See [`LICENSE`](LICENSE) for full details.

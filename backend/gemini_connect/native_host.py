@@ -7,8 +7,16 @@ import struct
 import sys
 
 from . import __version__
+from .config import load_config, save_config
 from .control_store import Problem, Store
 from .i18n import save_ui_lang_pref, t, ui_language_payload
+from .owner_auth import LOCAL_CONNECTION_ID, LOCAL_MCP_PATH
+from .permission_scope import (
+    PERMISSION_PRESETS,
+    expand_permission_preset,
+    infer_permission_preset,
+    permission_presets_metadata,
+)
 from .settings import read_json, state_dir
 
 from .workspace_admin import WorkspaceError, native_add, native_remove, native_workspace_request
@@ -29,8 +37,53 @@ def health(directory):
         if (reply.status == 200 and reply.read(16) == b"ready\n"
             and reply.getheader("X-Gemini-Connect-Enforcement") == "v1"
             and reply.getheader("X-Gemini-Connect-Catalog") == runtime["origin"]):
-            return runtime["origin"], {"port": runtime["port"], "version": __version__,
-                                       "origin": runtime["origin"]}
+            cfg = load_config(directory)
+            mcp_path = runtime.get("mcpPath")
+            remote_enabled = runtime.get("remoteEnabled")
+            if remote_enabled is None:
+                remote_enabled = bool(mcp_path) or bool(runtime.get("authMode")) or runtime["origin"].startswith("https://")
+            auth_mode = runtime.get("authMode")
+            if auth_mode is None:
+                auth_mode = "oauth" if mcp_path in (None, "/mcp") else "secret-url"
+            if mcp_path is None:
+                mcp_path = "/mcp" if remote_enabled else ""
+            has_config_file = (directory / "config.json").is_file()
+            raw_local = runtime.get("localChannel")
+            if isinstance(raw_local, dict):
+                local_channel = {
+                    "enabled": bool(raw_local.get("enabled", True)),
+                    "path": raw_local.get("path") or LOCAL_MCP_PATH,
+                    "url": raw_local.get("url") or f"http://127.0.0.1:{runtime['port']}{LOCAL_MCP_PATH}",
+                    "connectionId": raw_local.get("connectionId") or LOCAL_CONNECTION_ID,
+                    "approvalMode": (
+                        cfg["local_cli_approval"]
+                        if has_config_file
+                        else (raw_local.get("approvalMode") or cfg["local_cli_approval"])
+                    ),
+                }
+            else:
+                local_channel = {
+                    "enabled": True,
+                    "path": LOCAL_MCP_PATH,
+                    "url": f"http://127.0.0.1:{runtime['port']}{LOCAL_MCP_PATH}",
+                    "connectionId": LOCAL_CONNECTION_ID,
+                    "approvalMode": cfg["local_cli_approval"],
+                }
+            web_file_cards = cfg["web_file_cards"] if has_config_file else (
+                runtime.get("webFileCards") or cfg["web_file_cards"]
+            )
+            endpoint = f"{runtime['origin']}{mcp_path}" if (remote_enabled and runtime["origin"] and mcp_path) else ""
+            return runtime["origin"], {
+                "port": runtime["port"],
+                "version": __version__,
+                "origin": runtime["origin"],
+                "remoteEnabled": bool(remote_enabled),
+                "authMode": auth_mode,
+                "mcpPath": mcp_path,
+                "mcpEndpoint": endpoint,
+                "localChannel": local_channel,
+                "webFileCards": web_file_cards,
+            }
     except (OSError, http.client.HTTPException):
         pass
     finally:
@@ -41,10 +94,13 @@ def health(directory):
 def dashboard(directory, store, instance, service):
     projects, registry, plugins = [], "ready", []
     capabilities = {}
+    catalog_data = {}
     try:
         data = (
             store.catalog(instance) if store else read_json(directory / "projects.json", {"projects": {}, "default": None})
         )
+        if isinstance(data, dict):
+            catalog_data = data
         capabilities = dict(data.get("capabilities", {}), workspaceAdd=bool(data.get("workspaceEndpoint")),
                             workspaceRemove=bool(data.get("workspaceEndpoint")),
                             pathReveal=bool(data.get("revealSupported")) and desktop_available(),
@@ -61,8 +117,6 @@ def dashboard(directory, store, instance, service):
             )
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         projects, registry = [], "unavailable"
-    if store:
-        capabilities["ownerNoteScopes"] = True
     capabilities["uiLanguage"] = True
     summary = store.dashboard(instance) if store else {
         "connections": [], "policies": [], "pendingCount": 0, "activeCalls": [], "lastToolCall": None,
@@ -71,8 +125,90 @@ def dashboard(directory, store, instance, service):
         for row in summary["policies"]:
             row["policy"].setdefault("command", "ask")
             row["policy"].setdefault("commandAllowPrefixes", [])
+    plugin_keys = [
+        item["permissionKey"]
+        for item in plugins
+        if isinstance(item, dict) and item.get("permissionKey")
+    ]
+    projects_by_id = catalog_data.get("projects", {}) if isinstance(catalog_data, dict) else {}
+    commands_enabled = bool(capabilities.get("command"))
+    for row in summary["policies"]:
+        proj_spec = projects_by_id.get(row["projectId"], {}) if isinstance(projects_by_id, dict) else {}
+        proj_tasks = proj_spec.get("tasks", {}) if isinstance(proj_spec, dict) else {}
+        row["preset"] = infer_permission_preset(
+            row["policy"],
+            tasks=proj_tasks,
+            plugins=plugin_keys,
+            commands=commands_enabled,
+        )
+    cfg = load_config(directory)
+    has_config_file = (directory / "config.json").is_file()
+    remote_enabled = (
+        service["remoteEnabled"]
+        if "remoteEnabled" in service
+        else catalog_data["remoteEnabled"]
+        if "remoteEnabled" in catalog_data
+        else bool(cfg["remote_enabled"])
+    )
+    auth_mode = (
+        service.get("authMode")
+        or catalog_data.get("authMode")
+        or cfg["remote_auth"]
+    )
+    if "mcpPath" in service:
+        mcp_path = service["mcpPath"]
+    elif "mcpPath" in catalog_data:
+        mcp_path = catalog_data["mcpPath"]
+    else:
+        mcp_path = ""
+    origin = service.get("origin") or (instance if instance else "")
+    mcp_endpoint = (
+        service.get("mcpEndpoint")
+        if "mcpEndpoint" in service
+        else (f"{origin}{mcp_path}" if (instance and remote_enabled and origin and mcp_path) else "")
+    )
+    web_file_cards = (
+        cfg["web_file_cards"]
+        if has_config_file
+        else (service.get("webFileCards") or catalog_data.get("webFileCards") or cfg["web_file_cards"])
+    )
+    raw_local = service.get("localChannel") or catalog_data.get("localChannel")
+    if instance and isinstance(raw_local, dict):
+        local_channel = {
+            "enabled": bool(raw_local.get("enabled", True)),
+            "path": raw_local.get("path") or LOCAL_MCP_PATH,
+            "url": raw_local.get("url") or "",
+            "connectionId": raw_local.get("connectionId") or LOCAL_CONNECTION_ID,
+            "approvalMode": cfg["local_cli_approval"] if has_config_file else (
+                raw_local.get("approvalMode") or cfg["local_cli_approval"]
+            ),
+        }
+    else:
+        local_channel = {
+            "enabled": bool(instance),
+            "path": LOCAL_MCP_PATH,
+            "url": f"http://127.0.0.1:{service['port']}{LOCAL_MCP_PATH}" if (instance and service.get("port")) else "",
+            "connectionId": LOCAL_CONNECTION_ID,
+            "approvalMode": cfg["local_cli_approval"],
+        }
+    service_payload = {"state": "ready" if instance else "offline", **service}
+    if instance:
+        service_payload.setdefault("remoteEnabled", bool(remote_enabled))
+        service_payload.setdefault("authMode", auth_mode)
+        service_payload.setdefault("mcpPath", mcp_path)
+        service_payload.setdefault("mcpEndpoint", mcp_endpoint)
+        service_payload.setdefault("localChannel", local_channel)
+        service_payload.setdefault("webFileCards", web_file_cards)
     return {
-        "service": {"state": "ready" if instance else "offline", **service},
+        "service": service_payload,
+        "remoteEnabled": bool(remote_enabled),
+        "proxyMode": cfg["proxy_mode"],
+        "authMode": auth_mode,
+        "mcpPath": mcp_path,
+        "mcpEndpoint": mcp_endpoint,
+        "localChannel": local_channel,
+        "webFileCards": web_file_cards,
+        "permissionPresets": permission_presets_metadata(directory=directory),
         "projects": projects,
         "registry": registry,
         "enforcement": "active" if store else "not_installed",
@@ -81,7 +217,6 @@ def dashboard(directory, store, instance, service):
         "capabilities": capabilities,
         "uiLanguage": ui_language_payload(directory),
         "ownerNotes": store.list_notes(10) if store else [],
-        "chatSessions": store.list_chat_sessions(instance) if store else [],
         **summary,
     }
 
@@ -96,32 +231,38 @@ def dispatch(request, directory=None):
             "projects.add": {"path"},
             "projects.remove": {"projectId"},
             "path.reveal": {"path"},
-            "fileCards.resolve": {"fileRef", "chatPath"},
-            "fileCards.reveal": {"fileRef", "chatPath"},
+            "fileCards.resolve": {"fileRef"},
+            "fileCards.reveal": {"fileRef"},
+            "extension.heartbeat": set(),
             "policy.save": {"projectId", "policy", "revision"},
+            "policy.applyPreset": {"projectId", "connectionId", "preset", "revision"},
             "approvals.list": set(),
             "approvals.decide": {"id", "decision"},
             "activity.list": {"cursor"},
             "calls.stop": {"id"},
             "notes.enqueue": {"text"},
             "notes.cancel": {"id"},
-            "session.ticket": {"cid", "path"},
-            "session.mode": {"cid", "path", "mode"},
             "prefs.setLanguage": {"lang"},
+            "config.update": set(),
         }
         op = request.get("op")
         if not isinstance(op, str) or op not in fields:
             return error("unsupported", t("native.unsupported", directory=directory))
         if op == "path.reveal" and "projectId" in request:
             fields[op].add("projectId")
+        if op in ("fileCards.resolve", "fileCards.reveal") and "chatPath" in request:
+            fields[op].add("chatPath")
         if op == "projects.add":
             fields[op] |= set(request) & {"name", "makeDefault"}
         if op == "notes.enqueue":
-            fields[op] |= set(request) & {"mode", "cid", "from", "scope", "sessionPath"}
-        if op == "session.ticket":
-            fields[op] |= set(request) & {"draftToken", "lookupOnly"}
+            fields[op] |= set(request) & {"mode", "cid"}
         if op == "approvals.list" and "cursor" in request:
             fields[op] = {"cursor"}
+        if op == "config.update":
+            allowed_updates = set(request) & {"local_cli_approval", "web_file_cards"}
+            if not allowed_updates:
+                return error("invalid_request", t("native.invalid_fields", directory=directory))
+            fields[op] = allowed_updates
         if request.keys() != fields[op] | {"v", "op"}:
             return error("invalid_request", t("native.invalid_fields", directory=directory))
         instance, service = health(directory)
@@ -135,33 +276,33 @@ def dispatch(request, directory=None):
             except ValueError as exc:
                 return error("invalid_request", str(exc))
             data = {"uiLanguage": ui_language_payload(directory)}
+        elif op == "config.update":
+            patch = {k: request[k] for k in ("local_cli_approval", "web_file_cards") if k in request}
+            try:
+                saved_cfg = save_config(directory, patch)
+            except ValueError as exc:
+                return error("invalid_request", str(exc))
+            data = {
+                "localCliApproval": saved_cfg["local_cli_approval"],
+                "webFileCards": saved_cfg["web_file_cards"],
+            }
         elif not store:
             return error("unavailable", t("native.service_unavailable", directory=directory))
-        elif op == "session.ticket":
-            if not store.catalog(instance).get("capabilities", {}).get("sessionTickets"):
-                return error("unavailable", t("native.update_helper", directory=directory))
-            lookup = request.get("lookupOnly", False)
-            if type(lookup) is not bool:
-                return error("invalid_request", t("native.invalid_lookup", directory=directory))
-            data = store.chat_ticket(instance, request["cid"], request["path"], request.get("draftToken"),
-                                     lookup_only=lookup)
-        elif op == "session.mode":
-            if not store.catalog(instance).get("capabilities", {}).get("sessionModes"):
-                return error("unavailable", t("native.update_helper", directory=directory))
-            data = store.set_chat_mode(instance, request["cid"], request["path"], request["mode"])
         elif op == "notes.enqueue":
             data = {"note": store.enqueue_note(request["text"], cid=request.get("cid", "*"),
-                                               mode=request.get("mode", "note"), sender=request.get("from", "owner"),
-                                               session_path=request.get("sessionPath"), scope=request.get("scope"))}
+                                               mode=request.get("mode", "note"))}
         elif op == "notes.cancel":
             if not isinstance(request["id"], str):
                 return error("invalid_request", t("native.note_id", directory=directory))
             data = {"note": store.cancel_note(request["id"])}
+        elif op == "extension.heartbeat":
+            catalog = store.catalog(instance)
+            data = native_workspace_request(catalog, {"op": "extension.heartbeat"}, directory=directory)
         elif op in ("fileCards.resolve", "fileCards.reveal"):
             catalog = store.catalog(instance)
             if not catalog.get("fileCardsSupported"):
                 return error("unavailable", t("workspace.update_helper", directory=directory))
-            message = {"op": "fileCards.resolve", "fileRef": request["fileRef"], "chatPath": request["chatPath"]}
+            message = {"op": "fileCards.resolve", "fileRef": request["fileRef"]}
             target = native_workspace_request(catalog, message, directory=directory)
             data = show_target(target, directory=directory) if op == "fileCards.reveal" else target
         elif op == "path.reveal":
@@ -177,11 +318,47 @@ def dispatch(request, directory=None):
             data = native_remove(store.catalog(instance), request, directory=directory)
         elif op == "policy.save":
             catalog = store.catalog(instance)
+            plugin_keys = {item["permissionKey"] for item in catalog.get("plugins", [])}
+            commands_enabled = bool(catalog.get("capabilities", {}).get("command"))
             data = store.save(
                 request["projectId"], request["policy"], request["revision"], catalog["projects"],
-                {item["permissionKey"] for item in catalog.get("plugins", [])},
-                commands=bool(catalog.get("capabilities", {}).get("command")),
+                plugin_keys,
+                commands=commands_enabled,
             )
+            proj_tasks = catalog["projects"][request["projectId"]].get("tasks", {})
+            data["preset"] = infer_permission_preset(
+                data["policy"],
+                tasks=proj_tasks,
+                plugins=plugin_keys,
+                commands=commands_enabled,
+            )
+        elif op == "policy.applyPreset":
+            preset = request["preset"]
+            if not isinstance(preset, str) or preset not in PERMISSION_PRESETS:
+                return error("invalid_preset", t("approval.invalid_preset", directory=directory))
+            catalog = store.catalog(instance)
+            project_id = request["projectId"]
+            if not isinstance(project_id, str) or project_id not in catalog["projects"]:
+                return error("invalid_policy", t("approval.invalid_policy", directory=directory))
+            plugin_keys = {item["permissionKey"] for item in catalog.get("plugins", [])}
+            commands_enabled = bool(catalog.get("capabilities", {}).get("command"))
+            proj_tasks = catalog["projects"][project_id].get("tasks", {})
+            expanded = expand_permission_preset(
+                preset,
+                connection_id=request["connectionId"],
+                tasks=proj_tasks,
+                plugins=plugin_keys,
+                commands=commands_enabled,
+            )
+            data = store.save(
+                project_id,
+                expanded,
+                request["revision"],
+                catalog["projects"],
+                plugin_keys,
+                commands=commands_enabled,
+            )
+            data["preset"] = preset
         elif op == "calls.stop":
             data = store.stop_call(instance, request["id"])
         elif op == "approvals.list":

@@ -1,81 +1,110 @@
+"""Regression tests for removing session tickets, session modes, and reply CLI."""
 import asyncio
+from contextlib import closing, redirect_stderr
+from io import StringIO
 import json
+import os
+import sqlite3
 import tempfile
 import unittest
-import uuid
 from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 
-from gemini_connect.control_store import Problem, Store
+from gemini_connect.cli import main as cli
+from gemini_connect.control_store import Store
+from gemini_connect.file_cards import FileCards
 from gemini_connect.i18n import save_ui_lang_pref
 from gemini_connect.native_host import dispatch
 from gemini_connect.owner_auth import secret_connection_id
-from gemini_connect.service import build_app
+from gemini_connect.service import SERVER_INSTRUCTIONS, build_app
 
 
-class ChatTicketTests(unittest.TestCase):
-    def test_binding_is_per_connection_and_idempotent(self):
+class TicketlessContractTests(unittest.TestCase):
+    def test_server_instructions_omit_session_tickets_and_reply_routing(self):
+        for forbidden in ("GC-XXXX", "session_id", "填入凭证", "会话编号", "构建任务回执"):
+            self.assertNotIn(forbidden, SERVER_INSTRUCTIONS)
+        self.assertIn("_owner_messages", SERVER_INSTRUCTIONS)
+        self.assertIn("interrupted_by_owner", SERVER_INSTRUCTIONS)
+
+    def test_reply_cli_subcommand_is_removed(self):
+        stderr = StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as exc:
+            cli(["reply", "dummy-id", "hello"])
+        self.assertNotEqual(exc.exception.code, 0)
+
+    def test_legacy_sqlite_with_chat_sessions_and_chat_path_opens_cleanly(self):
         with tempfile.TemporaryDirectory() as folder:
-            store = Store(Path(folder) / "store.db")
-            store.sync_links("local", {"link": "Gemini", "other": "CLI"})
-            draft = "draft:" + str(uuid.uuid4())
-            def issue(path, candidate=None):
-                return store.chat_ticket("local", "link", path, candidate)["sessionToken"]
+            db_path = Path(folder) / "control.sqlite3"
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.executescript("""
+                    CREATE TABLE chat_sessions(
+                        cid TEXT NOT NULL, chat_path TEXT NOT NULL, token TEXT NOT NULL UNIQUE,
+                        mode TEXT NOT NULL DEFAULT 'inherit', revision INTEGER NOT NULL DEFAULT 1,
+                        PRIMARY KEY(cid,chat_path));
+                    INSERT INTO chat_sessions VALUES ('cid-1', '/app/old', 'GC-1111-2222-3333', 'disabled', 3);
+                    CREATE TABLE reply_bindings(
+                        reply_id TEXT PRIMARY KEY, instance TEXT NOT NULL, cid TEXT NOT NULL,
+                        session_token TEXT NOT NULL, agent_from TEXT NOT NULL, expires REAL NOT NULL,
+                        note_id TEXT);
+                    CREATE TABLE active_tool_calls(
+                        instance TEXT NOT NULL, id TEXT NOT NULL, project TEXT NOT NULL,
+                        action TEXT NOT NULL, started REAL NOT NULL, summary TEXT, chat_path TEXT,
+                        PRIMARY KEY(instance,id));
+                    CREATE TABLE last_tool_calls(
+                        instance TEXT PRIMARY KEY, id TEXT NOT NULL, project TEXT NOT NULL,
+                        action TEXT NOT NULL, status TEXT NOT NULL, finished REAL NOT NULL, summary TEXT, chat_path TEXT);
+                    CREATE TABLE file_card_refs(
+                        ref TEXT PRIMARY KEY, instance TEXT NOT NULL, chat_path TEXT NOT NULL, path TEXT NOT NULL);
+                    INSERT INTO file_card_refs VALUES (
+                        'gbf_0123456789abcdef0123456789abcdef', 'inst-1', '/app/old', '/tmp/legacy.txt');
+                """)
 
-            token = issue(draft)
-            self.assertRegex(token, r"^GC-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$")
-            self.assertEqual(issue(draft), token)
-            self.assertEqual(issue("/app/A", token), token)
-            self.assertEqual(issue("/app/A"), token)
-            self.assertNotEqual(issue("/app/B"), token)
-            with self.assertRaises(Problem):
-                issue("/app/B", token)
-            with self.assertRaises(Problem):
-                issue("/app/C", token)
-            with self.assertRaises(PermissionError):
-                store.check_chat_ticket("other", token)
-            store.check_chat_ticket("other", None)
+            store = Store(db_path, note_instance="inst-1")
+            self.assertFalse(hasattr(store, "chat_ticket"))
+            self.assertFalse(hasattr(store, "check_chat_ticket"))
+            self.assertFalse(hasattr(store, "set_chat_mode"))
+            self.assertFalse(hasattr(store, "list_chat_sessions"))
+            self.assertFalse(hasattr(store, "issue_reply"))
+            self.assertFalse(hasattr(store, "receive_reply"))
 
-    def test_sibling_gemini_oauth_links_share_ticket_on_same_origin(self):
+            cards = FileCards(store, "inst-1")
+            self.assertEqual(cards.path_for("gbf_0123456789abcdef0123456789abcdef"), "/tmp/legacy.txt")
+            out = {"path": "/tmp/new.txt"}
+            cards.publish("read_file", out)
+            self.assertEqual(len(out["file_cards"]), 1)
+            self.assertEqual(cards.path_for(out["file_cards"][0]["fileRef"]), "/tmp/new.txt")
+
+            with store.tx() as db:
+                cid = store.start_tool_call(db, "inst-1", "demo", "read_file", summary="new.txt")
+            dash = store.dashboard("inst-1")
+            self.assertEqual(len(dash["activeCalls"]), 1)
+            self.assertNotIn("sessionPath", dash["activeCalls"][0])
+            store.finish_tool_call("inst-1", cid, "succeeded")
+            self.assertNotIn("sessionPath", store.dashboard("inst-1")["lastToolCall"])
+
+    def test_direct_tool_calls_without_session_id_and_removed_native_ops(self):
         with tempfile.TemporaryDirectory() as folder:
-            store = Store(Path(folder) / "store.db")
-            store.sync_links("origin-a", {
-                "link-a1": "Gemini · 11111111",
-                "link-a2": "Gemini · 22222222",
-                "cli-1": "CLI",
-            })
-            token = store.chat_ticket("origin-a", "link-a1", "/app/chat-1")["sessionToken"]
-            exact = store.check_chat_ticket("link-a1", token)
-            self.assertEqual(exact["path"], "/app/chat-1")
-            sibling = store.check_chat_ticket("link-a2", token)
-            self.assertEqual(sibling["path"], "/app/chat-1")
-            self.assertEqual(sibling["token"], token)
-            with self.assertRaises(PermissionError):
-                store.check_chat_ticket("link-a2", "GC-0000-0000-0000")
-            with self.assertRaises(PermissionError):
-                store.check_chat_ticket("cli-1", token)
-            store.sync_links("origin-b", {"link-b1": "Gemini · 33333333"})
-            with self.assertRaises(PermissionError):
-                store.check_chat_ticket("link-b1", token)
-
-    def test_missing_ticket_precedes_effects_and_note_delivery(self):
-        with tempfile.TemporaryDirectory() as folder:
-            state, project = Path(folder) / "state", Path(folder) / "demo"
+            base = Path(folder).resolve()
+            state, project = base / "state", base / "demo"
             state.mkdir()
             save_ui_lang_pref(state, "zh-CN")
             project.mkdir()
+            (project / "readme.txt").write_text("hello")
             (state / "projects.json").write_text(json.dumps({"default": "demo", "projects": {
                 "demo": {"root": str(project), "tasks": {}, "instructions": []}}}))
-            origin, secret = "https://tickets.example", "test-connection"
+            origin, secret = "https://ticketless.example", "test-connection"
             cid = secret_connection_id(secret)
             app = build_app(state, 48765, origin, nonce="fixture", plugins=[],
                             auth_mode="secret-url", secret_token=secret)
 
-            def native(op, **fields):
+            def raw_native(op, **fields):
                 with patch("gemini_connect.native_host.health", return_value=(origin, {})):
-                    reply = dispatch({"v": 1, "op": op, **fields}, state)
+                    return dispatch({"v": 1, "op": op, **fields}, state)
+
+            def native(op, **fields):
+                reply = raw_native(op, **fields)
                 self.assertTrue(reply["ok"], reply)
                 return reply["data"]
 
@@ -90,141 +119,75 @@ class ChatTicketTests(unittest.TestCase):
                         return reply.json()["result"]
 
                     tools = (await request("tools/list"))["tools"]
-                    self.assertTrue(all("session_id" in tool["inputSchema"]["properties"] for tool in tools))
-                    native("policy.save", projectId="demo", revision=0, policy=dict(
-                        connectionId=cid, read="allow", write="allow", delete="deny", command="ask",
-                        push="deny", power="deny", tasks={}, plugins={}))
-                    token = native("session.ticket", cid=cid, path="/app/A")["sessionToken"]
-                    native("notes.enqueue", text="补充", cid=cid, sessionPath="/app/A")
-                    args = {"path": "out.txt", "content": "ok"}
-                    for extra in ({}, {"session_id": "invalid"}, {"session_token": "invalid"}):
-                        result = await request("tools/call", name="write_file", arguments={**args, **extra})
-                        self.assertTrue(result["isError"])
-                        self.assertIn("填入凭证", result["content"][0]["text"])
-                        self.assertFalse((project / "out.txt").exists())
-                        self.assertEqual(native("dashboard.get")["ownerNotes"][0]["status"], "queued")
-                    # 新参数 session_id 可正常通过
-                    result = await request("tools/call", name="write_file", arguments={**args, "session_id": token})
-                    self.assertFalse(result["isError"], result)
-                    self.assertEqual((project / "out.txt").read_text(), "ok")
-                    # 兼容旧参数 session_token 仍可通过
-                    result_legacy = await request("tools/call", name="write_file", arguments={"path": "out2.txt", "content": "legacy", "session_token": token})
-                    self.assertFalse(result_legacy["isError"], result_legacy)
-                    self.assertEqual((project / "out2.txt").read_text(), "legacy")
-            asyncio.run(exercise())
-
-    def test_session_modes_isolate_concurrent_chats_and_respect_project_deny(self):
-        with tempfile.TemporaryDirectory() as folder:
-            state, project = Path(folder) / "state", Path(folder) / "demo"
-            state.mkdir()
-            save_ui_lang_pref(state, "zh-CN")
-            project.mkdir()
-            (project / "readme.txt").write_text("hello")
-            (state / "projects.json").write_text(json.dumps({"default": "demo", "projects": {
-                "demo": {"root": str(project), "tasks": {}, "instructions": []}}}))
-            origin, secret = "https://modes.example", "session-modes-test"
-            cid = secret_connection_id(secret)
-            app = build_app(state, 48766, origin, nonce="fixture", plugins=[],
-                            auth_mode="secret-url", secret_token=secret)
-
-            def native(op, **fields):
-                with patch("gemini_connect.native_host.health", return_value=(origin, {})):
-                    reply = dispatch({"v": 1, "op": op, **fields}, state)
-                self.assertTrue(reply["ok"], reply)
-                return reply["data"]
-
-            async def exercise():
-                async with app.router.lifespan_context(app), httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app), base_url=origin,
-                    headers={"Accept": "application/json, text/event-stream"},
-                ) as client:
-                    async def call_tool(name, **arguments):
-                        reply = await client.post("/mcp/" + secret, json={
-                            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                            "params": {"name": name, "arguments": arguments}})
-                        return reply.json()["result"]
-
-                    native("policy.save", projectId="demo", revision=0, policy=dict(
-                        connectionId=cid, read="allow", write="allow", delete="deny", command="ask",
-                        push="deny", power="deny", tasks={}, plugins={}))
-                    token_a = native("session.ticket", cid=cid, path="/app/A")["sessionToken"]
-                    token_b = native("session.ticket", cid=cid, path="/app/B")["sessionToken"]
-
-                    # A 设为仅只读，B 保持继承默认（可写）
-                    updated_a = native("session.mode", cid=cid, path="/app/A", mode="readonly")
-                    self.assertEqual(updated_a["mode"], "readonly")
-                    self.assertEqual(updated_a["revision"], 2)
+                    self.assertTrue(tools)
+                    self.assertTrue(all("session_id" not in tool["inputSchema"].get("properties", {}) for tool in tools))
 
                     dash = native("dashboard.get")
-                    self.assertTrue(dash["capabilities"].get("sessionModes"))
-                    sessions_by_path = {s["path"]: s for s in dash["chatSessions"]}
-                    self.assertEqual(sessions_by_path["/app/A"]["mode"], "readonly")
-                    self.assertEqual(sessions_by_path["/app/B"]["mode"], "inherit")
-                    self.assertNotIn("token", sessions_by_path["/app/A"])
-                    self.assertNotIn("sessionToken", sessions_by_path["/app/A"])
+                    self.assertNotIn("chatSessions", dash)
+                    self.assertNotIn("sessionTickets", dash["capabilities"])
+                    self.assertNotIn("sessionModes", dash["capabilities"])
+                    self.assertNotIn("ownerNoteScopes", dash["capabilities"])
 
-                    # 并发验证：A 读成功、A 写被拒；B 读成功、B 写成功
-                    read_a, write_a, read_b, write_b = await asyncio.gather(
-                        call_tool("read_file", path="readme.txt", session_token=token_a),
-                        call_tool("write_file", path="a.txt", content="from-a", session_token=token_a),
-                        call_tool("read_file", path="readme.txt", session_token=token_b),
-                        call_tool("write_file", path="b.txt", content="from-b", session_token=token_b),
-                    )
-                    self.assertFalse(read_a["isError"], read_a)
-                    result_a = json.loads(read_a["content"][0]["text"])
-                    (card_a,) = result_a["file_cards"]
-                    self.assertIn(card_a["fileRef"], result_a["file_card_reply"]["block"])
-                    target_a = await asyncio.to_thread(
-                        native, "fileCards.resolve", fileRef=card_a["fileRef"], chatPath="/app/A")
-                    self.assertEqual(target_a, {"path": str(project / "readme.txt"), "kind": "file"})
-                    self.assertTrue(write_a["isError"])
-                    self.assertIn("仅只读", write_a["content"][0]["text"])
-                    self.assertFalse((project / "a.txt").exists())
-                    self.assertFalse(read_b["isError"], read_b)
-                    self.assertFalse(write_b["isError"], write_b)
-                    self.assertEqual((project / "b.txt").read_text(), "from-b")
+                    for removed_op, fields in (
+                        ("session.ticket", {"cid": cid, "path": "/app/A"}),
+                        ("session.mode", {"cid": cid, "path": "/app/A", "mode": "readonly"}),
+                    ):
+                        resp = raw_native(removed_op, **fields)
+                        self.assertFalse(resp["ok"], resp)
+                        self.assertEqual(resp["error"]["code"], "unsupported")
 
-                    # A 设为 disabled：A 连读也被拒，B 仍可读
-                    native("session.mode", cid=cid, path="/app/A", mode="disabled")
-                    dis_a = await call_tool("read_file", path="readme.txt", session_token=token_a)
-                    ok_b = await call_tool("read_file", path="readme.txt", session_token=token_b)
-                    self.assertTrue(dis_a["isError"])
-                    self.assertIn("暂停", dis_a["content"][0]["text"])
-                    self.assertFalse(ok_b["isError"], ok_b)
+                    native("policy.save", projectId="demo", revision=0, policy=dict(
+                        connectionId=cid, read="allow", write="allow", delete="deny", command="allow",
+                        push="deny", power="deny", tasks={}, plugins={}))
 
-                    # A 设为 ask：写操作降级为 pending 审批，A 切回 readonly 时仅 A 的待审批变 stale，不影响 B
-                    native("session.mode", cid=cid, path="/app/A", mode="ask")
-                    native("session.mode", cid=cid, path="/app/B", mode="ask")
-                    pend_a = await call_tool("write_file", path="a_ask.txt", content="1", session_token=token_a)
-                    pend_b = await call_tool("write_file", path="b_ask.txt", content="2", session_token=token_b)
-                    aid_a = pend_a["structuredContent"]["id"]
-                    aid_b = pend_b["structuredContent"]["id"]
-                    self.assertEqual(pend_a["structuredContent"]["status"], "pending")
-                    self.assertEqual(pend_b["structuredContent"]["status"], "pending")
-                    cards = {card["id"]: card for card in native("approvals.list")["items"]}
-                    self.assertEqual(cards[aid_b]["allowOptions"], [])
-                    with self.assertRaisesRegex(Problem, "只支持单次"):
-                        Store(state / "control.sqlite3").decide(aid_b, "allow_all", instance=origin)
+                    # Direct write & read succeed without any session_id
+                    write_res = await request("tools/call", name="write_file",
+                                              arguments={"path": "out.txt", "content": "ok"})
+                    self.assertFalse(write_res["isError"], write_res)
+                    self.assertEqual((project / "out.txt").read_text(), "ok")
 
-                    native("session.mode", cid=cid, path="/app/A", mode="readonly")
-                    st_a = await call_tool("approval_status", id=aid_a, session_token=token_a)
-                    st_b = await call_tool("approval_status", id=aid_b, session_token=token_b)
-                    self.assertEqual(st_a["structuredContent"]["status"], "stale")
-                    self.assertEqual(st_b["structuredContent"]["status"], "pending")
-                    self.assertFalse((project / "a_ask.txt").exists())
-                    self.assertFalse((project / "b_ask.txt").exists())
-                    native("approvals.decide", id=aid_b, decision="allow_once")
-                    async with asyncio.timeout(5):
-                        while not (project / "b_ask.txt").exists():
-                            await asyncio.sleep(0.05)
-                    self.assertEqual((project / "b_ask.txt").read_text(), "2")
+                    await asyncio.to_thread(native, "extension.heartbeat")
+                    read_res = await request("tools/call", name="read_file", arguments={"path": "readme.txt"})
+                    self.assertFalse(read_res["isError"], read_res)
+                    read_data = json.loads(read_res["content"][0]["text"])
+                    (card,) = read_data["file_cards"]
+                    self.assertIn(card["fileRef"], read_data["file_card_reply"]["block"])
+                    resolved = await asyncio.to_thread(native, "fileCards.resolve", fileRef=card["fileRef"])
+                    self.assertEqual(resolved, {"path": str(project / "readme.txt"), "kind": "file"})
 
-                    # 项目明确禁止优先：项目 write="deny" 时，即使 B 是 inherit 也拒绝写入
-                    native("session.mode", cid=cid, path="/app/B", mode="inherit")
+                    # run_command no longer injects GEMINI_CONNECT_REPLY_ID
+                    env_cmd = ('Write-Output $env:GEMINI_CONNECT_REPLY_ID' if os.name == "nt"
+                               else 'printf %s "${GEMINI_CONNECT_REPLY_ID:-}"')
+                    cmd_res = await request("tools/call", name="run_command", arguments={"command": env_cmd})
+                    self.assertFalse(cmd_res["isError"], cmd_res)
+                    self.assertEqual(cmd_res["structuredContent"]["stdout_tail"].strip(), "")
+
+                    # Approval flow still works when project policy is "ask"
                     native("policy.save", projectId="demo", revision=1, policy=dict(
+                        connectionId=cid, read="allow", write="ask", delete="deny", command="ask",
+                        push="deny", power="deny", tasks={}, plugins={}))
+                    pending = await request("tools/call", name="write_file",
+                                            arguments={"path": "gated.txt", "content": "approved"})
+                    self.assertFalse(pending["isError"], pending)
+                    aid = pending["structuredContent"]["id"]
+                    self.assertEqual(pending["structuredContent"]["status"], "pending")
+                    native("approvals.decide", id=aid, decision="allow_once")
+                    async with asyncio.timeout(5):
+                        while not (project / "gated.txt").exists():
+                            await asyncio.sleep(0.05)
+                    self.assertEqual((project / "gated.txt").read_text(), "approved")
+
+                    # Project deny still blocks writes
+                    native("policy.save", projectId="demo", revision=2, policy=dict(
                         connectionId=cid, read="allow", write="deny", delete="deny", command="ask",
                         push="deny", power="deny", tasks={}, plugins={}))
-                    denied_b = await call_tool("write_file", path="b_denied.txt", content="no", session_token=token_b)
-                    self.assertTrue(denied_b["isError"])
-                    self.assertFalse((project / "b_denied.txt").exists())
+                    denied = await request("tools/call", name="write_file",
+                                           arguments={"path": "blocked.txt", "content": "no"})
+                    self.assertTrue(denied["isError"])
+                    self.assertFalse((project / "blocked.txt").exists())
+
             asyncio.run(exercise())
+
+
+if __name__ == "__main__":
+    unittest.main()

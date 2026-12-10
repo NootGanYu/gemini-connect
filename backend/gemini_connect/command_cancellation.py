@@ -5,7 +5,8 @@ import anyio
 from mcp import types
 from mcp.server.auth.middleware.auth_context import get_access_token
 
-from .permission_engine import secret_url_subject
+from .owner_auth import LOCAL_CONNECTION_ID
+from .permission_engine import request_channel, secret_url_subject
 
 MAX_NOTIFICATION = 8192
 
@@ -30,12 +31,17 @@ class CommandCancellation:
         )
 
     def install(self, app, path):
-        route = next(route for route in app.routes if getattr(route, "path", None) == path)
+        route = next((route for route in app.routes if getattr(route, "path", None) == path), None)
+        if route is None:
+            return
         original = route.app
 
         async def endpoint(scope, receive, send):
-            token = get_access_token()
-            subject = token.subject if token is not None else secret_url_subject.get()
+            if request_channel.get() == "local":
+                subject = LOCAL_CONNECTION_ID
+            else:
+                token = get_access_token()
+                subject = token.subject if token is not None else secret_url_subject.get()
             if scope.get("method") != "POST" or not subject or not self.calls:
                 return await original(scope, receive, send)
             body = bytearray()

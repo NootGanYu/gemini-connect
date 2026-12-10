@@ -38,7 +38,7 @@ def resolve_target(value, project_id, projects, *, account_access=False, directo
         if any(resolved.is_relative_to(p) for p in private):
             raise RevealError("invalid_path", t("reveal.credentials", directory=directory))
         if not account_access:
-            roots = [root_path] if root_path is not None else [Path(entry["root"]) for entry in entries.values()]
+            roots = [root_path.resolve()] if root_path is not None else [Path(entry["root"]).resolve() for entry in entries.values()]
             if not any(resolved.is_relative_to(root) for root in roots):
                 raise RevealError("outside_workspace", t("reveal.outside_workspace", directory=directory))
         try:
@@ -55,10 +55,17 @@ def resolve_target(value, project_id, projects, *, account_access=False, directo
             raise RevealError("invalid_path", t("reveal.regular_only", directory=directory))
         return {"path": str(resolved), "kind": kind}
 
-    home = Path.home()
-    private = (home / ".config", home / ".ssh", home / ".gnupg", home / ".aws",
-               home / ".kube", home / ".mozilla", home / ".codex/auth.json",
-               home / ".local/state/gemini-connect", home / "snap/firefox/common/.mozilla")
+    home = Path.home().resolve()
+    private = tuple(
+        p.resolve()
+        for p in (
+            home / ".config", home / ".ssh", home / ".gnupg", home / ".aws",
+            home / ".kube", home / ".mozilla", home / ".codex/auth.json",
+            home / ".local/state/gemini-connect", home / "snap/firefox/common/.mozilla",
+            home / "Library/Application Support/Gemini Connect",
+            home / "Library/Application Support/Gemini Bridge",
+        )
+    )
     path = Path(value)
     if path.is_absolute():
         return _resolve_in_root(path, None)
@@ -88,9 +95,19 @@ def resolve_target(value, project_id, projects, *, account_access=False, directo
         raise
 
 
+def _macos_open_bin():
+    opener = shutil.which("open")
+    if opener:
+        return opener
+    default = Path("/usr/bin/open")
+    return str(default) if default.is_file() else None
+
+
 def desktop_available():
     if sys.platform == "win32":
         return (Path(os.environ["SystemRoot"]) / "explorer.exe").is_file()
+    if sys.platform == "darwin":
+        return bool(_macos_open_bin())
     return (sys.platform.startswith("linux") and bool(os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"))
             and bool(shutil.which("gdbus") or shutil.which("xdg-open")))
 
@@ -133,6 +150,14 @@ def show_target(data, *, directory=None):
     quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if sys.platform == "win32":
         reveal_windows(path, kind, directory=directory)
+    elif sys.platform == "darwin":
+        opener = _macos_open_bin()
+        if not opener:
+            raise RevealError("unavailable", t("reveal.no_manager", directory=directory))
+        try:
+            subprocess.Popen([opener, "-R", str(path)], start_new_session=True, **quiet)
+        except OSError as exc:
+            raise RevealError("unavailable", t("reveal.manager_no_response", directory=directory)) from exc
     else:
         delivered = False
         if bus := shutil.which("gdbus"):
