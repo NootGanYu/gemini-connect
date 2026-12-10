@@ -159,7 +159,10 @@ class DesktopUiTests(unittest.TestCase):
             body = resp.read()
             self.assertEqual(resp.status, 200)
             self.assertEqual(resp.getheader("Cache-Control"), "no-store")
-            self.assertIn(b"desktop-bar", body)
+            self.assertIn(b"tab-connect", body)
+            self.assertIn(b"tab-workspaces", body)
+            self.assertIn(b"tab-activity", body)
+            self.assertNotIn(b"desktop-bar", body)
 
             # 非法 Host 头必须被 403 拒绝（防止 DNS Rebinding）
             conn.request("GET", "/index.html?desktop=1", headers={"Host": "evil.example.com"})

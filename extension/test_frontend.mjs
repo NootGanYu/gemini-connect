@@ -12,19 +12,23 @@ import { scanGeminiConsentCards } from "./src/consent_detector.js";
 import { setLangPref as setUiLangPref } from "./src/i18n.js";
 import { MockWorkbenchBackend } from "./src/mock_fixtures.js";
 
-// 既有前端回归用例断言简体中文文案，此处显式锁定 zh-CN；末尾第 15 节另行验证 en 模式渲染
+// 既有前端回归用例断言简体中文文案，此处显式锁定 zh-CN；末尾第 15 / 19 节另行验证 en 模式渲染
+globalThis.__GEMINI_CONNECT_SKIP_AUTOBOOT__ = true;
 setUiLangPref("zh-CN", { persistLocal: false, silent: true });
 import {
   describePolicySummary,
   formatAction,
   formatInstallCommand,
+  inferPermissionPreset,
   isWindowsPlatform,
-  renderActivityPanel,
-  renderApprovalsPanel,
-  renderOverviewPanel,
+  renderActivityHubPanel,
+  renderConnectPanel,
   renderOwnerNotesSection,
+  renderProxyWizardModal,
+  renderWorkspacesPanel,
   sampleProjectPath,
 } from "./src/renderers.js";
+import { TABS, createConsoleController } from "./src/panel.js";
 import {
   activateGeminiConnector,
   compareReleaseVersions,
@@ -62,6 +66,21 @@ class MockElement {
       getPropertyValue: (k) => styleProps.get(k) || "",
       removeProperty: (k) => styleProps.delete(k),
     };
+    const toDataAttr = (prop) => "data-" + String(prop).replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
+    this.dataset = new Proxy(
+      {},
+      {
+        get: (_t, prop) => this.getAttribute(toDataAttr(prop)) ?? undefined,
+        set: (_t, prop, val) => {
+          this.setAttribute(toDataAttr(prop), String(val));
+          return true;
+        },
+        deleteProperty: (_t, prop) => {
+          this.removeAttribute(toDataAttr(prop));
+          return true;
+        },
+      }
+    );
   }
 
   get className() {
@@ -782,7 +801,7 @@ function makeDoc(...cards) {
   ]) {
     mockApprovals = [{ id: "apr_write", action: "write_file", projectId: "demo", status: "pending", ...options }];
     await overlay.refresh(false);
-    renderApprovalsPanel(panel, { dashboard: mockDash, approvals: mockApprovals, decidingIds: new Set() }, {});
+    renderActivityHubPanel(panel, { dashboard: mockDash, approvals: mockApprovals, decidingIds: new Set(), activities: [] }, {});
     for (const group of [topHost._shadow.querySelector(".gc-apr-actions"), panel.querySelector(".btn-group")]) {
       assert.deepEqual(group.querySelectorAll("button").map((button) => button.textContent), expected);
     }
@@ -1544,7 +1563,7 @@ function makeDoc(...cards) {
   assert.equal(projects[0].isDefault, true, "移除原默认工作区后应自动将顺延工作区设为默认");
   assert.ok(topRm._shadow.querySelector(".gc-proj-trigger")?.textContent.includes("video-kit"), "移除当前选中工作区后应切换到顺延工作区");
 
-  // 总览面板（桌面伴侣/扩展侧栏）移除按钮与二次确认交互验证
+  // 工作区视图（桌面伴侣/扩展侧栏）移除按钮与二次确认交互验证
   const ovDoc = makeDoc();
   globalThis.document = ovDoc;
   const ovContainer = ovDoc.createElement("div");
@@ -1553,31 +1572,32 @@ function makeDoc(...cards) {
     transportError: null,
     dashboard: ovDash,
     selectedConnectionId: "conn_ws",
+    selectedProjectId: "video-kit",
     removingProjectConfirmId: null,
     removingProjectId: null,
   };
   let ovConfirmedId = null;
   const ovHandlers = {
-    onOpenProjectPermissions() {},
+    onSelectProject() {},
     onRequestRemoveProject(pid) {
       ovState.removingProjectConfirmId = pid;
-      renderOverviewPanel(ovContainer, ovState, ovHandlers);
+      renderWorkspacesPanel(ovContainer, ovState, ovHandlers);
     },
     onCancelRemoveProject() {
       ovState.removingProjectConfirmId = null;
-      renderOverviewPanel(ovContainer, ovState, ovHandlers);
+      renderWorkspacesPanel(ovContainer, ovState, ovHandlers);
     },
     onConfirmRemoveProject(pid) {
       ovConfirmedId = pid;
     },
   };
-  renderOverviewPanel(ovContainer, ovState, ovHandlers);
+  renderWorkspacesPanel(ovContainer, ovState, ovHandlers);
   const ovRemoveBtn = ovContainer
     .querySelectorAll('[data-action="remove-workspace"]')
     .find((b) => b.getAttribute("data-project-id") === "video-kit");
-  assert.ok(ovRemoveBtn, "总览项目卡应显示移除按钮");
+  assert.ok(ovRemoveBtn, "工作区卡应显示移除按钮");
   ovRemoveBtn.click();
-  assert.ok(ovContainer.textContent.includes("不删本地目录"), "总览确认态应明确提示不会删除本地目录");
+  assert.ok(ovContainer.textContent.includes("不删本地目录"), "确认态应明确提示不会删除本地目录");
   ovContainer
     .querySelectorAll('[data-action="confirm-remove-workspace"]')
     .find((b) => b.getAttribute("data-project-id") === "video-kit")
@@ -2395,7 +2415,7 @@ function makeDoc(...cards) {
       onCancelNote: (id) => { cancelledIds.push(id); },
     }
   );
-  assert.ok(section.textContent.includes("中途插话"));
+  assert.ok(section.textContent.includes("全局提示"));
   assert.ok(section.textContent.includes("排队中 1"));
   assert.ok(section.textContent.includes("已送达"));
   const sendBtn = section.querySelector('[data-action="note-send"]');
@@ -3116,16 +3136,17 @@ function makeDoc(...cards) {
     ov.destroy();
   }
 
-  // 14B. 侧边栏活动列表 renderActivityPanel：approved 应渲染为「已批准」且 data-tone="allow"
+  // 14B. 侧边栏审批与活动视图 renderActivityHubPanel：approved 应渲染为「已批准」且 data-tone="allow"
   const sideDoc = makeDoc();
   globalThis.document = sideDoc;
   const sideContainer = new MockElement("div");
-  renderActivityPanel(
+  renderActivityHubPanel(
     sideContainer,
     {
       transportError: null,
       activityUnsupported: false,
       activityError: null,
+      approvals: [],
       activities: [approvedItem],
       expandedActivityIds: new Set(),
       activityNextCursor: null,
@@ -3172,12 +3193,13 @@ function makeDoc(...cards) {
   assert.equal(enSummary.mode, "custom");
   assert.ok(enSummary.label.includes("Delete"), `英文模式摘要应包含 Delete，实际为：${enSummary.label}`);
   const enActBox = new MockElement("div");
-  renderActivityPanel(
+  renderActivityHubPanel(
     enActBox,
     {
       transportError: null,
       activityUnsupported: false,
       activityError: null,
+      approvals: [],
       activities: [{ id: "a1", action: "apply_patch", status: "approved", projectId: "demo", createdAt: "2026-12-08T00:00:00Z", summary: "ok" }],
       expandedActivityIds: new Set(),
       activityNextCursor: null,
@@ -3767,4 +3789,453 @@ function makeDoc(...cards) {
   }
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat)");
+// ============================================================================
+// 19. Ticket 08 主控制台 3 视图、图形代理向导与扩展侧边栏同构回归（Seam 3）
+// ============================================================================
+{
+  setUiLangPref("zh-CN", { persistLocal: false, silent: true });
+
+  const extDir = path.dirname(fileURLToPath(import.meta.url));
+  const indexHtml = fs.readFileSync(path.join(extDir, "src/index.html"), "utf8");
+
+  // 19A. 3 视图结构与零旧 4 Tab / 折叠栏死代码校验
+  assert.deepEqual(TABS, ["connect", "workspaces", "activity"], "主控制台必须仅包含 3 个视图");
+  assert.ok(indexHtml.includes('id="tab-connect"'));
+  assert.ok(indexHtml.includes('id="tab-workspaces"'));
+  assert.ok(indexHtml.includes('id="tab-activity"'));
+  assert.ok(indexHtml.includes('id="panel-connect"'));
+  assert.ok(indexHtml.includes('id="panel-workspaces"'));
+  assert.ok(indexHtml.includes('id="panel-activity"'));
+  assert.ok(indexHtml.includes('id="wizard-modal"'));
+  for (const obsolete of [
+    'id="desktop-bar"',
+    'id="tab-approvals"',
+    'id="tab-permissions"',
+    'id="tab-overview"',
+    'id="panel-overview"',
+    "desktop-compat-auth",
+    "session.ticket",
+    "session.mode",
+  ]) {
+    assert.equal(indexHtml.includes(obsolete), false, `index.html 不得残留旧元素：${obsolete}`);
+  }
+
+  const renderersMod = await import("./src/renderers.js");
+  for (const oldFn of ["renderOverviewPanel", "renderPermissionsPanel", "renderApprovalsPanel", "renderActivityPanel"]) {
+    assert.equal(oldFn in renderersMod, false, `renderers.js 不应再保留旧 4 Tab 死函数：${oldFn}`);
+  }
+
+  function makeConsoleDoc() {
+    const doc = makeDoc();
+    const shell = doc.createElement("div");
+    shell.className = "shell";
+    const addNode = (tag, id, attrs = {}) => {
+      const n = doc.createElement(tag);
+      n.setAttribute("id", id);
+      for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+      shell.append(n);
+      return n;
+    };
+    addNode("span", "service-pill", { "data-state": "loading" });
+    addNode("span", "service-label");
+    addNode("button", "pin-toggle", { hidden: "true" });
+    addNode("button", "lang-toggle").append(addNode("span", "lang-label"));
+    addNode("button", "theme-toggle").append(addNode("svg", "theme-icon"));
+    addNode("button", "refresh-btn");
+    const previewBar = addNode("section", "preview-bar");
+    previewBar.hidden = true;
+    previewBar.append(addNode("select", "scenario-select"));
+    const banner = addNode("div", "global-banner");
+    banner.hidden = true;
+    addNode("button", "tab-connect", { role: "tab", "aria-selected": "true" });
+    addNode("button", "tab-workspaces", { role: "tab", "aria-selected": "false" });
+    const tabAct = addNode("button", "tab-activity", { role: "tab", "aria-selected": "false" });
+    const badgeAct = addNode("span", "badge-activity");
+    badgeAct.hidden = true;
+    tabAct.append(badgeAct);
+    const callout = addNode("button", "pending-callout");
+    callout.hidden = true;
+    callout.append(addNode("span", "pending-callout-text"));
+    addNode("section", "panel-connect", { role: "tabpanel" });
+    const pWs = addNode("section", "panel-workspaces", { role: "tabpanel" });
+    pWs.hidden = true;
+    const pAct = addNode("section", "panel-activity", { role: "tabpanel" });
+    pAct.hidden = true;
+    const wizModal = addNode("div", "wizard-modal");
+    wizModal.hidden = true;
+    const toast = addNode("div", "toast");
+    toast.hidden = true;
+    doc.body.append(shell);
+    globalThis.document = doc;
+    return doc;
+  }
+
+  // 19B. 桌面伴侣模式：3 视图切换、服务启停、本机 CLI 卡片、自启、远程卡片、OAuth 默认隐藏、密钥轮换保权限
+  {
+    const doc = makeConsoleDoc();
+    const mock = new MockWorkbenchBackend("pending", {
+      latencyMs: 0,
+      cliConfigured: false,
+      autostartSupported: true,
+      autostartInstalled: false,
+      cloudflaredInstalled: false,
+      activeCalls: [
+        {
+          id: "call_live_cli_1",
+          connectionId: "local-cli",
+          source: "Local Gemini CLI",
+          projectId: "acme-web",
+          action: "run_command",
+          summary: "pytest -q",
+        },
+      ],
+    });
+    const copied = [];
+    const ctrl = createConsoleController({
+      doc,
+      backend: mock,
+      isDesktop: true,
+      isLive: true,
+      confirmFn: () => true,
+      clipboardWrite: async (text) => {
+        copied.push(text);
+      },
+      enableTimers: false,
+    });
+    await ctrl.refreshAll(true);
+
+    // 默认停在 Connect 视图
+    assert.equal(ctrl.state.activeTab, "connect");
+    assert.equal(doc.getElementById("panel-connect").hidden, false);
+    assert.equal(doc.getElementById("panel-workspaces").hidden, true);
+    assert.equal(doc.getElementById("panel-activity").hidden, true);
+    assert.equal(doc.getElementById("pending-callout").hidden, false, "存在待审批时在接入页应展示顶部提醒胶囊");
+
+    // 本机 CLI 卡片：推荐标识、一键接入、审批策略切换、macOS 自启
+    const connectPanel = doc.getElementById("panel-connect");
+    const localCard = connectPanel.querySelector('[data-card="local-cli"]');
+    assert.ok(localCard, "接入页应渲染本机 Gemini CLI 推荐卡片");
+    assert.ok(localCard.textContent.includes("推荐"));
+    assert.ok(localCard.textContent.includes("http://127.0.0.1:47645/mcp/local"));
+    assert.equal(localCard.querySelector('[data-cli-status]')?.getAttribute("data-cli-status"), "not_configured");
+
+    // 一键接入 Gemini CLI -> synced -> 卸载 -> not_configured
+    localCard.querySelector('[data-action="cli-install"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(
+      connectPanel.querySelector('[data-cli-status]')?.getAttribute("data-cli-status"),
+      "synced",
+      "点击一键接入后 CLI 状态应变为 synced"
+    );
+    connectPanel.querySelector('[data-action="cli-uninstall"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(
+      connectPanel.querySelector('[data-cli-status]')?.getAttribute("data-cli-status"),
+      "not_configured",
+      "点击卸载接入后 CLI 状态应回到 not_configured"
+    );
+
+    // 本机通道审批策略切换 delegate_cli -> desktop_approval
+    const approvalGroup = connectPanel.querySelector('[data-control="local-cli-approval"]');
+    const desktopApprovalBtn = approvalGroup.querySelector('[data-value="desktop_approval"]');
+    assert.ok(desktopApprovalBtn);
+    desktopApprovalBtn.click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(mock.state.dashboard.localChannel.approvalMode, "desktop_approval");
+    assert.equal(
+      connectPanel.querySelector('[data-control="local-cli-approval"]')?.querySelector('[data-value="desktop_approval"]')?.getAttribute("aria-checked"),
+      "true"
+    );
+
+    // macOS 开机自启开启/关闭
+    connectPanel.querySelector('[data-action="autostart-toggle"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(mock.state.desktopMeta.autostart.installed, true);
+    assert.equal(
+      connectPanel.querySelector('[data-action="autostart-toggle"]')?.getAttribute("aria-pressed"),
+      "true"
+    );
+    connectPanel.querySelector('[data-action="autostart-toggle"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(mock.state.desktopMeta.autostart.installed, false);
+
+    // 服务启停按钮
+    connectPanel.querySelector('[data-action="service-stop"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(mock.state.desktopMeta.lifecycle, "stopped");
+    connectPanel.querySelector('[data-action="service-start"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(mock.state.desktopMeta.lifecycle, "running");
+
+    // 远程卡片：默认 secret-url 模式下 OAuth 配对区必须隐藏；可复制 mcpEndpoint；轮换密钥保留既有工作区权限
+    assert.equal(connectPanel.querySelector('[data-section="oauth-pairing"]'), null, "默认 secret-url 模式下 OAuth 配对区必须隐藏");
+    const oldEndpoint = connectPanel.querySelector('[data-field="remote-mcp-endpoint"]')?.textContent;
+    assert.ok(oldEndpoint && oldEndpoint.includes("/mcp/sec_"), `应展示有效远程 MCP 接入地址，实际：${oldEndpoint}`);
+    connectPanel.querySelector('[data-action="copy-remote-endpoint"]').click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(copied[copied.length - 1], oldEndpoint, "点击复制应复制当前有效远程 MCP 地址");
+
+    const policiesCountBeforeRotate = mock.state.dashboard.policies.length;
+    connectPanel.querySelector('[data-action="rotate-remote-secret"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    const newEndpoint = connectPanel.querySelector('[data-field="remote-mcp-endpoint"]')?.textContent;
+    assert.ok(newEndpoint && newEndpoint !== oldEndpoint, "轮换密钥后 MCP 接入地址必须更新");
+    assert.equal(mock.state.dashboard.policies.length, policiesCountBeforeRotate, "轮换密钥后既有工作区权限策略必须完整保留");
+
+    // 远程文件卡片门控（auto -> off -> on）
+    connectPanel.querySelector('[data-control="web-file-cards"]').querySelector('[data-value="off"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(mock.state.dashboard.webFileCards, "off");
+    connectPanel.querySelector('[data-control="web-file-cards"]').querySelector('[data-value="on"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(mock.state.dashboard.webFileCards, "on");
+
+    // 19D. 图形化代理配置向导全路径
+    connectPanel.querySelector('[data-action="open-proxy-wizard"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    const wizHost = doc.getElementById("wizard-modal");
+    assert.equal(wizHost.hidden, false, "点击代理向导按钮应打开图形向导");
+    // Cloudflare 模式下 cloudflared 缺失时应显示安装指引
+    assert.equal(
+      wizHost.querySelector('[data-wizard-cloudflared]')?.getAttribute("data-wizard-cloudflared"),
+      "missing",
+      "cloudflared 未安装时应提示缺失"
+    );
+    assert.ok(wizHost.textContent.includes("brew install cloudflared"), "应显示对应平台 cloudflared 安装命令");
+
+    // 高级安全选项默认折叠，OAuth 开关默认关闭
+    const advDetails = wizHost.querySelector('[data-wizard-advanced="1"]');
+    assert.ok(advDetails, "远程模式下应提供高级安全选项折叠区");
+    assert.equal(advDetails.open, false, "高级安全选项必须默认折叠");
+    assert.equal(wizHost.querySelector('[data-wizard-field="enable-oauth"]').checked, false, "OAuth 高级开关必须默认关闭");
+
+    // 切换为自建反代 -> 自动生成 Nginx 模板 -> 切 Caddy -> 复制模板
+    wizHost.querySelector('[data-proxy-mode="self_hosted"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    const originInput = wizHost.querySelector('[data-wizard-field="origin"]');
+    originInput.value = "https://mcp.example.com";
+    originInput.dispatchEvent({ type: "input" });
+    await new Promise((r) => setTimeout(r, 15));
+    const nginxCode = wizHost.querySelector('[data-wizard-template-code="1"]')?.textContent || "";
+    assert.ok(nginxCode.includes("access_log off;"), "Nginx 模板应包含关闭 /mcp/ 访问日志配置");
+    assert.ok(nginxCode.includes("proxy_buffering off;"), "Nginx 模板应包含 Streamable HTTP 禁用缓冲头");
+
+    wizHost.querySelector('[data-control="wizard-template-kind"]').querySelector('[data-value="caddy"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    const caddyCode = wizHost.querySelector('[data-wizard-template-code="1"]')?.textContent || "";
+    assert.ok(caddyCode.includes("log_skip /mcp/*"), "Caddy 模板应跳过 /mcp/* 访问日志");
+    assert.ok(caddyCode.includes("flush_interval -1"), "Caddy 模板应包含 Streamable HTTP 即时刷新配置");
+
+    wizHost.querySelector('[data-action="wizard-copy-template"]').click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(copied[copied.length - 1], caddyCode, "点击复制模板应复制当前 Caddy 模板内容");
+
+    // 公网 /healthz 探活成功与失败反馈
+    wizHost.querySelector('[data-action="wizard-probe"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(
+      wizHost.querySelector('[data-wizard-probe-result]')?.getAttribute("data-wizard-probe-result"),
+      "ok",
+      "有效域名探活应显示成功状态"
+    );
+
+    const originInput2 = wizHost.querySelector('[data-wizard-field="origin"]');
+    originInput2.value = "https://fail.example.com";
+    originInput2.dispatchEvent({ type: "input" });
+    await new Promise((r) => setTimeout(r, 15));
+    wizHost.querySelector('[data-action="wizard-probe"]').click();
+    await new Promise((r) => setTimeout(r, 15));
+    const failProbe = wizHost.querySelector('[data-wizard-probe-result]');
+    assert.equal(failProbe?.getAttribute("data-wizard-probe-result"), "bad_gateway", "失败域名探活应返回结构化错误状态");
+    assert.ok(failProbe?.textContent.includes("502") && failProbe?.textContent.includes("47645"), "失败探活应展示排障建议");
+
+    // 改回有效域名并开启折叠的高级 OAuth 2.1 开关 -> 提示配对步骤 -> 保存 -> 接入页显现 OAuth 配对审批区
+    const originInput3 = wizHost.querySelector('[data-wizard-field="origin"]');
+    originInput3.value = "https://mcp.example.com";
+    originInput3.dispatchEvent({ type: "input" });
+    await new Promise((r) => setTimeout(r, 15));
+    const oauthToggle = wizHost.querySelector('[data-wizard-field="enable-oauth"]');
+    oauthToggle.checked = true;
+    oauthToggle.dispatchEvent({ type: "change" });
+    assert.ok(wizHost.querySelector('[data-wizard-oauth-hint="1"]'), "开启 OAuth 高级开关后应提示后续配对审批步骤");
+
+    wizHost.querySelector('[data-action="wizard-save"]').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(wizHost.hidden, true, "保存代理配置后应关闭向导弹窗");
+    assert.equal(mock.state.dashboard.authMode, "oauth");
+    assert.equal(mock.state.dashboard.proxyMode, "self_hosted");
+    const oauthSection = connectPanel.querySelector('[data-section="oauth-pairing"]');
+    assert.ok(oauthSection, "切为 oauth 模式后接入页必须显现 OAuth 配对审批区");
+
+    // 在 OAuth 配对区提交配对码
+    const pairInput = oauthSection.querySelector('[data-field="oauth-pair-input"]');
+    pairInput.value = "a1b2c3d4e5f60718293a4b5c";
+    pairInput.dispatchEvent({ type: "input" });
+    oauthSection.querySelector('[data-form="oauth-pair-form"]').dispatchEvent({ type: "submit", preventDefault() {} });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(mock.approvedCodes, ["a1b2c3d4e5f60718293a4b5c"]);
+
+    // 19E. 工作区与权限视图（Workspaces）：连接身份切换、3 档权限预设、细粒度矩阵展开保存、添加工作区
+    doc.getElementById("tab-workspaces").click();
+    assert.equal(ctrl.state.activeTab, "workspaces");
+    const wsPanel = doc.getElementById("panel-workspaces");
+    assert.ok(wsPanel.querySelector('[data-control="connection-switcher"]'), "工作区页应展示连接身份切换器");
+    assert.equal(wsPanel.querySelector('[data-section="fine-matrix"]'), null, "细粒度权限矩阵应默认收起");
+
+    // 应用 3 档预设：readonly -> standard -> full_trust（需勾选确认）
+    wsPanel.querySelector('[data-preset-id="readonly"]').click();
+    await new Promise((r) => setTimeout(r, 20));
+    const selectedCid = ctrl.state.selectedConnectionId;
+    const polAfterReadonly = mock.state.dashboard.policies.find(
+      (p) => p.projectId === ctrl.state.selectedProjectId && p.policy.connectionId === selectedCid
+    );
+    assert.equal(polAfterReadonly?.preset, "readonly");
+    assert.equal(polAfterReadonly?.policy.write, "deny");
+
+    wsPanel.querySelector('[data-preset-id="standard"]').click();
+    await new Promise((r) => setTimeout(r, 20));
+    const polAfterStandard = mock.state.dashboard.policies.find(
+      (p) => p.projectId === ctrl.state.selectedProjectId && p.policy.connectionId === selectedCid
+    );
+    assert.equal(polAfterStandard?.preset, "standard");
+    assert.equal(polAfterStandard?.policy.write, "ask");
+    assert.equal(polAfterStandard?.policy.power, "deny");
+
+    wsPanel.querySelector('[data-preset-id="full_trust"]').click();
+    const riskDialog = wsPanel.querySelector(".risk-confirm");
+    assert.ok(riskDialog, "点击完全信任预设应先弹出高风险二次确认");
+    const riskCheck = riskDialog.querySelector("input");
+    riskCheck.checked = true;
+    riskCheck.dispatchEvent({ type: "change" });
+    wsPanel.querySelector('[data-action="confirm-full-trust"]').click();
+    await new Promise((r) => setTimeout(r, 20));
+    const polAfterFull = mock.state.dashboard.policies.find(
+      (p) => p.projectId === ctrl.state.selectedProjectId && p.policy.connectionId === selectedCid
+    );
+    assert.equal(polAfterFull?.preset, "full_trust");
+    assert.equal(polAfterFull?.policy.power, "allow");
+
+    // 展开细粒度矩阵并微调单项 -> 保存后标示自定义（custom）
+    wsPanel.querySelector('[data-action="toggle-fine-matrix"]').click();
+    const matrix = wsPanel.querySelector('[data-section="fine-matrix"]');
+    assert.ok(matrix, "点击展开后应渲染细粒度权限矩阵");
+    const dangerGroup = matrix.querySelector(".policy-group-danger");
+    const denyDeleteBtn = dangerGroup.querySelectorAll('[data-val="deny"]')[0];
+    denyDeleteBtn.click();
+    wsPanel.querySelector('[data-action="save-policy"]').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(wsPanel.querySelector('[data-preset-badge="custom"]'), "微调细粒度矩阵后应标示自定义（custom）");
+
+    // 切换连接身份到 local-cli 并通过控制面切回 delegate_cli 验证提示条
+    await ctrl.handlers.onSetLocalCliApproval("delegate_cli");
+    wsPanel.querySelector('[data-connection-id="local-cli"]').click();
+    assert.ok(wsPanel.querySelector('[data-notice="delegate-cli"]'), "选中本机 CLI 且为委托模式时应展示说明提示");
+
+    // 19F. 审批与活动视图（Activity）：置顶待审批、运行中强停、全局提示、本机 CLI vs 远程来源标识
+    doc.getElementById("tab-activity").click();
+    assert.equal(ctrl.state.activeTab, "activity");
+    const actPanel = doc.getElementById("panel-activity");
+    const pendingSec = actPanel.querySelector('[data-section="pending-approvals"]');
+    const runningSec = actPanel.querySelector('[data-section="running-calls"]');
+    const notesSec = actPanel.querySelector('[data-section="global-notes"]');
+    const historySec = actPanel.querySelector('[data-section="audit-history"]');
+    assert.ok(pendingSec && runningSec && notesSec && historySec, "审批与活动视图应同时包含置顶审批、运行中强停、全局提示与审计历史");
+
+    // 一键强停运行中调用
+    runningSec.querySelector('[data-action="stop-call"]').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(mock.stoppedCallIds, ["call_live_cli_1"], "点击强停应调用 stopCall 并传入对应 callId");
+    assert.equal(actPanel.querySelector('[data-section="running-calls"]'), null, "强停后运行中调用区块应自动清空");
+
+    // 审计历史清晰标识本机 CLI 与远程端来源
+    const localBadges = actPanel.querySelectorAll('[data-channel-source="local"]');
+    const remoteBadges = actPanel.querySelectorAll('[data-channel-source="remote"]');
+    assert.ok(localBadges.length >= 1, "审计历史应清晰标识本机 CLI 来源");
+    assert.ok(remoteBadges.length >= 1, "审计历史应清晰标识远程端来源");
+    assert.ok(localBadges.some((b) => b.textContent.includes("本机 CLI")));
+    assert.ok(remoteBadges.some((b) => b.textContent.includes("远程端")));
+
+    // 全局提示无会话编号/作用域残留，可正常发送
+    assert.equal(notesSec.textContent.includes("会话编号"), false);
+    assert.equal(notesSec.textContent.includes("GC-"), false);
+    const noteArea = notesSec.querySelector('[data-note-input="1"]');
+    noteArea.value = "请优先修改单元测试";
+    noteArea.dispatchEvent({ type: "input" });
+    notesSec.querySelector('[data-action="note-send"]').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(mock.state.dashboard.ownerNotes.some((n) => n.text === "请优先修改单元测试"));
+
+    ctrl.destroy();
+  }
+
+  // 19C-ext & 19G. 扩展侧边栏同构复用 + 非 macOS 自启提示 + 英文双语渲染校验
+  {
+    const extDoc = makeConsoleDoc();
+    const extMock = new MockWorkbenchBackend("pending", {
+      latencyMs: 0,
+      autostartSupported: false,
+    });
+    const extCopied = [];
+    const extCtrl = createConsoleController({
+      doc: extDoc,
+      backend: extMock,
+      isDesktop: false,
+      isLive: true,
+      clipboardWrite: async (text) => {
+        extCopied.push(text);
+      },
+      enableTimers: false,
+    });
+    await extCtrl.refreshAll(true);
+
+    const extConnect = extDoc.getElementById("panel-connect");
+    // 扩展侧边栏必须可读并一键复制远程 MCP 接入地址，且无 OAuth 配对表单
+    const extEndpoint = extConnect.querySelector('[data-field="remote-mcp-endpoint"]')?.textContent;
+    assert.ok(extEndpoint && extEndpoint.includes("/mcp/sec_"), "扩展侧边栏必须直接展示当前有效远程 MCP 接入地址");
+    extConnect.querySelector('[data-action="copy-remote-endpoint"]').click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(extCopied[0], extEndpoint, "扩展侧边栏点击复制必须复制当前有效远程 MCP 地址");
+    assert.equal(extConnect.querySelector('[data-section="oauth-pairing"]'), null, "扩展侧边栏默认也不应展示 OAuth 配对区");
+    assert.ok(extConnect.textContent.includes("gemini-connect cli install"), "扩展侧边栏应提供本机 CLI 一键配置命令");
+    assert.ok(extConnect.textContent.includes("gemini-connect setup"), "扩展侧边栏应提供代理向导命令");
+
+    // 扩展侧边栏也可通过内嵌表单添加本机目录
+    extDoc.getElementById("tab-workspaces").click();
+    const extWs = extDoc.getElementById("panel-workspaces");
+    extWs.querySelector('[data-action="add-workspace"]').click();
+    const wsPathInput = extWs.querySelector('[data-field="ws-add-path"]');
+    assert.ok(wsPathInput, "扩展侧边栏点击添加文件夹应展开路径输入表单");
+    wsPathInput.value = "/workspace/ext-added";
+    wsPathInput.dispatchEvent({ type: "input" });
+    extWs.querySelector('[data-form="add-workspace-form"]').dispatchEvent({ type: "submit", preventDefault() {} });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(extMock.state.dashboard.projects.some((p) => p.id === "ext-added"));
+    extCtrl.destroy();
+
+    // 非 macOS 桌面伴侣：自启区展示清晰的跨平台说明，且英文模式全界面无中文泄露
+    setUiLangPref("en", { persistLocal: false, silent: true });
+    const winDoc = makeConsoleDoc();
+    const winMock = new MockWorkbenchBackend("pending", {
+      latencyMs: 0,
+      autostartSupported: false,
+    });
+    const winCtrl = createConsoleController({
+      doc: winDoc,
+      backend: winMock,
+      isDesktop: true,
+      isLive: true,
+      enableTimers: false,
+    });
+    await winCtrl.refreshAll(true);
+    const winConnect = winDoc.getElementById("panel-connect");
+    const unsup = winConnect.querySelector('[data-autostart-unsupported="1"]');
+    assert.ok(unsup, "非 macOS 桌面伴侣应展示清晰的自启不支持提示");
+    assert.equal(/[\u4e00-\u9fff]/.test(winConnect.textContent), false, "英文模式接入视图不应包含中文字符");
+    await winCtrl.openProxyWizard();
+    assert.equal(/[\u4e00-\u9fff]/.test(winDoc.getElementById("wizard-modal").textContent), false, "英文模式代理向导不应包含中文字符");
+    winCtrl.destroy();
+    setUiLangPref("zh-CN", { persistLocal: false, silent: true });
+  }
+}
+
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat + console_3_views_and_proxy_wizard)");
