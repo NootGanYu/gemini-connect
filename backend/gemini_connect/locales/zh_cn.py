@@ -108,7 +108,7 @@ MESSAGES = {
     "autostart.status_out_of_sync": "后台自启（{label}）：已安装，但入口或状态目录与当前配置不一致（{plist_path}）",
     "cli_integration.installed": "已配置 Gemini CLI（{server_name}）-> {endpoint}（文件：{settings_path}）",
     "cli_integration.not_configured": "Gemini CLI 尚未配置 {server_name}（文件：{settings_path}）",
-    "cli_integration.restart_required": "本地 Bearer 令牌已轮换，但正在运行的守护进程仍持有旧令牌（本机 /mcp 请求会返回 401）。请重启守护进程使新令牌生效：可重新运行 `gemini-connect serve`；macOS 上可运行 `launchctl kickstart -k gui/$(id -u)/{label}`。",
+    "cli_integration.restart_required": "本地 Bearer 令牌已轮换，但正在运行的守护进程仍持有旧令牌（本机 /mcp 请求会返回 401）。请重启守护进程使新令牌生效：可重新运行 `gemini-connect serve`；macOS 上可运行 `launchctl kickstart -k gui/$(id -u)/<label>`（请替换为你安装守护进程时使用的 LaunchAgent label）。",
     "cli_integration.removed": "已从 Gemini CLI 配置中移除 {server_name}（文件：{settings_path}）。",
     "cli_integration.status_out_of_sync": "Gemini CLI 已配置 {server_name}（{settings_path}），但与本机通道 {endpoint} 不同步（{reasons}）。",
     "cli_integration.status_synced": "Gemini CLI 已接入且同步（{server_name}）-> {endpoint}（文件：{settings_path}）",

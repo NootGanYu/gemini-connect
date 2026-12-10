@@ -272,6 +272,21 @@ class GeminiCliIntegrationTests(unittest.TestCase):
         self.assertFalse(unchanged["restart_required"])
         self.assertEqual(gc_config.read_local_token(self.state), new_token)
 
+    def test_first_install_with_rotate_token_is_not_reported_as_rotation(self):
+        # No previous token exists: generating the initial token is not a rotation
+        # and must not ask the user to restart a daemon that never held one.
+        first = cli_integration.install_gemini_cli(
+            self.state,
+            settings_path=self.settings_path,
+            rotate_token=True,
+            env={},
+        )
+        self.assertFalse(first["token_rotated"])
+        self.assertFalse(first["restart_required"])
+        token = gc_config.read_local_token(self.state)
+        self.assertIsNotNone(token)
+        self.assertNotIn(token, json.dumps(first))
+
 
 class FakeLaunchctlRunner:
     def __init__(self, *, loaded: bool = False, fail_bootstrap: bool = False):
@@ -685,8 +700,9 @@ class CliSubcommandTests(unittest.TestCase):
         expected_warning = t(
             "cli_integration.restart_required",
             directory=self.state,
-            label=autostart.DEFAULT_LAUNCHD_LABEL,
         )
+        self.assertIn("<label>", expected_warning)
+        self.assertNotIn(autostart.DEFAULT_LAUNCHD_LABEL, expected_warning)
         self.assertIn(expected_warning, err)
         self.assertNotIn(expected_warning, out)
         self.assertNotIn("401", out)

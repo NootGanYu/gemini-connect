@@ -36,16 +36,16 @@ $packages = @($backendSpec)
 if ($Web) { $packages += Join-Path $repo 'plugins\web' }
 Run $python (@('-m','pip','install') + $packages)
 if ($Desktop) {
-    # 将独立桌面伴侣所需的只读前端静态资源与内置 Skill 同步进安装后的包目录
+    # 将独立桌面伴侣所需的完整前端源码树与内置 Skill 同步进安装目录。
+    # 静态资源写入 <state>\install\ui_assets（默认即 $install\ui_assets），跨普通重装存活；
+    # 整个 extension\src 整体复制，避免维护文件清单造成模块图缺失（例如 i18n.js、locales）。
+    $stateRoot = (& $python -c "from gemini_connect.settings import state_dir; print(state_dir())").Trim()
+    $uiDest = Join-Path (Join-Path $stateRoot 'install') 'ui_assets'
+    New-Item -ItemType Directory -Force $uiDest | Out-Null
+    Copy-Item (Join-Path (Join-Path $repo 'extension\src') '*') $uiDest -Recurse -Force
+    # 清理旧版安装器写入 site-packages 的静态资源，避免残缺副本遮蔽持久化目录。
     $pkgRoot = (& $python -c "import gemini_connect, pathlib; print(pathlib.Path(gemini_connect.__file__).parent)").Trim()
-    $uiDest = Join-Path $pkgRoot 'ui_assets'
-    New-Item -ItemType Directory -Force (Join-Path $uiDest 'icons') | Out-Null
-    foreach ($rel in @('api.js','client.js','index.html','panel.js','renderers.js','style.css','icons\icon.svg','icons\icon.ico','icons\icon-16.png','icons\icon-32.png','icons\icon-48.png','icons\icon-128.png','icons\icon-256.png')) {
-        $src = Join-Path (Join-Path $repo 'extension\src') $rel
-        if (Test-Path $src) {
-            Copy-Item $src (Join-Path $uiDest $rel) -Force
-        }
-    }
+    Remove-Item (Join-Path $pkgRoot 'ui_assets') -Recurse -Force -ErrorAction SilentlyContinue
     $skillSrc = Join-Path $repo 'skills\gemini-connect-local-code'
     if (Test-Path $skillSrc) {
         $skillDest = Join-Path $pkgRoot 'skills\gemini-connect-local-code'

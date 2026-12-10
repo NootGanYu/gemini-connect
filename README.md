@@ -67,7 +67,7 @@ To use the graphical **Desktop Companion** (`gemini-connect app` / `gemini-conne
 bash scripts/install.sh --desktop
 ```
 
-This installs the `desktop` extra and copies the UI assets and built-in Skill into the installed package (`gemini_connect/ui_assets`), matching the Windows installer, so `gemini-connect desktop` works without setting `GEMINI_CONNECT_UI_DIR`. Alternatively, install the extra manually into the virtualenv:
+This installs the `desktop` extra and copies the complete UI source tree (`extension/src`, including `i18n.js` and `locales/`) plus the built-in Skill into the persistent install directory (`<state>/install/ui_assets`, e.g. `~/Library/Application Support/Gemini Connect/install/ui_assets` on macOS). The assets live outside site-packages, so a later plain `bash scripts/install.sh` re-install does not remove them, and `gemini-connect desktop` works without setting `GEMINI_CONNECT_UI_DIR`. Alternatively, install the extra manually into the virtualenv:
 
 ```bash
 # Example on macOS (dependencies only; then point GEMINI_CONNECT_UI_DIR at extension/src):
@@ -86,6 +86,8 @@ Options:
 - `-Web` — install the optional Web plugin
 - `-ChromeId <ID>` — register native host for a Chromium extension ID (comma-separated or repeatable)
 - `-PythonExe <PATH>` — specify an explicit Python 3.11+ executable
+
+The Windows installer mirrors the same complete UI source tree into `%LOCALAPPDATA%\GeminiConnect\install\ui_assets`, so it survives ordinary re-installs.
 
 ### Register Your First Workspace
 

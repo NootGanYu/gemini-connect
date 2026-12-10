@@ -62,23 +62,26 @@ if $install_web && [[ -z "${GEMINI_CONNECT_WEB_BROWSER_BIN:-}" ]]; then
     "$venv/bin/python" -m playwright install chromium --only-shell
 fi
 
-# 与 scripts/install.ps1 -Desktop 对齐：将只读前端静态资源与内置 Skill 同步进安装后的包目录，
+# 与 scripts/install.ps1 -Desktop 对齐：将完整的只读前端源码树与内置 Skill 同步进安装目录，
 # 使 `gemini-connect desktop` 无需 GEMINI_CONNECT_UI_DIR 也能找到 UI。
+# 静态资源写入跨普通重装存活的 <state>/install/ui_assets（resolve_ui_dir 已支持该候选），
+# 而不是 site-packages：普通重装会抹掉包目录里的文件。
+# 整个 extension/src 目录整体复制，避免维护文件白名单造成模块图缺失（例如 i18n.js、locales/）导致桌面白屏。
 # 参数：$1=仓库根目录，$2=虚拟环境 Python。
 sync_desktop_assets() {
     local repo_root=$1 venv_python=$2
-    local pkg_root ui_dest rel src skill_src skill_dest
+    local pkg_root ui_dest src skill_src skill_dest
     pkg_root=$("$venv_python" -c 'import gemini_connect, pathlib; print(pathlib.Path(gemini_connect.__file__).parent)')
-    ui_dest="$pkg_root/ui_assets"
-    mkdir -p -- "$ui_dest/icons"
-    for rel in api.js client.js index.html panel.js renderers.js style.css \
-        icons/icon.svg icons/icon.ico icons/icon-16.png icons/icon-32.png icons/icon-48.png \
-        icons/icon-128.png icons/icon-256.png; do
-        src="$repo_root/extension/src/$rel"
-        if [[ -f "$src" ]]; then
-            cp -f "$src" "$ui_dest/$rel"
-        fi
-    done
+    ui_dest=$("$venv_python" -c 'from gemini_connect.settings import state_dir; print(state_dir() / "install" / "ui_assets")')
+    mkdir -p -- "$ui_dest"
+    src="$repo_root/extension/src"
+    if [[ ! -d "$src" ]]; then
+        echo "Missing desktop UI source directory: $src" >&2
+        return 1
+    fi
+    cp -R "$src/." "$ui_dest/"
+    # 清理旧版安装器写入 site-packages 的静态资源，避免残缺副本遮蔽持久化目录。
+    rm -rf -- "$pkg_root/ui_assets"
     skill_src="$repo_root/skills/gemini-connect-local-code"
     if [[ -d "$skill_src" ]]; then
         skill_dest="$pkg_root/skills/gemini-connect-local-code"

@@ -65,7 +65,7 @@ bash scripts/install.sh
 bash scripts/install.sh --desktop
 ```
 
-它会安装 `desktop` 依赖，并把界面静态资源与内置 Skill 复制进安装后的包目录（`gemini_connect/ui_assets`），与 Windows 安装脚本行为一致，因此 `gemini-connect desktop` 无需设置 `GEMINI_CONNECT_UI_DIR` 即可启动。也可以手动为该虚拟环境安装依赖（备选方式）：
+它会安装 `desktop` 依赖，并把完整的界面源码树（`extension/src`，含 `i18n.js` 与 `locales/`）及内置 Skill 复制到持久化安装目录（`<state>/install/ui_assets`，例如 macOS 上是 `~/Library/Application Support/Gemini Connect/install/ui_assets`）。静态资源不在 site-packages 内，因此之后执行普通的 `bash scripts/install.sh` 重装不会将其抹掉，`gemini-connect desktop` 无需设置 `GEMINI_CONNECT_UI_DIR` 即可启动。也可以手动为该虚拟环境安装依赖（备选方式）：
 
 ```bash
 # macOS 示例（仅安装依赖；之后需将 GEMINI_CONNECT_UI_DIR 指向 extension/src）：
@@ -84,6 +84,8 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Desktop -Shortcut
 - `-Web` — 安装可选 Web 插件
 - `-ChromeId <ID>` — 为 Chromium 扩展注册本地宿主（可传多个或逗号分隔）
 - `-PythonExe <PATH>` — 指定 Python 3.11+ 解释器路径
+
+Windows 安装脚本同样把完整的界面源码树复制到 `%LOCALAPPDATA%\GeminiConnect\install\ui_assets`，因此普通重装不会将其抹掉。
 
 ### 添加第一个工作区
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import http.client
 import json
+import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -47,6 +49,21 @@ from gemini_connect.project_registry import Projects
 from gemini_connect.service import build_app
 from gemini_connect.settings import read_json, write_json
 from gemini_connect.workspace_admin import WorkspaceAdmin
+
+# 桌面伴侣 ES module 运行时最小集合：index.html 经 panel.js 依次拉起
+# client.js/api.js、i18n.js、locales/* 与 renderers.js，缺一即白屏。
+DESKTOP_RUNTIME_ASSETS = (
+    "index.html",
+    "panel.js",
+    "client.js",
+    "renderers.js",
+    "i18n.js",
+    "api.js",
+    "style.css",
+    "locales/en.js",
+    "locales/zh-CN.js",
+    "icons/icon.svg",
+)
 
 
 class DesktopUiTests(unittest.TestCase):
@@ -175,11 +192,15 @@ class DesktopUiTests(unittest.TestCase):
                 (pkg_assets / "panel.js").unlink()
                 pkg_assets.rmdir()
 
-                # Installed layout: <state>/install/ui_assets
+                # Installed layout: <state>/install/ui_assets. The real installer
+                # copies the complete extension/src tree, including the ES module
+                # runtime that index.html/panel.js depend on.
                 install_assets = state / "install" / "ui_assets"
                 install_assets.mkdir(parents=True)
-                (install_assets / "index.html").write_text("", encoding="utf-8")
-                (install_assets / "panel.js").write_text("", encoding="utf-8")
+                for rel in DESKTOP_RUNTIME_ASSETS:
+                    asset = install_assets / rel
+                    asset.parent.mkdir(parents=True, exist_ok=True)
+                    asset.write_text("", encoding="utf-8")
                 self.assertEqual(resolve_ui_dir(directory=state), install_assets.resolve())
 
                 # State layout: <state>/ui_assets
@@ -194,6 +215,83 @@ class DesktopUiTests(unittest.TestCase):
                 (state_assets / "panel.js").unlink()
                 with self.assertRaises(FileNotFoundError):
                     resolve_ui_dir(directory=state2)
+
+    @staticmethod
+    def _local_refs_in_asset(path: Path) -> list[str]:
+        text = path.read_text(encoding="utf-8")
+        if path.suffix == ".html":
+            return re.findall(r'\b(?:src|href)="([^"]+)"', text)
+        if path.suffix == ".js":
+            refs = re.findall(r'\bfrom\s+["\']([^"\']+)["\']', text)
+            refs += re.findall(r'\bimport\s*\(\s*["\']([^"\']+)["\']', text)
+            refs += re.findall(r'\bimport\s+["\']([^"\']+)["\']', text)
+            return refs
+        return []
+
+    def _collect_local_module_refs(self, ui_dir: Path) -> set[str]:
+        """Walk index.html + ES module relative imports and collect local refs."""
+        external = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:|//|/|#)")
+        pending = ["index.html"]
+        visited: set[str] = set()
+        refs: set[str] = set()
+        while pending:
+            rel = pending.pop()
+            if rel in visited:
+                continue
+            visited.add(rel)
+            asset = ui_dir / rel
+            if not asset.is_file():
+                continue
+            for raw in self._local_refs_in_asset(asset):
+                if external.match(raw):
+                    continue
+                clean = raw.split("?", 1)[0].split("#", 1)[0]
+                if not clean:
+                    continue
+                target = (asset.parent / clean).resolve()
+                try:
+                    rel_target = target.relative_to(ui_dir.resolve()).as_posix()
+                except ValueError:
+                    # Escaping the asset directory can never be served safely.
+                    rel_target = f"../{clean}"
+                refs.add(rel_target)
+                pending.append(rel_target)
+        return refs
+
+    def test_full_extension_src_copy_keeps_desktop_module_graph_complete(self):
+        # Simulate `install.sh --desktop`: copy the whole extension/src tree into
+        # <state>/install/ui_assets (never a hand-maintained whitelist), then
+        # verify resolve_ui_dir agrees and every referenced module exists.
+        repo_root = Path(__file__).resolve().parents[2]
+        src = repo_root / "extension" / "src"
+        self.assertTrue((src / "index.html").is_file(), f"missing extension UI source: {src}")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            state = root / "state"
+            ui_assets = state / "install" / "ui_assets"
+            shutil.copytree(src, ui_assets)
+
+            fake_pkg = root / "pkg" / "gemini_connect"
+            fake_pkg.mkdir(parents=True)
+            fake_module = fake_pkg / "desktop_ui.py"
+            fake_module.write_text("", encoding="utf-8")
+            with (
+                patch.dict(os.environ, {"GEMINI_CONNECT_UI_DIR": ""}),
+                patch("gemini_connect.desktop_ui.__file__", str(fake_module)),
+            ):
+                self.assertEqual(resolve_ui_dir(directory=state), ui_assets.resolve())
+
+            for rel in DESKTOP_RUNTIME_ASSETS:
+                self.assertTrue((ui_assets / rel).is_file(), f"missing desktop runtime asset: {rel}")
+
+            referenced = self._collect_local_module_refs(ui_assets)
+            self.assertIn("panel.js", referenced)
+            self.assertIn("i18n.js", referenced)
+            self.assertIn("renderers.js", referenced)
+            self.assertIn("locales/en.js", referenced)
+            self.assertIn("locales/zh-CN.js", referenced)
+            missing = sorted(rel for rel in referenced if not (ui_assets / rel).is_file())
+            self.assertEqual(missing, [], f"module graph references missing files: {missing}")
 
     def test_static_server_security_boundaries(self):
         ui_dir = resolve_ui_dir()

@@ -105,9 +105,11 @@ def resolve_ui_dir(*, directory: Path | None = None) -> Path:
     # 仓库结构：<repo>/backend/gemini_connect/desktop_ui.py -> <repo>/extension/src
     if len(pkg_dir.parents) >= 2:
         candidates.append(pkg_dir.parents[1] / "extension" / "src")
+    # 旧版安装布局：<site-packages>/gemini_connect/ui_assets（仅作兼容，普通重装会抹掉）
     candidates.append(pkg_dir / "ui_assets")
     if directory is not None:
-        # 安装目录形态：<state>/install/ui_assets（macOS/Linux install.sh --desktop）
+        # 安装目录形态：<state>/install/ui_assets（install.sh --desktop / install.ps1 -Desktop，
+        # 写入持久化状态目录，可跨普通重装存活）
         candidates.append(Path(directory) / "install" / "ui_assets")
         # 状态目录形态：<state>/ui_assets
         candidates.append(Path(directory) / "ui_assets")
