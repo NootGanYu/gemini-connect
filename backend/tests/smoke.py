@@ -101,6 +101,7 @@ async def verify_command_cancellation(base, project, tokens, native):
 
 
 async def smoke(folder, mode, record):
+    folder = Path(folder).resolve()
     home = folder / "home"
     home.mkdir()
     state = home / "state"
