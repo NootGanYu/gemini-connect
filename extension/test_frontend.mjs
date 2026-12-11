@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { scanGeminiConsentCards } from "./src/consent_detector.js";
-import { setLangPref as setUiLangPref } from "./src/i18n.js";
+import { setLangPref as setUiLangPref, t } from "./src/i18n.js";
 import { MockWorkbenchBackend } from "./src/mock_fixtures.js";
 
 // 既有前端回归用例断言简体中文文案，此处显式锁定 zh-CN；末尾第 15 / 19 节另行验证 en 模式渲染
@@ -20,6 +20,7 @@ import {
   formatAction,
   formatInstallCommand,
   inferPermissionPreset,
+  isMacPlatform,
   isWindowsPlatform,
   renderActivityHubPanel,
   renderConnectPanel,
@@ -549,6 +550,10 @@ function makeDoc(...cards) {
   assert.equal(isWindowsPlatform({ platform: "Win32" }), true);
   assert.equal(isWindowsPlatform({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }), true);
   assert.equal(isWindowsPlatform({ platform: "Linux x86_64" }), false);
+  assert.equal(isMacPlatform({ platform: "MacIntel" }), true);
+  assert.equal(isMacPlatform({ platform: "Win32" }), false);
+  assert.ok(t("connect.remoteLocalOnlyHint").includes("下方"), "代理向导提示应指向按钮下方");
+  assert.equal(t("connect.remoteLocalOnlyHint").includes("上方"), false);
   assert.equal(
     formatInstallCommand({ isWindows: true, extId: "abcdefghijklmnopabcdefghijklmnop" }),
     "pwsh -ExecutionPolicy Bypass -File scripts\\install.ps1 -ChromeId abcdefghijklmnopabcdefghijklmnop"
@@ -4227,6 +4232,16 @@ function makeDoc(...cards) {
     const winConnect = winDoc.getElementById("panel-connect");
     const unsup = winConnect.querySelector('[data-autostart-unsupported="1"]');
     assert.ok(unsup, "非 macOS 桌面伴侣应展示清晰的自启不支持提示");
+    assert.equal(
+      unsup.textContent.includes("Startup folder"),
+      true,
+      "Windows 英文模式自启提示应给出 Windows 启动文件夹方案"
+    );
+    assert.ok(
+      unsup.parentElement?.children?.[0]?.textContent.includes("Windows"),
+      "Windows 自启标题应明确标注 Windows 而非 macOS launchd"
+    );
+    assert.ok(t("connect.remoteLocalOnlyHint").includes("below"), "英文代理向导提示应指向按钮下方");
     assert.equal(/[\u4e00-\u9fff]/.test(winConnect.textContent), false, "英文模式接入视图不应包含中文字符");
     await winCtrl.openProxyWizard();
     assert.equal(/[\u4e00-\u9fff]/.test(winDoc.getElementById("wizard-modal").textContent), false, "英文模式代理向导不应包含中文字符");

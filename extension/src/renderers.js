@@ -397,6 +397,11 @@ export function isWindowsPlatform(nav = globalThis.navigator) {
   return /\bwin(?:dows|32|64)?\b/i.test(plat);
 }
 
+export function isMacPlatform(nav = globalThis.navigator) {
+  const plat = String(nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || "");
+  return /\bmac(?:intosh|intel|os)?\b/i.test(plat);
+}
+
 export function formatInstallCommand({ isWindows = isWindowsPlatform(), extId = "" } = {}) {
   if (isWindows) {
     return extId
@@ -760,9 +765,19 @@ export function renderConnectPanel(container, state, handlers) {
     ])
   );
 
-  // macOS 开机自启（守护服务，仅桌面伴侣展示；非 macOS 给出清晰说明）
+  // 开机自启（守护服务，仅桌面伴侣展示；按 macOS / Windows / Linux 给出对应说明）
   if (isDesktop && info?.autostart) {
     const auto = info.autostart;
+    const autoLabel = isWindowsPlatform()
+      ? t("connect.autostartLabelWindows")
+      : isMacPlatform()
+        ? t("connect.autostartLabel")
+        : t("connect.autostartLabelGeneric");
+    const autoUnsupported = isWindowsPlatform()
+      ? t("connect.autostartUnsupportedWindows")
+      : isMacPlatform()
+        ? t("connect.autostartUnsupported")
+        : t("connect.autostartUnsupportedLinux");
     const autoBlock = el("div", { class: "control-block", "data-section": "autostart" });
     if (auto.supported) {
       const enabled = Boolean(auto.installed);
@@ -783,7 +798,7 @@ export function renderConnectPanel(container, state, handlers) {
       autoBlock.append(
         el("div", { class: "autostart-row" }, [
           el("div", { class: "channel-title-row" }, [
-            el("span", { class: "control-label", text: t("connect.autostartLabel") }),
+            el("span", { class: "control-label", text: autoLabel }),
             el("span", { class: "tag", "data-tone": enabled ? "allow" : "neutral", text: statusText }),
           ]),
           toggleBtn,
@@ -791,11 +806,11 @@ export function renderConnectPanel(container, state, handlers) {
       );
     } else {
       autoBlock.append(
-        el("span", { class: "control-label", text: t("connect.autostartLabel") }),
+        el("span", { class: "control-label", text: autoLabel }),
         el("p", {
           class: "control-hint",
           "data-autostart-unsupported": "1",
-          text: t("connect.autostartUnsupported"),
+          text: autoUnsupported,
         })
       );
     }
