@@ -225,13 +225,17 @@ Key guarantees of the built-in templates:
 
 Requirements:
 - This build exposes **29 tools** in the Gemini Connect MCP app, including `get_pending_task` / `report_task_done`. After upgrading, refresh the Custom MCP App in Gemini Developer Mode.
-- Chrome 136+ with a dedicated profile and loopback CDP:
+- A Chromium-based browser exposing loopback CDP. Use whichever browser already hosts your Gemini session:
+  - **ego lite** (the usual main browser here): start it with `--remote-debugging-port=9222`; many launchers already do this.
+  - **Chrome 136+**: use a dedicated profile, because the default profile no longer allows remote debugging:
 
-  ```bash
-  open -na "Google Chrome" --args \
-    --remote-debugging-port=9222 \
-    --user-data-dir="$HOME/.gemini-connect-chrome-profile"
-  ```
+    ```bash
+    open -na "Google Chrome" --args \
+      --remote-debugging-port=9222 \
+      --user-data-dir="$HOME/.gemini-connect-chrome-profile"
+    ```
+
+  Only one browser can own port 9222. If both run, give the other a different port and add `--cdp-port` to `delegate` / `connector setup|verify`. The `Browser` field in `/json/version` is not a reliable brand check (ego lite reports Chrome); use `lsof -nP -iTCP:9222 -sTCP:LISTEN` plus `ps -p <pid> -o command=` when you need the actual app.
 
 - Gemini Web logged in and in **Task** mode. On the first delegated tool group, choose **Always allow** for Write / Run command / Report task done.
 
@@ -338,11 +342,13 @@ node extension/build.mjs
 #   dist/chromium/ + dist/gemini-connect-chromium.zip
 ```
 
-Load the unpacked folder (`dist/chromium/` in Chrome/Edge/Brave Developer Mode, or `dist/firefox/` in Firefox), then register the native messaging host with your Chromium extension ID (32 lowercase letters `a`–`p`):
+Load the unpacked folder (`dist/chromium/` in Chrome/Edge/Brave/ego lite Developer Mode, or `dist/firefox/` in Firefox), then register the native messaging host with your Chromium extension ID (32 lowercase letters `a`–`p`; find it on the browser's extensions page):
 
 ```bash
 gemini-connect install-host --chrome-id <YOUR_EXTENSION_ID>
 ```
+
+On macOS, `install-host` also writes the ego lite manifest under `~/Library/Application Support/com.citrolabs.ego.lite/NativeMessagingHosts`. Windows/Linux ego lite native-messaging paths are not registered yet.
 
 ---
 
@@ -411,8 +417,35 @@ Upgrading from the older **Gemini Bridge** package is automatic and non-destruct
 | `gemini-connect autostart install\|status\|uninstall [--port PORT] [--label LABEL] [--json]` | Manage macOS `launchd` / Windows Run-key autostart |
 | `gemini-connect connector setup\|list\|url\|verify\|remove\|retire-legacy <project> [--name NAME] [--new-token] [--rotate] [--no-open] [--no-submit] [--yes] [--json]` | Manage per-project Gemini Custom MCP App connectors |
 | `gemini-connect delegate ... [--fresh-tab] [--new-chat]` | Delegate a task; reuse the project tab or force a new tab/chat |
+| `gemini-connect doctor [--json] [--strict] [--no-cdp] [--cdp-port 9222]` | Read-only diagnostics with checks and next actions |
+| `gemini-connect status [--json]` | Lightweight daemon/config/project status |
+| `gemini-connect capabilities [--json]` | Machine-readable CLI capability catalog for agents |
+| `gemini-connect onboard plan\|apply [--step ID] [--no-input] [--dry-run] [--json]` | Resumable agent-driven onboarding state machine |
 | `gemini-connect approve <code>` | Approve a local OAuth 2.1 pairing code (`oauth` mode) |
 | `gemini-connect install-host [--chrome-id ID]` | Register user-level browser native messaging host manifests |
+
+`gemini-connect serve` prints the remote endpoint with the secret token redacted by default. Set `GEMINI_CONNECT_SHOW_SECRET_ENDPOINT=1` to print the full URL, or copy it with `gemini-connect connector url <project> --copy`.
+
+---
+
+## AI / Host-driven setup
+
+New diagnostics and onboarding commands are designed for a Host agent with shell access (Claude Code, Cursor, Codex CLI, etc.). The agent only needs the CLI:
+
+```bash
+gemini-connect capabilities              # discover commands, risk levels, JSON support
+gemini-connect doctor --json             # full read-only diagnosis + next_actions
+gemini-connect onboard plan --json       # resumable step list
+gemini-connect onboard apply --no-input --json
+```
+
+- Follow `nextActions` (doctor) / `nextAction` (onboard). Execute at most one `onboard apply` step per call; the command is idempotent and returns the next action.
+- When a step returns `needs_human` or `needs_input`, stop and show `howTo`. Never bypass login, CAPTCHA, consent, OAuth, or Gemini's Allow cards.
+- Exit codes: `0` done, `3` needs input, `4` needs human, `10` service unavailable, `12` CDP unavailable, `15` rate limited. `doctor` exits `0` by default; add `--strict` to exit `2` when the report contains failures.
+- Tokens and full MCP URLs are never printed by these commands. Use `gemini-connect connector url <project> --copy` when the human needs the complete URL.
+- `delegate` and connector verification need a Chromium CDP endpoint. By default it probes `127.0.0.1:9222` (ego lite or Google Chrome); use `--cdp-port` if the browser uses another port.
+- A stable HTTPS origin (Cloudflare Named Tunnel or self-hosted reverse proxy) is required for the Gemini web connector; Quick Tunnel origins are rejected as unstable.
+- This release exposes configuration through the CLI, not a separate admin MCP server.
 
 ---
 

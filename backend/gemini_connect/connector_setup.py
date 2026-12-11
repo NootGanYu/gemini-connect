@@ -373,10 +373,11 @@ def verify_connector(directory: Path, project: str, *, cdp_port: int = 9222) -> 
         )
     from .delegate_browser import CdpClient, CdpError, GeminiPage, HumanBlock
 
-    client = CdpClient(cdp_port, timeout=10.0)
     sessions = SessionStore(directory)
+    client = None
     page = None
     try:
+        client = CdpClient(cdp_port, timeout=10.0)
         stored = sessions.get(project)
         target = None
         if stored is not None:
@@ -432,7 +433,8 @@ def verify_connector(directory: Path, project: str, *, cdp_port: int = 9222) -> 
     finally:
         if page is not None:
             page.close()
-        client.close()
+        if client is not None:
+            client.close()
 
 
 def _write_connector_doc(directory: Path) -> None:

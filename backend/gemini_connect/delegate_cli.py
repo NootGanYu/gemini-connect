@@ -11,19 +11,20 @@ from pathlib import Path
 from .control_store import Store
 from .delegation import DelegationBus, DelegationError, TERMINAL
 from .delegate_browser import CdpError, GeminiPage, HumanBlock
+from .exit_codes import (
+    EXIT_CANCELLED,
+    EXIT_CDP_UNAVAILABLE,
+    EXIT_COMPLETED,
+    EXIT_FAILED,
+    EXIT_LOCAL_ERROR,
+    EXIT_NEEDS_HUMAN,
+    EXIT_NEEDS_INPUT,
+    EXIT_RATE_LIMITED,
+    EXIT_SERVICE_UNAVAILABLE,
+    EXIT_TIMED_OUT,
+)
 from .project_registry import Projects
 from .settings import read_json
-
-EXIT_COMPLETED = 0
-EXIT_LOCAL_ERROR = 1
-EXIT_FAILED = 2
-EXIT_NEEDS_INPUT = 3
-EXIT_NEEDS_HUMAN = 4
-EXIT_TIMED_OUT = 5
-EXIT_CANCELLED = 6
-EXIT_SERVICE_UNAVAILABLE = 10
-EXIT_CDP_UNAVAILABLE = 12
-EXIT_RATE_LIMITED = 15
 
 _STATUS_EXIT = {
     "completed": EXIT_COMPLETED,

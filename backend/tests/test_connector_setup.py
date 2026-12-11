@@ -57,8 +57,7 @@ class ConnectorSetupTests(unittest.TestCase):
 
     def test_setup_rejects_duplicate_names(self):
         cs.write_connector(self.state, "demo", {"name": "Gemini Connect · app"})
-        with self.assertRaises(setup.ConnectorError) as ctx:
-            setup.setup_project_connector(self.state, "app", open_page=False)
+        with self.assertRaises(setup.ConnectorError) as ctx:            setup.setup_project_connector(self.state, "app", open_page=False)
         self.assertEqual(ctx.exception.reason, "duplicate_name")
 
     def test_setup_rejects_quick_tunnel_origin(self):
@@ -247,6 +246,13 @@ class ConnectorVerifyTests(unittest.TestCase):
         with self.assertRaises(setup.ConnectorError) as ctx:
             setup.verify_connector(self.state, "app")
         self.assertEqual(ctx.exception.reason, "origin_changed")
+
+    def test_verify_invalid_cdp_port_returns_structured_error(self):
+        setup.setup_project_connector(self.state, "app", open_page=False)
+        with self.assertRaises(setup.ConnectorError) as ctx:
+            setup.verify_connector(self.state, "app", cdp_port=0)
+        self.assertEqual(ctx.exception.reason, "invalid_cdp_port")
+        self.assertEqual(cs.read_connector(self.state, "app")["lastVerify"], "invalid_cdp_port")
 
 
 if __name__ == "__main__":

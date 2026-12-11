@@ -32,11 +32,12 @@ def config(directory):
     return read_json(directory / "projects.json", EMPTY)
 
 
-def init(directory):
+def init(directory, *, announce=True):
     path = directory / "projects.json"
     if not path.exists():
         write_json(path, EMPTY)
-    print(directory)
+    if announce:
+        print(directory)
 
 
 def registered_tasks(path):
@@ -437,7 +438,7 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
             try:
                 print(f"Local CLI MCP endpoint: {local_channel['url']}", flush=True)
                 if remote_enabled:
-                    print(f"MCP endpoint: {origin}{mcp_path}", flush=True)
+                    print(f"MCP endpoint: {origin}{_display_endpoint(mcp_path, secret_token)}", flush=True)
                 service.run(sockets=[listener])
             finally:
                 if stop_event is not None:
@@ -808,6 +809,85 @@ def _run_setup(directory: Path, args) -> None:
             print(line)
 
 
+def _print_doctor(result: dict, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return
+    print(f"Gemini Connect diagnostics: {'OK' if result.get('ok') else 'FAIL'}")
+    for check in result.get("checks", []):
+        print(f"[{check.get('status')}] {check.get('id')}: {check.get('detail')}")
+    actions = result.get("nextActions", [])
+    if actions:
+        print("Next actions:")
+        for action in actions:
+            suffix = " (human)" if action.get("requiresHuman") else ""
+            print(f"  - {action.get('command')}{suffix}")
+
+
+def _print_status(result: dict, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return
+    daemon = result.get("daemon", {})
+    projects = result.get("projects", {})
+    remote = result.get("remote", {})
+    print(f"Initialized: {result.get('initialized')}")
+    print(f"Projects: {projects.get('count', 0)} (default: {projects.get('default')})")
+    print(f"Daemon: {daemon.get('state')} on port {daemon.get('port')}")
+    print(f"Remote: {'enabled' if remote.get('enabled') else 'disabled'} ({remote.get('auth')})")
+    print(f"Connectors: {len(result.get('connectors', []))}")
+    for action in result.get("nextActions", []):
+        print(f"Next: {action.get('command')}")
+
+
+def _print_plan(result: dict, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return
+    print(f"Onboarding project: {result.get('project')}")
+    for step in result.get("steps", []):
+        print(f"[{step.get('status')}] {step.get('id')}: {step.get('title')}")
+    action = result.get("nextAction")
+    if action:
+        print(f"Next: {action.get('command')}")
+        if action.get("howTo"):
+            print(f"  {action.get('howTo')}")
+    else:
+        print("All onboarding steps are complete.")
+
+
+def _print_apply(result: dict, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return
+    print(f"Onboarding step {result.get('step')}: {result.get('status')}")
+    for path in result.get("changed", []):
+        print(f"  changed: {path}")
+    if result.get("howTo"):
+        print(f"  {result.get('howTo')}")
+    error = result.get("error")
+    if error:
+        print(f"  error: {error.get('code')}: {error.get('message')}")
+    action = result.get("nextAction")
+    if action:
+        print(f"Next: {action.get('command')}")
+    else:
+        print("Onboarding is complete.")
+
+
+def _display_endpoint(mcp_path: str, secret_token: str | None) -> str:
+    """Redact the remote secret by default; opt in to the full URL explicitly."""
+    if not secret_token:
+        return mcp_path
+    force_redact = os.environ.get("GEMINI_CONNECT_REDACT_ENDPOINT") == "1"
+    show_full = os.environ.get("GEMINI_CONNECT_SHOW_SECRET_ENDPOINT") == "1" and not force_redact
+    if show_full:
+        return mcp_path
+    from .connector_store import redact_token
+
+    return f"/mcp/{redact_token(secret_token)}"
+
+
 def terminate(_signal, _frame):
     # Uvicorn re-delivers handled signals after ASGI shutdown. Unwind the
     # outer lock, runtime metadata and tunnel cleanup on SIGTERM too.
@@ -1002,6 +1082,51 @@ def main(argv=None):
                                help="Open the desktop companion without auto-starting the MCP service")
             serve.add_argument("--no-tray", action="store_true", help="Close directly instead of minimizing to system tray")
             serve.add_argument("--start-hidden", action="store_true", help="Start minimized in system tray")
+
+    doctor_cmd = commands.add_parser("doctor", help="Run read-only diagnostics and print the next configuration actions")
+    doctor_cmd.add_argument("--json", action="store_true", help="Output the diagnostic report as JSON")
+    doctor_cmd.add_argument("--strict", action="store_true", help="Exit 2 when the report contains failures")
+    doctor_cmd.add_argument("--no-cdp", action="store_true", help="Skip the browser CDP reachability probe")
+    doctor_cmd.add_argument("--cdp-port", type=int, default=9222, help="CDP port to probe (default 9222)")
+
+    status_cmd = commands.add_parser("status", help="Show a lightweight daemon/config/project status")
+    status_cmd.add_argument("--json", action="store_true", help="Output status as JSON")
+
+    capabilities_cmd = commands.add_parser("capabilities", help="Describe the CLI capability surface for agents")
+    capabilities_cmd.add_argument("--json", action="store_true", help="Output as JSON (the default)")
+
+    onboard_cmd = commands.add_parser("onboard", help="Resumable agent-driven onboarding state machine")
+    onboard_sub = onboard_cmd.add_subparsers(dest="onboard_action", required=True)
+    onboard_plan = onboard_sub.add_parser("plan", help="Compute onboarding steps without writing state")
+    onboard_plan.add_argument("--json", action="store_true", help="Output the plan as JSON")
+    onboard_plan.add_argument("--project-path", type=Path, default=None, help="Project directory to register")
+    onboard_plan.add_argument("--project-name", default=None, help="Project name to target")
+    onboard_plan.add_argument("--cdp-port", type=int, default=9222, help="CDP port used by connector verification")
+
+    onboard_apply = onboard_sub.add_parser("apply", help="Execute one onboarding step and return the next action")
+    onboard_apply.add_argument("--json", action="store_true", help="Output the result as JSON")
+    onboard_apply.add_argument("--step", default=None, help="Step id to execute (defaults to the first pending step)")
+    onboard_apply.add_argument("--dry-run", action="store_true", help="Report the step without writing or spawning")
+    onboard_apply.add_argument("--no-input", action="store_true", help="Never read stdin; return needs_input instead")
+    onboard_apply.add_argument("--project-path", type=Path, default=None, help="Project directory to register")
+    onboard_apply.add_argument("--project-name", default=None, help="Project name to target")
+    onboard_apply.add_argument(
+        "--mode",
+        choices=("none", "cloudflare_quick", "cloudflare_named", "self_hosted"),
+        default=None,
+        help="Remote proxy mode for the remote_config step",
+    )
+    onboard_apply.add_argument("--origin", default=None, help="Public HTTPS origin (cloudflare_named / self_hosted)")
+    onboard_apply.add_argument("--tunnel-token", default=None, help="Cloudflare Named Tunnel token")
+    onboard_apply.add_argument("--auth", choices=("secret-url", "oauth"), default=None, help="Remote auth mode")
+    onboard_apply.add_argument("--secret", default=None, help="Custom secret-url token")
+    onboard_apply.add_argument("--rotate-secret", action="store_true", help="Rotate the secret-url token")
+    onboard_apply.add_argument("--template", choices=("nginx", "caddy"), default=None, help="Reverse-proxy template")
+    onboard_apply.add_argument("--port", type=int, default=None, help="Local daemon port")
+    onboard_apply.add_argument("--cdp-port", type=int, default=9222, help="CDP port used by connector steps")
+    onboard_apply.add_argument("--no-open", action="store_true", help="Do not open the Gemini settings page")
+    onboard_apply.add_argument("--no-submit", action="store_true", help="Pre-fill only; never click Create/Save")
+    onboard_apply.add_argument("--timeout", type=float, default=15.0, help="Seconds to wait for the daemon to become ready")
     argv = list(sys.argv[1:] if argv is None else argv)
     # Older installations issued 32-character base64url codes, including leading hyphens.
     if len(argv) == 2 and argv[0] == "approve" and re.fullmatch(r"-[A-Za-z0-9_-]{31}", argv[1]):
@@ -1009,7 +1134,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     directory = state_dir()
     os.umask(0o077)
-    maybe_migrate_legacy_state(directory)
+    read_only = args.command in ("doctor", "status", "capabilities") or (
+        args.command == "onboard"
+        and (getattr(args, "onboard_action", None) == "plan" or bool(getattr(args, "dry_run", False)))
+    )
+    if not read_only:
+        maybe_migrate_legacy_state(directory)
     try:
         if args.command == "projects":
             print(json.dumps(config(directory), indent=2, ensure_ascii=False))
@@ -1027,6 +1157,50 @@ def main(argv=None):
             _run_setup(directory, args)
         elif args.command == "connector":
             _run_connector(directory, args)
+        elif args.command == "doctor":
+            from .diagnostics import check_doctor
+
+            result = check_doctor(directory, cdp_port=args.cdp_port, probe_cdp=not args.no_cdp)
+            _print_doctor(result, args.json)
+            if args.strict and not result.get("ok"):
+                parser.exit(2)
+        elif args.command == "status":
+            from .diagnostics import check_status
+
+            _print_status(check_status(directory), args.json)
+        elif args.command == "capabilities":
+            from .capabilities import build_capabilities
+
+            print(json.dumps(build_capabilities(), indent=2, ensure_ascii=False))
+        elif args.command == "onboard":
+            from .onboard import OnboardOptions, apply as onboard_apply, plan as onboard_plan
+
+            opts = OnboardOptions(
+                project_path=args.project_path,
+                project_name=args.project_name,
+                mode=getattr(args, "mode", None),
+                origin=getattr(args, "origin", None),
+                tunnel_token=getattr(args, "tunnel_token", None),
+                auth=getattr(args, "auth", None),
+                secret=getattr(args, "secret", None),
+                rotate_secret=bool(getattr(args, "rotate_secret", False)),
+                template=getattr(args, "template", None),
+                port=getattr(args, "port", None),
+                cdp_port=int(args.cdp_port),
+                no_open=bool(getattr(args, "no_open", False)),
+                no_submit=bool(getattr(args, "no_submit", False)),
+                timeout=float(getattr(args, "timeout", 15.0)),
+                no_input=bool(getattr(args, "no_input", False)),
+            )
+            if args.onboard_action == "plan":
+                _print_plan(onboard_plan(directory, opts=opts), args.json)
+            else:
+                payload, code = onboard_apply(
+                    directory, step=args.step, opts=opts, dry_run=bool(args.dry_run)
+                )
+                _print_apply(payload, args.json)
+                if code:
+                    parser.exit(code)
         elif args.command == "delegate":
             from .delegate_cli import run_delegate
 

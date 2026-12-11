@@ -15,6 +15,10 @@ CHROMIUM = {
     "edge": ("microsoft-edge", "Microsoft Edge"),
     "brave": ("BraveSoftware/Brave-Browser", "BraveSoftware/Brave-Browser"),
 }
+# ego lite is a Chromium browser with its own native-messaging directory on macOS.
+# Windows/Linux paths are not registered yet; verify the vendor directory there
+# before adding them.
+EGO_LITE_MAC_DIR = "com.citrolabs.ego.lite"
 
 
 def install(directory, chrome_ids):
@@ -51,6 +55,10 @@ def install(directory, chrome_ids):
         for linux, mac in CHROMIUM.values():
             base = app_data / mac if apple else config / linux
             manifests[base / "NativeMessagingHosts" / f"{HOST}.json"] = origins
+        if apple:
+            manifests[
+                app_data / EGO_LITE_MAC_DIR / "NativeMessagingHosts" / f"{HOST}.json"
+            ] = origins
     for path, allowed in manifests.items():
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_json(path, common | allowed)

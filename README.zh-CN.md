@@ -223,13 +223,17 @@ gemini-connect serve
 
 要求：
 - 本版本在 Gemini Connect MCP App 中暴露 **29 个工具**，包含 `get_pending_task` / `report_task_done`。升级后需在 Gemini Developer Mode 刷新 Custom MCP App。
-- Chrome 136+ 使用独立 profile + 回环 CDP：
+- 任意 Chromium 浏览器，开启回环 CDP；用已经在承载 Gemini 会话的那个浏览器：
+  - **ego lite**（本机主力）：按平时方式启动，并带 `--remote-debugging-port=9222`；很多启动脚本已经这样做了。
+  - **Chrome 136+**：必须使用独立 profile，默认 profile 已不支持远程调试：
 
-  ```bash
-  open -na "Google Chrome" --args \
-    --remote-debugging-port=9222 \
-    --user-data-dir="$HOME/.gemini-connect-chrome-profile"
-  ```
+    ```bash
+    open -na "Google Chrome" --args \
+      --remote-debugging-port=9222 \
+      --user-data-dir="$HOME/.gemini-connect-chrome-profile"
+    ```
+
+  同一时间只有一个浏览器能占用 9222。两个同时运行时，另一个换一个端口，并在 `delegate` / `connector setup|verify` 上加 `--cdp-port`。`/json/version` 的 `Browser` 字段不可靠（ego lite 也显示 Chrome）；需要确认实际应用时，用 `lsof -nP -iTCP:9222 -sTCP:LISTEN` 加 `ps -p <pid> -o command=`。
 
 - Gemini 网页已登录并处于 **任务 / Task** 模式；首次委派时在 Allow 卡上为 Write / Run command / Report task done 选「始终允许」。
 
@@ -335,11 +339,13 @@ node extension/build.mjs
 #   dist/chromium/ 与 dist/gemini-connect-chromium.zip
 ```
 
-在 Chrome / Edge / Brave（开发者模式加载 `dist/chromium/`）或 Firefox（加载 `dist/firefox/`）安装后，为 Chromium 系扩展注册 Native Messaging Host（传入 32 位 `a`–`p` 扩展 ID）：
+在 Chrome / Edge / Brave / ego lite（开发者模式加载 `dist/chromium/`）或 Firefox（加载 `dist/firefox/`）安装后，为 Chromium 系扩展注册 Native Messaging Host（传入 32 位 `a`–`p` 扩展 ID；扩展页可查）：
 
 ```bash
 gemini-connect install-host --chrome-id <你的扩展ID>
 ```
+
+macOS 上 `install-host` 也会把 ego lite 的 manifest 写到 `~/Library/Application Support/com.citrolabs.ego.lite/NativeMessagingHosts`；Windows/Linux 的 ego lite native messaging 路径暂未注册。
 
 ---
 
@@ -408,8 +414,35 @@ gemini-connect autostart uninstall   # 删除 Run 键
 | `gemini-connect autostart install\|status\|uninstall [--port 端口] [--label 标签] [--json]` | 管理 macOS `launchd` / Windows Run 键开机自启 |
 | `gemini-connect connector setup\|list\|url\|verify\|remove\|retire-legacy <项目> [--name 名称] [--new-token] [--rotate] [--no-open] [--no-submit] [--yes] [--json]` | 管理每项目独立的 Gemini Custom MCP App 连接器 |
 | `gemini-connect delegate ... [--fresh-tab] [--new-chat]` | 委派任务；默认复用项目常驻标签，可强制新标签/新会话 |
+| `gemini-connect doctor [--json] [--strict] [--no-cdp] [--cdp-port 9222]` | 只读全量诊断，输出检查项与下一步动作 |
+| `gemini-connect status [--json]` | 轻量查看守护服务、配置与项目状态 |
+| `gemini-connect capabilities [--json]` | 输出面向 Agent 的 CLI 能力清单与风险级别 |
+| `gemini-connect onboard plan\|apply [--step ID] [--no-input] [--dry-run] [--json]` | 可恢复的 Agent 自动配置状态机 |
 | `gemini-connect approve <配对码>` | 批准 OAuth 2.1 本地配对请求（`oauth` 模式） |
 | `gemini-connect install-host [--chrome-id 扩展ID]` | 注册用户级浏览器 Native Messaging Host |
+
+`gemini-connect serve` 默认对远程端点里的 secret token 做脱敏；需要完整 URL 时设置 `GEMINI_CONNECT_SHOW_SECRET_ENDPOINT=1`，或用 `gemini-connect connector url <项目> --copy` 复制。
+
+---
+
+## AI / Host 自动配置
+
+新增的诊断与引导命令面向有 shell 能力的 Host Agent（Claude Code、Cursor、Codex CLI 等），只需要调用 CLI：
+
+```bash
+gemini-connect capabilities              # 发现命令、风险级别、是否支持 JSON
+gemini-connect doctor --json             # 只读全量诊断 + next_actions
+gemini-connect onboard plan --json       # 可恢复的步骤清单
+gemini-connect onboard apply --no-input --json
+```
+
+- 按 `nextActions`（doctor）/ `nextAction`（onboard）执行；每次只执行一个 `onboard apply` 步骤，命令幂等并返回下一步。
+- 步骤返回 `needs_human` 或 `needs_input` 时停止并展示 `howTo`；不要绕过登录、验证码、条款、OAuth 或 Gemini 的 Allow 卡。
+- 退出码：`0` 完成、`3` 需要输入、`4` 需要人工、`10` 服务不可用、`12` CDP 不可用、`15` 限流。`doctor` 默认退出 `0`，加 `--strict` 时存在失败项退出 `2`。
+- 这些命令不会输出 token 或完整 MCP URL；需要完整 URL 时由人执行 `gemini-connect connector url <项目> --copy`。
+- `delegate` 与连接器验证需要一个可用的 Chromium CDP 端点，默认探测 `127.0.0.1:9222`（ego lite 或 Google Chrome）；端口不同时用 `--cdp-port` 指定。
+- Gemini 网页连接器需要稳定的 HTTPS origin（Cloudflare Named Tunnel 或自建反向代理）；Quick Tunnel 会因域名不稳定被拒绝。
+- 本版本通过 CLI 暴露配置能力，不额外提供 admin MCP 服务。
 
 ---
 
