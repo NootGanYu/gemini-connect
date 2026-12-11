@@ -199,6 +199,7 @@ def dashboard(directory, store, instance, service):
         service_payload.setdefault("mcpEndpoint", mcp_endpoint)
         service_payload.setdefault("localChannel", local_channel)
         service_payload.setdefault("webFileCards", web_file_cards)
+    connectors = _connector_summary(directory, origin)
     return {
         "service": service_payload,
         "remoteEnabled": bool(remote_enabled),
@@ -208,6 +209,7 @@ def dashboard(directory, store, instance, service):
         "mcpEndpoint": mcp_endpoint,
         "localChannel": local_channel,
         "webFileCards": web_file_cards,
+        "connectors": connectors,
         "permissionPresets": permission_presets_metadata(directory=directory),
         "projects": projects,
         "registry": registry,
@@ -219,6 +221,34 @@ def dashboard(directory, store, instance, service):
         "ownerNotes": store.list_notes(10) if store else [],
         **summary,
     }
+
+
+def _connector_summary(directory, origin):
+    """Project connectors for the console. Never includes tokens or full URLs."""
+    from .connector_store import read_connector, read_connectors, redact_token
+
+    result = []
+    try:
+        projects = read_connectors(directory)
+    except (OSError, ValueError):
+        return result
+    from .connector_store import resolved_project_token
+
+    for project in sorted(projects):
+        record = read_connector(directory, project) or {}
+        token = resolved_project_token(directory, project) or ""
+        result.append(
+            {
+                "project": project,
+                "name": record.get("name") or "",
+                "connectionId": f"remote-secret:{project}",
+                "urlRedacted": f"{origin}/mcp/{redact_token(token)}" if (origin and token) else "",
+                "verifiedAt": record.get("verifiedAt") or 0,
+                "lastVerify": record.get("lastVerify") or "",
+                "originHint": record.get("originHint") or "",
+            }
+        )
+    return result
 
 
 def dispatch(request, directory=None):
@@ -236,6 +266,7 @@ def dispatch(request, directory=None):
             "extension.heartbeat": set(),
             "policy.save": {"projectId", "policy", "revision"},
             "policy.applyPreset": {"projectId", "connectionId", "preset", "revision"},
+            "connector.url": {"projectId"},
             "approvals.list": set(),
             "approvals.decide": {"id", "decision"},
             "activity.list": {"cursor"},
@@ -316,6 +347,14 @@ def dispatch(request, directory=None):
             data = native_add(store.catalog(instance), request, directory=directory)
         elif op == "projects.remove":
             data = native_remove(store.catalog(instance), request, directory=directory)
+        elif op == "connector.url":
+            from .connector_setup import ConnectorError, full_url
+
+            try:
+                url = full_url(directory, request["projectId"])
+            except ConnectorError as exc:
+                return error(exc.reason, exc.detail or exc.reason)
+            data = {"projectId": request["projectId"], "url": url}
         elif op == "policy.save":
             catalog = store.catalog(instance)
             plugin_keys = {item["permissionKey"] for item in catalog.get("plugins", [])}

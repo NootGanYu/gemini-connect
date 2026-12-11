@@ -9,6 +9,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .command_policy import command_allow_options, command_prefix, valid_prefixes
+from .connector_store import project_for_connection_id
 from .i18n import load_ui_lang_pref, resolve_lang, t
 from .note_routing import NoteRouting, Problem, stamp
 
@@ -241,6 +242,9 @@ class Store(NoteRouting):
         ):
             raise Problem("invalid_policy", self._text("approval.invalid_policy_options"))
         cid = policy["connectionId"]
+        bound = project_for_connection_id(cid)
+        if bound and project != bound:
+            raise Problem("project_bound", self._text("approval.scope.project_bound"))
         with self.tx() as db:
             if not db.execute("SELECT 1 FROM current_links WHERE cid=?", (cid,)).fetchone():
                 raise Problem("unknown_connection", self._text("approval.unknown_connection"))
@@ -266,6 +270,30 @@ class Store(NoteRouting):
             )
             self.stale_approvals(db, cid, project)
         return {"projectId": project, "policy": policy, "revision": revision + 1}
+
+    def copy_policy_if_missing(self, src_cid, dst_cid, project):
+        """Seed a project-scoped connection with an existing legacy policy.
+
+        Runs once per project connector; later owner edits are never overwritten.
+        """
+        with self.tx() as db:
+            exists = db.execute(
+                "SELECT 1 FROM policies WHERE cid=? AND project=?", (dst_cid, project)
+            ).fetchone()
+            if exists:
+                return False
+            row = db.execute(
+                "SELECT data FROM policies WHERE cid=? AND project=?", (src_cid, project)
+            ).fetchone()
+            if not row:
+                return False
+            policy = json.loads(row[0])
+            policy["connectionId"] = dst_cid
+            db.execute(
+                "INSERT OR REPLACE INTO policies VALUES (?,?,?,?)",
+                (dst_cid, project, 0, json.dumps(policy)),
+            )
+            return True
 
     def stale_approvals(self, db, cid, project, keep=None):
         for row in db.execute(

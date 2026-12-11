@@ -10,6 +10,7 @@ import {
   revealPath,
   decideApproval,
   enqueueNote,
+  getConnectorUrl,
   getDashboard,
   listActivity,
   listApprovals,
@@ -222,6 +223,8 @@ async function handleOperation(message, sender) {
       return removeWorkspace(message.projectId);
     case "policy.save":
       return saveProjectPolicy(message.projectId, message.policy, message.revision);
+    case "connector.url":
+      return getConnectorUrl(message.projectId);
     case "approvals.list":
       return listApprovals();
     case "approvals.decide":

@@ -209,11 +209,33 @@ class DelegationCLITests(unittest.TestCase):
         payload = json.loads(output.getvalue())
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["status"], "queued")
+        self.assertEqual(payload["connector"], "Gemini Connect")
+        self.assertNotIn("/mcp/", output.getvalue())
         store = Store(self.state / "control.sqlite3")
         bus = DelegationBus(store, self.state, Projects(self.state / "projects.json", Path("/"), self.state))
         tasks = bus.list_recent()
         self.assertEqual(tasks[0]["task_id"], payload["task_id"])
         self.assertEqual(tasks[0]["status"], "queued")
+
+    def test_delegate_no_wait_uses_project_connector_name(self):
+        from gemini_connect import connector_store
+
+        connector_store.write_connector(self.state, "demo", {"name": "Gemini Connect · demo"})
+        output = io.StringIO()
+        with patch_env({"GEMINI_CONNECT_STATE_DIR": str(self.state)}), contextlib.redirect_stdout(output):
+            cli.main(["delegate", "--project", "demo", "--prompt", "queued task", "--no-wait", "--json"])
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["connector"], "Gemini Connect · demo")
+        self.assertIn("Gemini Connect · demo", payload["next"])
+
+    def test_delegate_accepts_fresh_tab_and_new_chat_flags(self):
+        output = io.StringIO()
+        with patch_env({"GEMINI_CONNECT_STATE_DIR": str(self.state)}), contextlib.redirect_stdout(output):
+            cli.main([
+                "delegate", "--project", "demo", "--prompt", "queued task",
+                "--no-wait", "--json", "--fresh-tab", "--new-chat",
+            ])
+        self.assertTrue(json.loads(output.getvalue())["ok"])
 
 
 class _patch_env:

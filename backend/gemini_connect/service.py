@@ -17,7 +17,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
-from .config import ensure_local_token, load_config
+from .config import SECRET_URL_FILENAME, ensure_local_token, load_config
 from .delegation import DelegationBus, add_delegation_tools
 from .file_cards import FILE_CARD_INSTRUCTIONS, FileCards
 from .workspace_admin import WorkspaceAdmin
@@ -38,6 +38,14 @@ from .owner_auth import (
     legacy_secret_connection_id,
 )
 from .permission_engine import Permissions, ProtectedMCP, request_channel, secret_url_subject
+from .permission_scope import bound_project
+from .connector_store import (
+    project_connection_id,
+    project_token,
+    read_secret_config,
+    token_bindings,
+)
+from .owner_auth import project_secret_connection_label
 from .plugins import PluginContext
 from .power_tools import add_power_tools
 from .project_edit import add_edit_tools
@@ -147,6 +155,16 @@ def _extract_bearer_token(headers: dict[bytes, bytes]) -> str | None:
     return token or None
 
 
+def _load_remote_bindings(state: Path):
+    """Hot-reload token bindings when secret_url.json changes (no daemon restart)."""
+    path = state / SECRET_URL_FILENAME
+    try:
+        stamp = path.stat().st_mtime_ns
+    except OSError:
+        stamp = None
+    return stamp, [(b.token, b.cid, b.project) for b in token_bindings(state)]
+
+
 class _DualChannelAuthMiddleware:
     """Pure ASGI middleware separating local (/mcp/local) and remote (/mcp/<secret> or /mcp) channels."""
 
@@ -159,6 +177,8 @@ class _DualChannelAuthMiddleware:
         auth_mode: str,
         secret: str | None = None,
         remote_connection_id: str | None = None,
+        remote_bindings: tuple | list = (),
+        bindings_loader=None,
     ):
         self.app = app
         self._local_token = local_token
@@ -166,11 +186,33 @@ class _DualChannelAuthMiddleware:
         self._auth_mode = auth_mode
         self._secret = secret
         self._remote_connection_id = remote_connection_id
+        # 项目级连接器：[(token, cid, project)]，按 token 常量时间匹配。
+        self._bindings = tuple(remote_bindings)
+        self._bindings_loader = bindings_loader
+        self._bindings_stamp = None
 
     async def _send_plain(self, scope, receive, send, body: str, status_code: int, headers: dict[str, str] | None = None):
         hdrs = {"Cache-Control": "no-store", **(headers or {})}
         response = PlainTextResponse(body, status_code=status_code, headers=hdrs)
         await response(scope, receive, send)
+
+    def _current_bindings(self):
+        if self._bindings_loader is None:
+            return self._bindings
+        try:
+            stamp, items = self._bindings_loader()
+        except (OSError, ValueError):
+            return self._bindings
+        if stamp != self._bindings_stamp:
+            self._bindings = tuple(items)
+            self._bindings_stamp = stamp
+        return self._bindings
+
+    def _match_binding(self, token: str):
+        for binding in self._current_bindings():
+            if hmac.compare_digest(token.encode("utf-8"), binding[0].encode("utf-8")):
+                return binding
+        return None
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
@@ -211,7 +253,7 @@ class _DualChannelAuthMiddleware:
                 return await self._send_plain(scope, receive, send, "Not found.", 404)
             return await self.app(scope, receive, send)
 
-        if self._auth_mode == "secret-url" and self._secret and self._remote_connection_id:
+        if self._auth_mode == "secret-url" and self._remote_enabled:
             if path == "/mcp" or path == "/mcp/":
                 return await self._send_plain(scope, receive, send, "Not found.", 404)
             if path.startswith("/mcp/"):
@@ -219,22 +261,34 @@ class _DualChannelAuthMiddleware:
                 had_slash = rest.endswith("/")
                 if had_slash:
                     rest = rest[:-1]
-                if "/" in rest or not hmac.compare_digest(
-                    rest.encode("utf-8"), self._secret.encode("utf-8")
-                ):
+                if "/" in rest:
                     return await self._send_plain(scope, receive, send, "Not found.", 404)
+                binding = self._match_binding(rest)
+                if binding is None and self._secret and self._remote_connection_id:
+                    if hmac.compare_digest(
+                        rest.encode("utf-8"), self._secret.encode("utf-8")
+                    ):
+                        binding = (rest, self._remote_connection_id, None)
+                if binding is None:
+                    return await self._send_plain(scope, receive, send, "Not found.", 404)
+                _token, cid, bound = binding
+                # FastMCP 只挂载在 streamable_http_path（= /mcp/<legacy secret>）上，
+                # 任何项目 token 都必须重写为内部路径后才能进入 MCP 应用。
                 forward_scope = scope
-                if had_slash:
-                    canonical = f"/mcp/{self._secret}"
+                canonical = f"/mcp/{self._secret}" if self._secret else f"/mcp/{rest}"
+                if had_slash or path != canonical:
                     forward_scope = dict(scope)
                     forward_scope["path"] = canonical
                     if "raw_path" in forward_scope:
                         forward_scope["raw_path"] = canonical.encode("ascii")
                 ch_token = request_channel.set("remote")
-                subj_token = secret_url_subject.set(self._remote_connection_id)
+                subj_token = secret_url_subject.set(cid)
+                bound_token = bound_project.set(bound) if bound else None
                 try:
                     return await self.app(forward_scope, receive, send)
                 finally:
+                    if bound_token is not None:
+                        bound_project.reset(bound_token)
                     secret_url_subject.reset(subj_token)
                     request_channel.reset(ch_token)
 
@@ -303,10 +357,16 @@ def build_app(
         active_secret = secret_token or ensure_secret_url_token(state)
         remote_cid = REMOTE_SECRET_CONNECTION_ID
         remote_mcp_path = f"/mcp/{active_secret}"
+    bindings = []
+    if effective_remote and effective_auth_mode == "secret-url":
+        bindings = token_bindings(state)
         extra_connections = {
             remote_cid: REMOTE_SECRET_CONNECTION_LABEL,
             LOCAL_CONNECTION_ID: LOCAL_CONNECTION_LABEL,
         }
+        for binding in bindings:
+            if binding.project:
+                extra_connections[binding.cid] = project_secret_connection_label(binding.project)
         auth = OwnerAuth(
             state / "owner.sqlite3",
             effective_origin,
@@ -408,6 +468,14 @@ def build_app(
         "mcpPath": remote_mcp_path,
         "localChannel": local_channel_meta,
         "webFileCards": web_file_cards if web_file_cards is not None else cfg["web_file_cards"],
+        "connectors": [
+            {
+                "project": b.project,
+                "connectionId": b.cid,
+            }
+            for b in bindings
+            if b.project
+        ] if effective_remote and effective_auth_mode == "secret-url" else [],
     }
     permissions = Permissions(
         mcp,
@@ -425,6 +493,12 @@ def build_app(
             preferred_cid=legacy_secret_connection_id(active_secret),
             oauth_cids=auth.oauth_subjects(),
         )
+        # 项目连接器首次出现时继承 legacy 连接在该项目上的既有策略。
+        for binding in bindings:
+            if binding.project:
+                permissions.store.copy_policy_if_missing(
+                    REMOTE_SECRET_CONNECTION_ID, binding.cid, binding.project
+                )
     def _web_file_cards_mode() -> str:
         if web_file_cards is not None:
             return web_file_cards
@@ -498,6 +572,8 @@ def build_app(
         auth_mode=effective_auth_mode,
         secret=active_secret,
         remote_connection_id=remote_cid,
+        remote_bindings=[(b.token, b.cid, b.project) for b in bindings] if effective_remote and effective_auth_mode == "secret-url" else [],
+        bindings_loader=(lambda: _load_remote_bindings(state)) if effective_remote and effective_auth_mode == "secret-url" else None,
     )
     permissions.attach(app)
     original_lifespan = app.router.lifespan_context

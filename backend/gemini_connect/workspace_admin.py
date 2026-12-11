@@ -264,4 +264,11 @@ class WorkspaceAdmin:
             revoke_workspace_access(self.store, db, project_id)
 
         self._persist_projects(current, entries, default, on_tx=on_tx, remove_base_check=project_id)
+        # 清理项目级连接器与常驻标签，避免悬挂 token / session；legacy 绑定会被吊销。
+        from .connector_store import remove_connector, remove_project_binding
+        from .delegate_sessions import SessionStore
+
+        remove_project_binding(self.directory, project_id)
+        remove_connector(self.directory, project_id)
+        SessionStore(self.directory).remove(project_id)
         return {"removedId": project_id, "defaultProjectId": default, "projectsCount": len(entries)}

@@ -9,6 +9,13 @@ from pathlib import Path
 from .files import build_path_guard
 from .platform_files import validate_windows_path
 
+# Project-scoped connectors set this while handling a request. Kept here (not in
+# permission_scope) so path resolution and tool execution honour the binding
+# without a circular import.
+bound_project: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "bridge_bound_project", default=None
+)
+
 
 def find_git() -> str | None:
     configured = os.environ.get("GEMINI_GIT_BIN")
@@ -89,7 +96,7 @@ class Projects:
         return result
 
     def select(self, project=None, worktree=None, *, checkouts=None):
-        name = project or self.config["default"]
+        name = project or bound_project.get() or self.config["default"]
         spec = self.config["projects"].get(name)
         if not spec:
             raise ValueError(f"Unknown registered project {name!r}. Choose from {list(self.config['projects'])}.")

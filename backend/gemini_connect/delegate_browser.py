@@ -65,6 +65,14 @@ class CdpClient:
             raise CdpError("cdp_invalid_response", "CDP /json/list did not return a list.")
         return [item for item in targets if item.get("type") == "page" and item.get("webSocketDebuggerUrl")]
 
+    def find_target(self, target_id: str) -> dict | None:
+        if not target_id:
+            return None
+        for target in self.list_targets():
+            if target.get("id") == target_id or target.get("targetId") == target_id:
+                return target
+        return None
+
     def new_tab(self, url: str) -> dict:
         encoded = urllib.parse.quote(url, safe=":/?&=%")
         try:
@@ -90,6 +98,11 @@ class CdpClient:
             self._http(f"/json/close/{target_id}", timeout=3.0)
         except CdpError:
             pass
+
+    def navigate(self, url: str) -> None:
+        if not url.startswith("https://"):
+            raise CdpError("invalid_navigation", f"Refusing to navigate to {url!r}.")
+        self.send("Page.navigate", {"url": url})
 
     # --------------------------------------------------------------- websocket
     def connect(self, ws_url: str) -> None:
@@ -240,6 +253,7 @@ PROBE_JS = f"""
     login_redirect: login,
     input_ready: inputs.length > 0,
     input_empty: inputs.length > 0 && (inputs[0].innerText || '').trim().length === 0,
+    input_text: inputs.length > 0 ? (inputs[0].innerText || '').slice(0, 2000) : '',
     send_enabled: sendButtons.some((el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true'),
     generating: stopButtons.length > 0,
     approval_card: !!(approvalCard || (allowButton && denyButton)),
@@ -289,11 +303,31 @@ FIND_MENTION_JS = f"""
   const options = [...document.querySelectorAll(
     '[role="option"], [role="menuitem"], mat-option, .mention-item'
   )].filter(isVisible);
-  const matches = options.filter((el) => buttonText(el).includes(wanted));
-  const target = matches[0];
-  if (!target) return JSON.stringify({{found: false, options: options.map((el) => buttonText(el)).slice(0, 10)}});
+  const display = (el) => buttonText(el).split(/[,\\uff0c]/)[0].trim();
+  const names = options.map(display);
+  const exact = options.filter((el) => display(el) === wanted);
+  const partial = options.filter((el) => display(el).includes(wanted));
+  // 精确匹配优先；否则只有唯一子串候选才接受，避免多连接器时选错项目。
+  let target = exact[0] || (partial.length === 1 ? partial[0] : null);
+  if (exact.length > 1) target = null;
+  if (!target) return JSON.stringify({{
+    found: false,
+    ambiguous: partial.length > 1 && exact.length === 0,
+    wanted,
+    options: names.slice(0, 20),
+  }});
   const rect = target.getBoundingClientRect();
   return JSON.stringify({{found: true, x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, text: buttonText(target)}});
+}})()
+"""
+
+LIST_MENTIONS_JS = f"""
+(() => {{
+  {_VISIBLE}
+  const display = (el) => buttonText(el).split(/[,\\uff0c]/)[0].trim();
+  return JSON.stringify([...document.querySelectorAll(
+    '[role="option"], [role="menuitem"], mat-option, .mention-item'
+  )].filter(isVisible).map(display).slice(0, 50));
 }})()
 """
 
@@ -326,17 +360,43 @@ class GeminiPage:
         self.ui_mode = ui_mode
         self.ready_timeout = float(ready_timeout)
         self.target_id: str | None = None
+        self.ws_url: str | None = None
 
-    def open_new_chat(self) -> dict:
-        target = self.client.new_tab("https://gemini.google.com/app")
+    def _attach(self, target: dict, *, bring_to_front: bool = True) -> dict:
         self.target_id = target.get("id") or target.get("targetId")
-        if self.target_id:
+        self.ws_url = target.get("webSocketDebuggerUrl")
+        if self.target_id and bring_to_front:
             self.client.activate(self.target_id)
         self.client.connect(target["webSocketDebuggerUrl"])
         self.client.send("Page.enable")
         self.client.send("Runtime.enable")
-        self.client.send("Page.bringToFront")
+        if bring_to_front:
+            self.client.send("Page.bringToFront")
+        return target
+
+    def open_new_chat(self) -> dict:
+        target = self.client.new_tab("https://gemini.google.com/app")
+        self._attach(target)
         time.sleep(1.0)
+        probe = self.wait_ready()
+        if self.ui_mode == "task" and not probe.get("task_active"):
+            self.ensure_task_mode()
+            probe = self.probe()
+        return probe
+
+    def open_or_resume(self, target: dict | None, *, navigate: bool = False) -> dict:
+        """Attach to an existing project tab (or create one) and wait until ready.
+
+        Reusing a tab keeps the previous conversation for human review; we only
+        navigate when the tab no longer shows Gemini.
+        """
+        if target is None:
+            return self.open_new_chat()
+        self._attach(target)
+        time.sleep(0.6)
+        if navigate:
+            self.client.navigate("https://gemini.google.com/app")
+            time.sleep(1.5)
         probe = self.wait_ready()
         if self.ui_mode == "task" and not probe.get("task_active"):
             self.ensure_task_mode()
@@ -436,6 +496,13 @@ class GeminiPage:
             self.client.insert_text("".join(chunk))
             time.sleep(0.15)
 
+    def _find_mention(self) -> dict:
+        value = self.client.evaluate(FIND_MENTION_JS.replace("__APP__", self.app_name.lower()))
+        try:
+            return json.loads(value) if isinstance(value, str) else {"found": False}
+        except json.JSONDecodeError:
+            return {"found": False}
+
     def _select_mention(self) -> None:
         self.focus_input()
         self.client.insert_text("@")
@@ -444,17 +511,29 @@ class GeminiPage:
         deadline = time.monotonic() + 2.5
         last = None
         while time.monotonic() < deadline:
-            value = self.client.evaluate(FIND_MENTION_JS.replace("__APP__", self.app_name.lower()))
-            try:
-                last = json.loads(value)
-            except (TypeError, json.JSONDecodeError):
-                last = {"found": False}
+            last = self._find_mention()
             if last.get("found"):
                 self.client.click(last["x"], last["y"])
                 time.sleep(0.3)
                 self.client.insert_text(" ")
                 return
+            if last.get("ambiguous"):
+                break
             time.sleep(0.2)
+        self._cancel_mention()
+        if last and last.get("ambiguous"):
+            raise CdpError(
+                "app_mention_ambiguous",
+                f"Multiple Gemini connectors match {self.app_name!r}; run `gemini-connect connector verify` "
+                f"and use an exact name. Options: {last.get('options')}",
+            )
+        raise CdpError(
+            "app_mention_not_found",
+            "The Gemini Connect app mention was not found; refresh the Custom MCP App in "
+            f"Gemini Developer Mode. Options seen: {last.get('options') if last else None}",
+        )
+
+    def _cancel_mention(self) -> None:
         try:
             self.client.send(
                 "Input.dispatchKeyEvent",
@@ -462,15 +541,49 @@ class GeminiPage:
             )
         except CdpError:
             pass
-        raise CdpError(
-            "app_mention_not_found",
-            "The Gemini Connect app mention was not found; refresh the Custom MCP App in "
-            f"Gemini Developer Mode. Options seen: {last.get('options') if last else None}",
-        )
+
+    def list_mentions(self) -> list[str]:
+        """Return the visible @ menu candidates without leaving a draft behind."""
+        probe = self.probe()
+        if not probe.get("input_empty"):
+            raise HumanBlock("input_not_empty", "Clear the Gemini input box before verifying connectors.")
+        self.focus_input()
+        self.client.insert_text("@")
+        deadline = time.monotonic() + 2.0
+        names: list[str] = []
+        while time.monotonic() < deadline:
+            value = self.client.evaluate(LIST_MENTIONS_JS)
+            try:
+                names = json.loads(value) if isinstance(value, str) else []
+            except json.JSONDecodeError:
+                names = []
+            if names:
+                break
+            time.sleep(0.2)
+        self._cancel_mention()
+        self.client.send("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
+        return names
+
+    def wait_idle(self, timeout: float = 90.0) -> None:
+        """Wait until Gemini is not generating; keeps the conversation intact."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            probe = self.probe()
+            if not probe.get("generating"):
+                return
+            time.sleep(1.0)
+        raise HumanBlock("busy", "Gemini is still generating; wait for it to finish and retry.")
+
+    def require_empty_input(self) -> None:
+        if not self.probe().get("input_empty"):
+            raise HumanBlock("input_not_empty", "The Gemini input box has a draft; clear it or use a fresh tab.")
 
     def send_prompt(self, prompt: str, *, mention_app: bool = True) -> None:
         if self.probe().get("approval_card"):
             raise HumanBlock("approval", "A Gemini web Allow/Deny card is visible before sending.")
+        self.wait_idle()
+        # 复用常驻标签时绝不覆盖人工草稿；有草稿就交还给人处理。
+        self.require_empty_input()
         if mention_app:
             self._select_mention()
         else:
@@ -480,7 +593,7 @@ class GeminiPage:
         if self.probe().get("input_empty"):
             raise CdpError("prompt_not_inserted", "The delegated prompt did not appear in the Gemini input box.")
         self._submit()
-        self._confirm_sent()
+        self._confirm_sent(prompt)
 
     def _submit(self) -> None:
         value = self.client.evaluate(FIND_SEND_JS)
@@ -496,7 +609,7 @@ class GeminiPage:
             self.focus_input()
             self.client.press_enter()
 
-    def _confirm_sent(self) -> None:
+    def _confirm_sent(self, prompt: str) -> None:
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             try:
@@ -507,19 +620,22 @@ class GeminiPage:
             if probe.get("generating") or probe.get("input_empty"):
                 return
             time.sleep(0.4)
-        # One retry only: a blind second send can duplicate the prompt.
-        self._submit()
-        deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline:
-            try:
-                probe = self.probe()
-            except CdpError:
-                time.sleep(0.5)
-                continue
-            if probe.get("generating") or probe.get("input_empty"):
-                return
-            time.sleep(0.4)
-        raise CdpError("send_failed", "Gemini did not confirm that the prompt was sent.")
+        # 仅当输入框仍包含本次提示词时才允许一次重发；否则可能覆盖人工会话或重复发送。
+        probe = self.probe()
+        marker = prompt.strip()[:120]
+        if marker and marker in (probe.get("input_text") or ""):
+            self._submit()
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                try:
+                    probe = self.probe()
+                except CdpError:
+                    time.sleep(0.5)
+                    continue
+                if probe.get("generating") or probe.get("input_empty"):
+                    return
+                time.sleep(0.4)
+        raise CdpError("send_failed", "Gemini did not confirm that the prompt was sent; check the tab manually.")
 
     def detect_block(self) -> str | None:
         try:

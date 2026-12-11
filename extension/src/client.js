@@ -64,6 +64,7 @@ export function normalizeDashboard(raw) {
     activeCalls: Array.isArray(raw?.activeCalls) ? raw.activeCalls : [],
     lastToolCall: raw?.lastToolCall ?? null,
     ownerNotes: Array.isArray(raw?.ownerNotes) ? raw.ownerNotes : [],
+    connectors: Array.isArray(raw?.connectors) ? raw.connectors : [],
     uiLanguage: raw?.uiLanguage && typeof raw.uiLanguage === "object" ? raw.uiLanguage : null,
     mode: raw?.mode ?? (IS_LIVE ? "local" : "preview"),
   };
@@ -72,6 +73,11 @@ export function normalizeDashboard(raw) {
 export async function getDashboard() {
   if (!IS_LIVE) return normalizeDashboard(await (await ensureMock()).getDashboard());
   return normalizeDashboard(await realApi.getDashboard());
+}
+
+export async function getConnectorUrl(projectId) {
+  if (!IS_LIVE) return { projectId, url: "" };
+  return realApi.getConnectorUrl(projectId);
 }
 
 export async function revealPath(path, projectId = null) {

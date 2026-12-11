@@ -250,6 +250,28 @@ gemini-connect delegate \
 - Exit codes: `0` completed, `2` failed, `3` needs_input, `4` needs_human, `5` timed_out, `10` service unavailable, `12` CDP unavailable, `15` rate_limited.
 - The task bus lives in `control.sqlite3`; CDP is loopback-only and is not exposed through the daemon. This path uses your Gemini Web quota, not Antigravity.
 
+### Per-project connectors & persistent tabs (parallel local directories)
+
+By default every Gemini tab shares one secret URL and connection identity, and the target directory depends on the `project` argument the model sends. To make “one Gemini tab = one local directory” a hard boundary, register one Custom MCP App per project:
+
+```bash
+gemini-connect connector setup my-project      # mint a project URL and try to pre-fill Gemini settings
+# Restart the daemon so the new URL is accepted
+gemini-connect connector verify my-project     # verify the exact connector name in the Gemini @ menu
+gemini-connect connector list                  # redacted project / connector / verification status
+gemini-connect connector url my-project        # redacted by default; add --copy for the full URL
+gemini-connect connector remove my-project     # drop the local binding and tab pointer
+gemini-connect connector retire-legacy --yes   # explicitly revoke the legacy URL used by old clients
+```
+
+- The default project reuses the existing legacy token in place (URL unchanged); other projects get dedicated tokens.
+- The daemon binds `token → project` into the request context. Explicit `project` mismatches, absolute paths outside the bound project, cross-project Git/task claims, and cross-project approvals are rejected. Policies, notes, and activity stay scoped by connection + project.
+- `connector setup` tries to open Gemini's connected-apps entry via CDP, pre-fill the name/URL, and click Create/Save. It stops before submitting on login, CAPTCHA, OAuth, terms/consent, or an unknown form and falls back to manual steps. Use `--no-submit` to pre-fill only.
+- Removing a legacy-bound project/connector revokes the old legacy URL immediately (no restart) instead of leaving it unbound.
+- `delegate` reuses the project's previous Gemini tab (stored in `<state>/delegate_sessions.json`, mode `0600`) and keeps it open after the task for human review and context continuity. `--fresh-tab` forces a new tab; `--new-chat` keeps the tab but starts a fresh conversation.
+- Connector metadata lives in `<state>/connectors.json` (mode `0600`, no tokens); tokens stay in `<state>/secret_url.json` (mode `0600`). Do not commit these files to project repositories.
+- `connector verify` reports `origin_changed` when the public origin moved (common with Quick Tunnels); switch to a Named Tunnel or self-hosted proxy and update the connector URL.
+
 ---
 
 ## Remote Authentication & Security Model
@@ -387,6 +409,8 @@ Upgrading from the older **Gemini Bridge** package is automatic and non-destruct
 | `gemini-connect cli install\|status\|uninstall [--rotate-token] [--settings-path FILE] [--json]` | Manage one-click Gemini CLI local MCP integration |
 | `gemini-connect setup [--mode none\|cloudflare_quick\|cloudflare_named\|self_hosted] [--template nginx\|caddy] [--probe\|--no-probe] [--json]` | Interactive or scripted Proxy Setup Wizard |
 | `gemini-connect autostart install\|status\|uninstall [--port PORT] [--label LABEL] [--json]` | Manage macOS `launchd` / Windows Run-key autostart |
+| `gemini-connect connector setup\|list\|url\|verify\|remove\|retire-legacy <project> [--name NAME] [--new-token] [--rotate] [--no-open] [--no-submit] [--yes] [--json]` | Manage per-project Gemini Custom MCP App connectors |
+| `gemini-connect delegate ... [--fresh-tab] [--new-chat]` | Delegate a task; reuse the project tab or force a new tab/chat |
 | `gemini-connect approve <code>` | Approve a local OAuth 2.1 pairing code (`oauth` mode) |
 | `gemini-connect install-host [--chrome-id ID]` | Register user-level browser native messaging host manifests |
 

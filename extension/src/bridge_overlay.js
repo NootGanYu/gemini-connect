@@ -4823,6 +4823,9 @@ export function mountGeminiConnectOverlay({
     // Gemini 网页 @ 菜单挂载的目标 MCP 连接名称（空字符串表示回退至 transport.defaultConnectorName）
     connectorName: "",
     connectorNameDraft: "",
+    connectorMap: {},
+    globalConnectorName: "",
+    connectorProjectId: "",
     activatingConnector: false,
     connectorDraftActive: false, // 当前输入框内是否实时挂载着目标芯片
     activatedChatPaths: new Set(), // 当前已挂载过工具的会话路径（持久化至 localStorage）
@@ -4958,7 +4961,45 @@ export function mountGeminiConnectOverlay({
   function effectiveConnectorName() {
     const cleaned = normalizeConnectorName(state.connectorName);
     if (cleaned && !isNonConnectorMenuText(cleaned)) return cleaned;
+    // 当前项目没有专属名称时回退全局默认名（旧单连接器用户行为不变）。
     return defaultConnectorName;
+  }
+
+  function projectConnectorName(projectId) {
+    if (!projectId) return "";
+    return normalizeConnectorName(state.connectorMap?.[projectId] || "");
+  }
+
+  function applyProjectConnectorName(forceDraft = false) {
+    const projectId = state.selectedProjectId;
+    const projectChanged = state.connectorProjectId !== projectId;
+    state.connectorProjectId = projectId;
+    if (!projectId) {
+      state.connectorName = state.globalConnectorName || "";
+      if (forceDraft || !state.connectorNameDraft) {
+        state.connectorNameDraft = state.connectorName || defaultConnectorName;
+      }
+      return;
+    }
+    let forProject = projectConnectorName(projectId);
+    // 老用户迁移：完全没有项目映射时，把旧全局连接器名一次性归到当前项目。
+    if (!forProject && state.globalConnectorName && Object.keys(state.connectorMap || {}).length === 0) {
+      forProject = state.globalConnectorName;
+      state.connectorMap = { ...(state.connectorMap || {}), [projectId]: forProject };
+      if (typeof transport.setConnectorForProject === "function") {
+        Promise.resolve(transport.setConnectorForProject(projectId, forProject)).catch(() => {});
+      } else if (transport.mode !== "extension") {
+        try {
+          const map = JSON.parse(localStorage.getItem("gemini_connect_connector_map_v1") || "{}");
+          localStorage.setItem("gemini_connect_connector_map_v1", JSON.stringify({ ...map, [projectId]: forProject }));
+        } catch {}
+      }
+    }
+    state.connectorName = forProject || "";
+    // 仅在切项目/首次加载/草稿为空时重置草稿，避免刷新吞掉正在输入的名称。
+    if (forceDraft || projectChanged || !state.connectorNameDraft) {
+      state.connectorNameDraft = state.connectorName || defaultConnectorName;
+    }
   }
 
   function setConnectorName(nextName) {
@@ -4966,6 +5007,20 @@ export function mountGeminiConnectOverlay({
     const cleaned = isNonConnectorMenuText(raw) ? "" : raw;
     state.connectorName = cleaned;
     state.connectorNameDraft = cleaned || defaultConnectorName;
+    const projectId = state.selectedProjectId;
+    if (projectId) {
+      state.connectorMap = { ...(state.connectorMap || {}), [projectId]: cleaned };
+      if (typeof transport.setConnectorForProject === "function") {
+        Promise.resolve(transport.setConnectorForProject(projectId, cleaned)).catch(() => {});
+      } else if (transport.mode !== "extension") {
+        try {
+          const map = JSON.parse(localStorage.getItem("gemini_connect_connector_map_v1") || "{}");
+          localStorage.setItem("gemini_connect_connector_map_v1", JSON.stringify({ ...map, [projectId]: cleaned }));
+        } catch {}
+      }
+    }
+    // 始终同步全局键，兼容未映射项目与旧版本前端。
+    state.globalConnectorName = cleaned;
     if (typeof transport.setConnectorName === "function") {
       Promise.resolve(transport.setConnectorName(cleaned)).catch(() => {});
     } else if (transport.mode !== "extension") {
@@ -4976,6 +5031,24 @@ export function mountGeminiConnectOverlay({
   }
 
   let unsubConnectorStorage = null;
+  let unsubConnectorMapStorage = null;
+  if (typeof transport.getConnectorMap === "function") {
+    Promise.resolve(transport.getConnectorMap())
+      .then((saved) => {
+        if (destroyed) return;
+        state.connectorMap = saved && typeof saved === "object" ? saved : {};
+        applyProjectConnectorName(true);
+        scanWebConsent();
+        renderTop();
+        renderBottom();
+      })
+      .catch(() => {});
+  } else if (transport.mode !== "extension") {
+    try {
+      const map = JSON.parse(localStorage.getItem("gemini_connect_connector_map_v1") || "{}");
+      state.connectorMap = map && typeof map === "object" ? map : {};
+    } catch {}
+  }
   if (typeof transport.getConnectorName === "function") {
     Promise.resolve(transport.getConnectorName())
       .then((saved) => {
@@ -4985,29 +5058,37 @@ export function mountGeminiConnectOverlay({
         if (raw && !cleaned && typeof transport.setConnectorName === "function") {
           Promise.resolve(transport.setConnectorName("")).catch(() => {});
         }
-        if (cleaned !== state.connectorName) {
-          state.connectorName = cleaned;
-          state.connectorNameDraft = cleaned || defaultConnectorName;
-          scanWebConsent();
-          renderTop();
-          renderBottom();
-        }
+        state.globalConnectorName = cleaned;
+        applyProjectConnectorName(false);
+        scanWebConsent();
+        renderTop();
+        renderBottom();
       })
       .catch(() => {});
   } else if (transport.mode !== "extension") {
     try {
       const saved = normalizeConnectorName(localStorage.getItem("gemini_connect_connector_name") || "");
-      state.connectorName = saved;
-      state.connectorNameDraft = saved || defaultConnectorName;
+      state.globalConnectorName = saved;
+      applyProjectConnectorName(true);
     } catch {}
   }
   if (typeof transport.onConnectorNameChange === "function") {
     unsubConnectorStorage = transport.onConnectorNameChange((nextVal) => {
       if (destroyed) return;
       const cleaned = normalizeConnectorName(nextVal);
-      if (cleaned === state.connectorName) return;
-      state.connectorName = cleaned;
-      state.connectorNameDraft = cleaned || defaultConnectorName;
+      if (cleaned === state.globalConnectorName) return;
+      state.globalConnectorName = cleaned;
+      applyProjectConnectorName(false);
+      scanWebConsent();
+      renderTop();
+      renderBottom();
+    });
+  }
+  if (typeof transport.onConnectorMapChange === "function") {
+    unsubConnectorMapStorage = transport.onConnectorMapChange((nextMap) => {
+      if (destroyed) return;
+      state.connectorMap = nextMap && typeof nextMap === "object" ? nextMap : {};
+      applyProjectConnectorName(true);
       scanWebConsent();
       renderTop();
       renderBottom();
@@ -6901,6 +6982,8 @@ export function mountGeminiConnectOverlay({
       const def = dash.projects.find((p) => p.isDefault) ?? dash.projects[0];
       state.selectedProjectId = def.id;
     }
+    // 项目切换后，连接器名称/草稿跟随该项目的映射（无映射则回退默认名）。
+    applyProjectConnectorName();
     const project = dash.projects.find((p) => p.id === state.selectedProjectId);
     const installedPlugins = Array.isArray(dash.plugins) ? dash.plugins : [];
     const matched = dash.policies.find(
@@ -8955,13 +9038,20 @@ export function mountGeminiConnectOverlay({
     }
 
     if (picker.candidates.length > 0) {
+      const connectors = Array.isArray(state.dashboard?.connectors) ? state.dashboard.connectors : [];
+      const projectByConnector = new Map(
+        connectors
+          .filter((row) => row && typeof row.name === "string" && row.project)
+          .map((row) => [row.name.trim().toLowerCase(), row.project])
+      );
       const chips = el("div", { class: "gc-connector-chips" });
       for (const name of picker.candidates) {
+        const project = projectByConnector.get(String(name).trim().toLowerCase());
         const chipBtn = el("button", {
           type: "button",
           class: "gc-connector-chip",
           "data-connector-choice": name,
-          text: name,
+          text: project ? `${name} · ${project}` : name,
         });
         chipBtn.addEventListener("click", () => {
           setConnectorName(name);
@@ -10707,6 +10797,7 @@ export function mountGeminiConnectOverlay({
     unsubSkipStorage?.();
     unsubFileCardsStorage?.();
     unsubConnectorStorage?.();
+    unsubConnectorMapStorage?.();
     bottomRoot.removeEventListener("mouseenter", onIslandMouseEnter);
     bottomRoot.removeEventListener("mouseleave", onIslandMouseLeave);
     document.removeEventListener("keydown", onKeyDown);

@@ -52,6 +52,17 @@ def secret_connection_id(secret: str = "") -> str:
     return REMOTE_SECRET_CONNECTION_ID
 
 
+def project_secret_connection_id(project: str) -> str:
+    """项目级连接器的稳定连接 ID（每个本地项目一个 Custom MCP App）。"""
+    from .connector_store import project_connection_id
+
+    return project_connection_id(project)
+
+
+def project_secret_connection_label(project: str) -> str:
+    return f"Gemini 客户端 · {project}"
+
+
 def ensure_secret_url_token(directory, *, rotate: bool = False, custom_token: str | None = None) -> str:
     """读取或生成（可选轮换或自定义）保存在本机状态目录的 256 位私密网址密钥。"""
     from .config import ensure_secret_url_token as _ensure_secret_url_token

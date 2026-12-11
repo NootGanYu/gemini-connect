@@ -737,6 +737,7 @@ function buildScenarioState(scenarioId, options = {}) {
       projects: baseProjects,
       plugins: installedPlugins,
       enforcement: "active",
+      connectors: Array.isArray(options.connectors) ? options.connectors : [],
       connections: baseConnections,
       policies: basePolicies,
       pendingCount: approvals.length,
@@ -842,6 +843,13 @@ export class MockWorkbenchBackend {
       this.state.dashboard.ownerNotes = [];
     }
     return clone(this.state.dashboard);
+  }
+
+  async getConnectorUrl(projectId) {
+    await this._delay(Math.min(this.latencyMs, 30));
+    const connectors = Array.isArray(this.options.connectors) ? this.options.connectors : [];
+    const found = connectors.find((item) => item.project === projectId);
+    return { projectId, url: found?.url || "" };
   }
 
   async getDesktopInfo() {

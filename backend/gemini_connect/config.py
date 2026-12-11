@@ -324,7 +324,11 @@ def _read_token_file(path: Path) -> str | None:
 
 
 def _write_token_file(path: Path, token: str) -> str:
-    write_json(path, {"token": token, "createdAt": int(time.time())}, mode=0o600)
+    # 保留 project/projects 等附加字段：轮换顶层 token 时不能丢掉项目级连接绑定。
+    existing = _safe_read_json_dict(path) or {}
+    existing["token"] = token
+    existing["createdAt"] = int(time.time())
+    write_json(path, existing, mode=0o600)
     return token
 
 

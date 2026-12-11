@@ -801,6 +801,20 @@ export function createConsoleController({
       return copyTextWithFallback(text, successMsg);
     },
 
+    async onCopyConnectorUrl(projectId) {
+      try {
+        const res = await backend.getConnectorUrl(projectId);
+        const url = String(res?.url || "");
+        if (!url) {
+          showToast(t("connect.remoteEndpointUnavailable"), "error");
+          return;
+        }
+        await copyTextWithFallback(url, t("connect.connectorCopyDone"));
+      } catch (err) {
+        showToast(err?.message || t("connect.copyFailed"), "error");
+      }
+    },
+
     // --- Connect view handlers ---
     async onStartService() {
       if (state.serviceBusy) return;

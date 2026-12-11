@@ -43,6 +43,7 @@
   // 用户再次手动开启后将持久保存至 v2 键，后续重启浏览器/服务均不会再次重置。
   const SKIP_KEY = "gemini_connect_skip_web_consent_v2";
   const CONNECTOR_NAME_KEY = "gemini_connect_connector_name";
+  const CONNECTOR_MAP_KEY = "gemini_connect_connector_map_v1";
   const DISMISSED_UPDATE_KEY = "gemini_connect_dismissed_update_v1";
   const FILE_CARDS_ENABLED_KEY = "gemini_connect_file_cards_enabled_v1";
 
@@ -95,6 +96,9 @@
     };
   }
 
+  // 项目映射写入串行化，避免快速连续选择时读改写丢更新。
+  let connectorMapWrite = Promise.resolve();
+
   const transport = {
     mode: "extension",
     extensionId: ext.runtime.id || "",
@@ -146,6 +150,24 @@
     getConnectorName: () => storageGetRaw(CONNECTOR_NAME_KEY, "").then((v) => String(v ?? "").trim()),
     setConnectorName: (value) => storageSetRaw(CONNECTOR_NAME_KEY, String(value ?? "").trim()),
     onConnectorNameChange: (listener) => storageOnChangeRaw(CONNECTOR_NAME_KEY, (v) => listener(String(v ?? "").trim())),
+    // 项目级连接器映射：每个本地项目一个 Custom MCP App 名称；旧全局键仍作回退。
+    getConnectorMap: () => storageGetRaw(CONNECTOR_MAP_KEY, {}).then((v) => (
+      v && typeof v === "object" && !Array.isArray(v) ? v : {}
+    )),
+    setConnectorForProject: (projectId, value) => {
+      const key = String(projectId ?? "").trim();
+      if (!key) return Promise.resolve();
+      connectorMapWrite = connectorMapWrite.then(async () => {
+        const current = await storageGetRaw(CONNECTOR_MAP_KEY, {});
+        const next = current && typeof current === "object" && !Array.isArray(current) ? { ...current } : {};
+        next[key] = String(value ?? "").trim();
+        await storageSetRaw(CONNECTOR_MAP_KEY, next);
+      }).catch(() => {});
+      return connectorMapWrite;
+    },
+    onConnectorMapChange: (listener) => storageOnChangeRaw(CONNECTOR_MAP_KEY, (v) => listener(
+      v && typeof v === "object" && !Array.isArray(v) ? v : {}
+    )),
   };
 
   try {

@@ -105,6 +105,14 @@ def edit_projects(directory, args):
         except sqlite3.Error as exc:
             raise ValueError(t("desktop.workspace_revoke_failed", directory=directory, name=name, detail=exc)) from exc
     write_json(directory / "projects.json", registry)
+    if args.command != "add":
+        # 删除项目时同步清理项目级连接凭据与常驻标签指针，避免悬挂。
+        from .connector_store import remove_connector, remove_project_binding
+        from .delegate_sessions import SessionStore
+
+        remove_project_binding(directory, name)
+        remove_connector(directory, name)
+        SessionStore(directory).remove(name)
     return name
 
 
@@ -648,6 +656,100 @@ def _run_autostart(directory: Path, args, parser) -> None:
         parser.exit(1)
 
 
+def _run_connector(directory: Path, args) -> None:
+    from .connector_setup import (
+        ConnectorError,
+        copy_to_clipboard,
+        full_url,
+        list_connectors,
+        remove_connector,
+        retire_legacy,
+        setup_project_connector,
+        verify_connector,
+    )
+
+    action = args.connector_action
+    try:
+        if action == "list":
+            rows = list_connectors(directory)
+            if args.json:
+                print(json.dumps(rows, indent=2, ensure_ascii=False))
+            elif not rows:
+                print("No project connectors configured. Run `gemini-connect connector setup <project>`.")
+            else:
+                for row in rows:
+                    status = row["lastVerify"] or "unverified"
+                    print(f"{row['project']}\t{row['name']}\t{row['urlRedacted']}\t{status}")
+            return
+        if action == "setup":
+            result = setup_project_connector(
+                directory,
+                args.project,
+                name=args.name,
+                new_token=bool(args.new_token),
+                rotate=bool(args.rotate),
+                open_page=not args.no_open,
+                auto_submit=not args.no_submit,
+                cdp_port=args.cdp_port,
+            )
+            if args.json:
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+            else:
+                print(f"Connector: {result['name']}")
+                print(f"URL: {result['redactedUrl']}")
+                print(f"Copy the full URL with: gemini-connect connector url {args.project} --copy")
+                automation = result.get("automation") or {}
+                if automation.get("attempted"):
+                    print(f"Automation: {automation.get('message')}")
+                print(result["message"])
+            return
+        if action == "url":
+            url = full_url(directory, args.project)
+            if args.copy:
+                copied = copy_to_clipboard(url)
+                payload = {"ok": True, "project": args.project, "copied": copied}
+                print(json.dumps(payload, indent=2, ensure_ascii=False) if args.json else (
+                    "Full URL copied to the clipboard." if copied else "Clipboard unavailable; use `connector url` without --copy."
+                ))
+            else:
+                from .connector_store import redact_token
+                from urllib.parse import urlsplit as _split
+
+                parts = _split(url)
+                redacted = f"{parts.scheme}://{parts.netloc}/mcp/{redact_token(parts.path.rsplit('/', 1)[-1])}"
+                print(json.dumps({"ok": True, "project": args.project, "url": redacted}, indent=2, ensure_ascii=False) if args.json else redacted)
+            return
+        if action == "verify":
+            result = verify_connector(directory, args.project, cdp_port=args.cdp_port)
+            if args.json:
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+            else:
+                print(f"Verified connector {result['name']} for project {result['project']}.")
+            return
+        if action == "retire-legacy":
+            result = retire_legacy(directory, confirm=bool(args.yes))
+            if args.json:
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+            else:
+                print(result["message"])
+            return
+        if action == "remove":
+            result = remove_connector(directory, args.project)
+            if args.json:
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+            else:
+                print(f"Removed connector for {args.project}.")
+                print(result["message"])
+            return
+    except ConnectorError as exc:
+        payload = {"ok": False, "reason": exc.reason, "error": exc.detail or exc.reason}
+        if getattr(args, "json", False):
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(f"gemini-connect connector: {exc.detail or exc.reason}", file=sys.stderr)
+        raise SystemExit(1) from exc
+
+
 def _run_setup(directory: Path, args) -> None:
     from .proxy_wizard import apply_wizard_config, format_setup_summary, run_interactive_setup
 
@@ -760,6 +862,39 @@ def main(argv=None):
             sub_parser.add_argument("--port", type=int, default=None, help="Override local daemon port")
         sub_parser.add_argument("--json", action="store_true", help="Output result as JSON")
 
+    connector_cmd = commands.add_parser(
+        "connector", help="Manage per-project Gemini Custom MCP App connectors"
+    )
+    connector_sub = connector_cmd.add_subparsers(dest="connector_action", required=True)
+    setup_connector = connector_sub.add_parser(
+        "setup", help="Create or reuse a project-scoped connector and try to register it in Gemini"
+    )
+    setup_connector.add_argument("project", help="Registered project name")
+    setup_connector.add_argument("--name", default=None, help="Connector display name in Gemini")
+    setup_connector.add_argument("--new-token", action="store_true", help="Always mint a dedicated project token")
+    setup_connector.add_argument("--rotate", action="store_true", help="Rotate the project token")
+    setup_connector.add_argument("--no-open", action="store_true", help="Do not open the Gemini settings page")
+    setup_connector.add_argument("--no-submit", action="store_true", help="Pre-fill only; never click Create/Save automatically")
+    setup_connector.add_argument("--cdp-port", type=int, default=9222, help="Chrome DevTools remote debugging port")
+    setup_connector.add_argument("--json", action="store_true", help="Output result as JSON")
+    connector_sub.add_parser("list", help="List project connectors").add_argument("--json", action="store_true")
+    connector_url = connector_sub.add_parser("url", help="Show or copy a project's MCP URL")
+    connector_url.add_argument("project")
+    connector_url.add_argument("--copy", action="store_true", help="Copy the full URL to the clipboard")
+    connector_url.add_argument("--json", action="store_true")
+    verify_connector = connector_sub.add_parser("verify", help="Check the connector appears in the Gemini @ menu")
+    verify_connector.add_argument("project")
+    verify_connector.add_argument("--cdp-port", type=int, default=9222)
+    verify_connector.add_argument("--json", action="store_true")
+    remove_connector = connector_sub.add_parser("remove", help="Forget a project connector and its token")
+    remove_connector.add_argument("project")
+    remove_connector.add_argument("--json", action="store_true")
+    retire_legacy = connector_sub.add_parser(
+        "retire-legacy", help="Revoke the legacy top-level secret URL (requires --yes)"
+    )
+    retire_legacy.add_argument("--yes", action="store_true", help="Confirm revocation of the legacy URL")
+    retire_legacy.add_argument("--json", action="store_true")
+
     setup_cmd = commands.add_parser(
         "setup",
         help="Interactive or non-interactive proxy setup wizard (Cloudflare Tunnel or self-hosted Nginx/Caddy)",
@@ -816,13 +951,15 @@ def main(argv=None):
     delegate.add_argument("--no-browser", action="store_true", help="Only enqueue; do not open or drive Gemini web")
     delegate.add_argument("--timeout", type=float, default=900.0, help="Overall wait timeout in seconds (default 900)")
     delegate.add_argument("--cdp-port", type=int, default=9222, help="Chrome DevTools remote debugging port")
-    delegate.add_argument("--app-name", default="Gemini Connect", help="Gemini Custom MCP App mention name")
+    delegate.add_argument("--app-name", default=None, help="Gemini Custom MCP App mention name (defaults to the project connector)")
     delegate.add_argument("--ui-mode", choices=("task", "chat", "none"), default="task", help="Required Gemini UI mode")
     delegate.add_argument("--acceptance", action="append", default=[], metavar="CMD",
                           help="Server-side acceptance command; repeat for multiple checks")
     delegate.add_argument("--acceptance-timeout", type=int, default=180, help="Per acceptance command timeout")
     delegate.add_argument("--max-acceptance-attempts", type=int, default=3, help="Acceptance retry limit")
     delegate.add_argument("--force", action="store_true", help="Cancel an active task for the same project")
+    delegate.add_argument("--fresh-tab", action="store_true", help="Always open a new Gemini tab instead of reusing the project tab")
+    delegate.add_argument("--new-chat", action="store_true", help="Keep the project tab but start a fresh Gemini chat")
     delegate.add_argument("--json", action="store_true", help="Output the task report as JSON")
 
     for name in ("serve", "tunnel", "app"):
@@ -888,6 +1025,8 @@ def main(argv=None):
             _run_autostart(directory, args, parser)
         elif args.command == "setup":
             _run_setup(directory, args)
+        elif args.command == "connector":
+            _run_connector(directory, args)
         elif args.command == "delegate":
             from .delegate_cli import run_delegate
 

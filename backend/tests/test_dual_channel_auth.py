@@ -11,15 +11,18 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
 from gemini_connect import config as gc_config
+from gemini_connect import connector_store
 from gemini_connect import native_host
 from gemini_connect.control_store import Store
+from gemini_connect.delegation import DelegationBus
 from gemini_connect.i18n import save_ui_lang_pref
+from gemini_connect.project_registry import Projects
 from gemini_connect.owner_auth import (
     LOCAL_CONNECTION_ID,
     REMOTE_SECRET_CONNECTION_ID,
@@ -1247,6 +1250,382 @@ class RuntimeVisibilityAndCliDefaultsTests(unittest.TestCase):
             stop_event.set()
             thread.join(timeout=6.0)
             self.assertFalse(thread.is_alive(), "Daemon thread did not shut down cleanly")
+
+
+class ProjectConnectorBindingTests(unittest.TestCase):
+    """每个本地项目一个 Custom MCP App：URL 即项目边界。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        self.state = self.root / "state"
+        self.state.mkdir()
+        save_ui_lang_pref(self.state, "en")
+        self.demo = self.root / "demo"
+        self.app_dir = self.root / "app"
+        for path in (self.demo, self.app_dir):
+            path.mkdir()
+        (self.demo / "demo.txt").write_text("demo\n", encoding="utf-8")
+        (self.app_dir / "app.txt").write_text("app\n", encoding="utf-8")
+        write_json(
+            self.state / "projects.json",
+            {
+                "default": "demo",
+                "projects": {
+                    "demo": {"root": str(self.demo), "instructions": [], "tasks": {}},
+                    "app": {"root": str(self.app_dir), "instructions": [], "tasks": {}},
+                },
+            },
+        )
+        self.origin = "https://remote.example.com"
+        self.legacy = ensure_secret_url_token(self.state)
+        self.demo_token = connector_store.ensure_project_token(self.state, "demo")
+        self.app_token = connector_store.ensure_project_token(self.state, "app")
+
+    def _native(self, op, **fields):
+        with patch("gemini_connect.native_host.health", return_value=(self.origin, {})):
+            return native_host.dispatch({"v": 1, "op": op, **fields}, directory=self.state)
+
+    def _call(self, client, token, name, arguments, call_id=1):
+        async def run():
+            return await client.post(
+                f"/mcp/{token}",
+                headers={**MCP_HEADERS, "host": "remote.example.com"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": call_id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                },
+            )
+
+        return asyncio.run(run())
+
+    def test_each_connector_token_routes_to_its_project_only(self):
+        app = build_app(self.state, 48126, self.origin, nonce="n1", plugins=[], auth_mode="secret-url")
+
+        async def exercise():
+            async with app.router.lifespan_context(app):
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url=self.origin) as client:
+                    headers = {**MCP_HEADERS, "host": "remote.example.com"}
+                    for token in (self.legacy, self.demo_token, self.app_token):
+                        r = await client.post(f"/mcp/{token}", headers=headers, json=INIT_BODY)
+                        self.assertEqual(r.status_code, 200, (token, r.text))
+                    self.assertEqual(
+                        (await client.post("/mcp/" + "x" * 43, headers=headers, json=INIT_BODY)).status_code,
+                        404,
+                    )
+                    self.assertEqual(
+                        (await client.post(f"/mcp/{self.demo_token}/", headers=headers, json=INIT_BODY)).status_code,
+                        200,
+                    )
+        asyncio.run(exercise())
+
+        # 给两个项目连接器放行 read/write，legacy 保持默认。
+        for project in ("demo", "app"):
+            cid = connector_store.project_connection_id(project)
+            saved = self._native(
+                "policy.save",
+                projectId=project,
+                revision=0,
+                policy=_policy(cid, read="allow", write="allow"),
+            )
+            self.assertTrue(saved["ok"], saved)
+
+        app2 = build_app(self.state, 48126, self.origin, nonce="n1", plugins=[], auth_mode="secret-url")
+
+        async def check_scope():
+            async with app2.router.lifespan_context(app2):
+                transport = httpx.ASGITransport(app=app2)
+                async with httpx.AsyncClient(transport=transport, base_url=self.origin) as client:
+                    # file_access_scope 只返回绑定项目。
+                    r = await client.post(
+                        f"/mcp/{self.app_token}",
+                        headers={**MCP_HEADERS, "host": "remote.example.com"},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {"name": "file_access_scope", "arguments": {}},
+                        },
+                    )
+                    payload = json.loads(r.json()["result"]["content"][0]["text"])
+                    self.assertEqual(payload["registered_projects"], ["app"])
+
+                    # 显式跨项目参数必须被拒绝。
+                    r_cross = await client.post(
+                        f"/mcp/{self.app_token}",
+                        headers={**MCP_HEADERS, "host": "remote.example.com"},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "read_lines",
+                                "arguments": {"project": "demo", "path": "demo.txt"},
+                            },
+                        },
+                    )
+                    result = r_cross.json()["result"]
+                    self.assertTrue(result["isError"], result)
+                    self.assertIn("different project", result["content"][0]["text"])
+
+                    # 绝对路径读取其他项目也必须被拒绝。
+                    r_abs = await client.post(
+                        f"/mcp/{self.app_token}",
+                        headers={**MCP_HEADERS, "host": "remote.example.com"},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "read_file",
+                                "arguments": {"path": str(self.demo / "demo.txt")},
+                            },
+                        },
+                    )
+                    result = r_abs.json()["result"]
+                    self.assertTrue(result["isError"], result)
+
+                    # 绑定连接器读取自己的相对路径可用。
+                    r_own = await client.post(
+                        f"/mcp/{self.app_token}",
+                        headers={**MCP_HEADERS, "host": "remote.example.com"},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 5,
+                            "method": "tools/call",
+                            "params": {"name": "read_file", "arguments": {"path": "app.txt"}},
+                        },
+                    )
+                    own = r_own.json()["result"]
+                    self.assertFalse(own["isError"], own)
+        asyncio.run(check_scope())
+
+    def test_project_policy_guard_and_rotation_keep_policy(self):
+        app_cid = connector_store.project_connection_id("app")
+        # build_app 负责建库与注册 catalog；native host 读取同一 control.sqlite3。
+        app = build_app(self.state, 48127, self.origin, nonce="n2", plugins=[], auth_mode="secret-url")
+        # 项目 cid 不能给其他项目写策略。
+        rejected = self._native(
+            "policy.save",
+            projectId="demo",
+            revision=0,
+            policy=_policy(app_cid, read="allow"),
+        )
+        self.assertFalse(rejected["ok"], rejected)
+        self.assertEqual(rejected["error"]["code"], "project_bound")
+
+        saved = self._native(
+            "policy.save",
+            projectId="app",
+            revision=0,
+            policy=_policy(app_cid, read="allow", write="allow"),
+        )
+        self.assertTrue(saved["ok"], saved)
+
+        # 轮换项目 token 后旧 URL 失效，策略保留。
+        old = self.app_token
+        new = connector_store.ensure_project_token(self.state, "app", rotate=True)
+        self.assertNotEqual(old, new)
+        app = build_app(self.state, 48128, self.origin, nonce="n3", plugins=[], auth_mode="secret-url")
+
+        async def exercise():
+            async with app.router.lifespan_context(app):
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url=self.origin) as client:
+                    headers = {**MCP_HEADERS, "host": "remote.example.com"}
+                    self.assertEqual((await client.post(f"/mcp/{old}", headers=headers, json=INIT_BODY)).status_code, 404)
+                    self.assertEqual((await client.post(f"/mcp/{new}", headers=headers, json=INIT_BODY)).status_code, 200)
+        asyncio.run(exercise())
+        store = Store(self.state / "control.sqlite3")
+        with store.tx() as db:
+            revision, policy = store.policy(db, app_cid, "app")
+        self.assertGreaterEqual(revision, 1)
+        self.assertEqual(policy["read"], "allow")
+
+    def test_token_removal_takes_effect_without_daemon_restart(self):
+        app = build_app(self.state, 48129, self.origin, nonce="n4", plugins=[], auth_mode="secret-url")
+
+        async def exercise():
+            async with app.router.lifespan_context(app):
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url=self.origin) as client:
+                    headers = {**MCP_HEADERS, "host": "remote.example.com"}
+                    self.assertEqual(
+                        (await client.post(f"/mcp/{self.app_token}", headers=headers, json=INIT_BODY)).status_code,
+                        200,
+                    )
+                    connector_store.remove_project_binding(self.state, "app")
+                    self.assertEqual(
+                        (await client.post(f"/mcp/{self.app_token}", headers=headers, json=INIT_BODY)).status_code,
+                        404,
+                    )
+        asyncio.run(exercise())
+
+    def test_legacy_token_binding_restricts_to_project(self):
+        connector_store.bind_legacy_token(self.state, "demo")
+        # legacy 策略复制到 remote-secret:demo 之外，原 URL 也必须只能访问 demo。
+        app = build_app(self.state, 48128, self.origin, nonce="n3", plugins=[], auth_mode="secret-url")
+        demo_cid = connector_store.project_connection_id("demo")
+        saved = self._native(
+            "policy.save",
+            projectId="demo",
+            revision=0,
+            policy=_policy(demo_cid, read="allow"),
+        )
+        self.assertTrue(saved["ok"], saved)
+
+        async def exercise():
+            async with app.router.lifespan_context(app):
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url=self.origin) as client:
+                    r = await client.post(
+                        f"/mcp/{self.legacy}",
+                        headers={**MCP_HEADERS, "host": "remote.example.com"},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 6,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "read_lines",
+                                "arguments": {"project": "app", "path": "app.txt"},
+                            },
+                        },
+                    )
+                    result = r.json()["result"]
+                    self.assertTrue(result["isError"], result)
+                    self.assertIn("different project", result["content"][0]["text"])
+        asyncio.run(exercise())
+
+
+class BoundDelegationTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.projects = {}
+        for name in ("demo", "app"):
+            path = self.root / name
+            path.mkdir()
+            self.projects[name] = {"root": str(path), "instructions": [], "tasks": {}}
+        write_json(self.state / "projects.json", {"default": "demo", "projects": self.projects})
+        self.store = Store(self.state / "control.sqlite3", note_instance="bound")
+        self.registry = Projects(self.state / "projects.json", Path("/"), self.state)
+        self.bus = DelegationBus(self.store, self.state, self.registry)
+        self.mcp = MagicMock()
+
+    def _tools(self):
+        from gemini_connect.delegation import add_delegation_tools
+
+        registry = {}
+        self.mcp.tool.return_value = lambda fn: registry.__setitem__(fn.__name__, fn) or fn
+        add_delegation_tools(self.mcp, self.bus, self.registry)
+        return registry
+
+    def test_bound_connector_cannot_claim_other_project(self):
+        from gemini_connect.permission_scope import bound_project
+
+        tools = self._tools()
+        task = self.bus.enqueue("app", "do app work")
+        token = bound_project.set("demo")
+        try:
+            with self.assertRaises(Exception) as ctx:
+                tools["get_pending_task"](task_id=task["task_id"], project="app")
+            self.assertIn("different project", str(ctx.exception))
+            # 省略 project 时只领取绑定项目：app 任务不可见。
+            none = tools["get_pending_task"](task_id=None, project=None)
+            self.assertFalse(none["has_task"])
+        finally:
+            bound_project.reset(token)
+
+    def test_bound_connector_claims_only_its_project_queue(self):
+        from gemini_connect.permission_scope import bound_project
+
+        tools = self._tools()
+        app_task = self.bus.enqueue("app", "app work")
+        demo_task = self.bus.enqueue("demo", "demo work")
+        token = bound_project.set("demo")
+        try:
+            claimed = tools["get_pending_task"](task_id=None, project=None)
+            self.assertTrue(claimed["has_task"])
+            self.assertEqual(claimed["task_id"], demo_task["task_id"])
+            self.assertEqual(claimed["project"], "demo")
+            with self.assertRaises(Exception):
+                tools["report_task_done"](
+                    task_id=app_task["task_id"],
+                    project="app",
+                    lease_token="x",
+                    status="completed",
+                    summary="cross",
+                )
+        finally:
+            bound_project.reset(token)
+
+    def test_lease_is_not_shared_with_another_session(self):
+        task = self.bus.enqueue("demo", "demo work")
+        first = self.bus.claim(task_id=task["task_id"], project="demo", claimed_by="remote-secret:demo")
+        self.assertTrue(first["has_task"])
+        with self.assertRaises(Exception) as ctx:
+            self.bus.claim(
+                task_id=task["task_id"], project="demo", claimed_by="remote-secret:other",
+                bound_cid="remote-secret:other",
+            )
+        self.assertIn("already claimed", str(ctx.exception))
+        # 原持有者重复领取仍可用。
+        again = self.bus.claim(
+            task_id=task["task_id"], project="demo", claimed_by="remote-secret:demo",
+            bound_cid="remote-secret:demo",
+        )
+        self.assertEqual(again["lease_token"], first["lease_token"])
+
+
+class BoundPluginTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.projects = {}
+        for name in ("demo", "app"):
+            path = self.root / name
+            path.mkdir()
+            self.projects[name] = {"root": str(path), "instructions": [], "tasks": {}}
+        write_json(self.state / "projects.json", {"default": "demo", "projects": self.projects})
+        self.store = Store(self.state / "control.sqlite3", note_instance="bound-plugin")
+        self.registry = Projects(self.state / "projects.json", Path("/"), self.state)
+
+    def test_plugin_tools_cannot_cross_bound_project(self):
+        from types import SimpleNamespace
+
+        from gemini_connect.permission_scope import Scope, Resolver, bound_project
+
+        plugin = SimpleNamespace(
+            resolve=lambda resolver, cid, action, args: Scope(
+                "app", ("command",), [str(self.root / "app")], "run_command · cross"
+            )
+        )
+        resolver = Resolver(self.registry, self.store, {"run_command": plugin})
+        token = bound_project.set("demo")
+        try:
+            with self.assertRaises(PermissionError):
+                resolver.resolve("remote-secret:demo", "run_command", {"command": "pwd", "project": "app"})
+        finally:
+            bound_project.reset(token)
+        # 未绑定连接不受影响。
+        scope = resolver.resolve("remote-secret", "run_command", {"command": "pwd", "project": "app"})
+        self.assertEqual(scope.project, "app")
+
+    def test_notes_are_scoped_by_connection_id(self):
+        self.store.enqueue_note("only for app", cid="remote-secret:app")
+        self.assertEqual(self.store.claim_pending_notes("remote-secret:demo", "read_file"), [])
+        notes = self.store.claim_pending_notes("remote-secret:app", "read_file")
+        self.assertEqual([n["text"] for n in notes], ["only for app"])
 
 
 if __name__ == "__main__":

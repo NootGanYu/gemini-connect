@@ -970,6 +970,48 @@ export function renderConnectPanel(container, state, handlers) {
 
   stack.append(remoteCard);
 
+  // 项目级 Custom MCP App 连接器（每项目一个，脱敏展示；完整 URL 走显式复制）
+  const connectors = Array.isArray(dash?.connectors) ? dash.connectors : [];
+  if (connectors.length > 0) {
+    const connectorsCard = el("section", { class: "channel-card", "data-card": "project-connectors" }, [
+      el("div", { class: "channel-head" }, [
+        el("div", {}, [
+          el("h3", { class: "channel-title", text: t("connect.projectConnectorsTitle") }),
+          el("p", { class: "channel-desc", text: t("connect.projectConnectorsDesc") }),
+        ]),
+      ]),
+    ]);
+    for (const connector of connectors) {
+      const verified = connector.lastVerify === "ok";
+      const copyBtn = el("button", {
+        type: "button",
+        class: "btn btn-tonal",
+        "data-action": "copy-connector-url",
+        "data-project": connector.project,
+        text: t("connect.copy"),
+      });
+      copyBtn.addEventListener("click", () => handlers.onCopyConnectorUrl?.(connector.project));
+      connectorsCard.append(
+        el("div", { class: "control-block", "data-connector": connector.project }, [
+          el("div", { class: "channel-title-row" }, [
+            el("span", { class: "control-label", text: connector.name || connector.project }),
+            el("span", {
+              class: "tag",
+              "data-tone": verified ? "allow" : "neutral",
+              text: verified ? t("connect.connectorVerified") : t("connect.connectorUnverified"),
+            }),
+          ]),
+          el("div", { class: "endpoint-row" }, [
+            el("code", { class: "endpoint-code", text: connector.urlRedacted || "" }),
+            copyBtn,
+          ]),
+          el("p", { class: "control-hint", text: connector.project }),
+        ])
+      );
+    }
+    stack.append(connectorsCard);
+  }
+
   // 4. OAuth 2.1 配对审批区（默认隐藏，仅 remoteEnabled && authMode === "oauth" 时显现）
   if (remoteEnabled && authMode === "oauth") {
     const pendingLinks = Number(info?.pendingLinks ?? 0);

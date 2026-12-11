@@ -74,6 +74,9 @@ class FileCards:
                 )
                 db.execute("DROP TABLE file_card_refs")
                 db.execute("ALTER TABLE file_card_refs_v2 RENAME TO file_card_refs")
+            cols = {row["name"] for row in db.execute("PRAGMA table_info(file_card_refs)").fetchall()}
+            if "project" not in cols:
+                db.execute("ALTER TABLE file_card_refs ADD COLUMN project TEXT NOT NULL DEFAULT ''")
 
     def web_file_cards_mode(self) -> str:
         if self._mode_provider is None:
@@ -107,7 +110,7 @@ class FileCards:
             return True
         return self.heartbeat_active()
 
-    def publish(self, name, result, *, channel: str = "remote"):
+    def publish(self, name, result, *, channel: str = "remote", project: str = ""):
         if not self.should_publish(channel=channel):
             return
         if not isinstance(result, dict):
@@ -135,8 +138,8 @@ class FileCards:
         try:
             with self.store.tx() as db:
                 db.executemany(
-                    "INSERT INTO file_card_refs(ref,instance,path) VALUES (?,?,?)",
-                    [(card["fileRef"], self.instance, card["path"]) for card in cards],
+                    "INSERT INTO file_card_refs(ref,instance,path,project) VALUES (?,?,?,?)",
+                    [(card["fileRef"], self.instance, card["path"], project or "") for card in cards],
                 )
                 db.execute("""
                     DELETE FROM file_card_refs WHERE rowid IN (

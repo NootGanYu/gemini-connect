@@ -1905,10 +1905,15 @@ function makeDoc(...cards) {
       "检查当前目录"
     );
     let savedName = "";
+    const projectSaves = [];
     const transport = {
       mode: "extension",
       defaultConnectorName: "Gemini Connect",
       getConnectorName: async () => savedName,
+      getConnectorMap: async () => ({}),
+      setConnectorForProject: async (projectId, value) => {
+        projectSaves.push([projectId, value]);
+      },
       setConnectorName: async (v) => {
         savedName = v;
       },
@@ -1917,6 +1922,10 @@ function makeDoc(...cards) {
         enforcement: "active",
         capabilities: { workspaceAdd: true },
         projects: [{ id: "demo-app", path: "/workspace/demo-app", tasks: [], isDefault: true }],
+        connectors: [
+          { project: "demo-app", name: "Workstation Alpha" },
+          { project: "site", name: "Workstation Beta" },
+        ],
         connections: [{ id: "conn-1", label: "Gemini · demo" }],
         policies: [{ projectId: "demo-app", connectionId: "conn-1", revision: 1, policy: { read: "allow", write: "ask", delete: "ask", push: "deny", power: "deny", command: "ask", commandAllowPrefixes: [], tasks: {}, plugins: {} } }],
         plugins: [],
@@ -1939,11 +1948,99 @@ function makeDoc(...cards) {
     assert.ok(picker, "应弹出自定义连接选择卡");
     const betaBtn = picker.querySelector('[data-connector-choice="Workstation Beta"]');
     assert.ok(betaBtn);
+    assert.ok(betaBtn.textContent.includes("· site"), "候选卡应标注候选连接所属项目");
     scene.closeMenu();
     betaBtn.click();
     await new Promise((r) => setTimeout(r, 240));
     assert.equal(savedName, "Workstation Beta", "点选候选后应持久化保存连接名");
+    assert.deepEqual(projectSaves.at(-1), ["demo-app", "Workstation Beta"], "连接名应写入当前项目的连接器映射");
     assert.equal(scene.editor.value, "\ufeffWorkstation Beta\ufeff 检查当前目录", "点选后应立即在头部完成芯片挂载并保留原文字");
+    ov.destroy();
+  }
+
+  // 8D2. 项目级连接器映射：当前项目有专属连接名时直接精确命中，无需候选选择
+  {
+    const scene = makeGeminiMentionScene(
+      ["Workstation Alpha", "Workstation Beta", "查看所有关联应用"],
+      "任务"
+    );
+    const connectorMap = { "demo-app": "Workstation Alpha" };
+    const transport = {
+      mode: "extension",
+      defaultConnectorName: "Gemini Connect",
+      getConnectorName: async () => "",
+      getConnectorMap: async () => ({ ...connectorMap }),
+      setConnectorForProject: async (projectId, value) => {
+        connectorMap[projectId] = value;
+      },
+      setConnectorName: async () => {},
+      getDashboard: async () => ({
+        service: { state: "ready", version: "0.1.1", port: 47645 },
+        enforcement: "active",
+        capabilities: { workspaceAdd: true },
+        projects: [
+          { id: "demo-app", path: "/workspace/demo-app", tasks: [], isDefault: true },
+          { id: "site", path: "/workspace/site", tasks: [], isDefault: false },
+        ],
+        connectors: [
+          { project: "demo-app", name: "Workstation Alpha" },
+          { project: "site", name: "Workstation Beta" },
+        ],
+        connections: [{ id: "conn-1", label: "Gemini · demo" }],
+        policies: [],
+        plugins: [],
+        pendingCount: 0,
+        activeCalls: [],
+        lastToolCall: null,
+      }),
+      listApprovals: async () => ({ items: [] }),
+      listActivity: async () => ({ items: [], nextCursor: null }),
+    };
+    const ov = mountGeminiConnectOverlay({ transport, shadowMode: "open" });
+    await new Promise((r) => setTimeout(r, 30));
+    const res = await ov.activateConnector();
+    assert.equal(res.status, "activated");
+    assert.deepEqual(scene.picked, ["Workstation Alpha"], "应使用当前项目映射的连接器而不是默认名");
+    assert.equal(scene.editor.value, "\ufeffWorkstation Alpha\ufeff 任务");
+    ov.destroy();
+  }
+
+  // 8D3. 旧单连接器用户：没有项目映射时刷新不能清空已保存的全局连接器名
+  {
+    const scene = makeGeminiMentionScene(["My Workstation MCP", "查看所有关联应用"], "任务");
+    let savedName = "My Workstation MCP";
+    const transport = {
+      mode: "extension",
+      defaultConnectorName: "Gemini Connect",
+      getConnectorName: async () => savedName,
+      setConnectorName: async (v) => {
+        savedName = v;
+      },
+      getConnectorMap: async () => ({}),
+      setConnectorForProject: async () => {},
+      getDashboard: async () => ({
+        service: { state: "ready", version: "0.1.1", port: 47645 },
+        enforcement: "active",
+        capabilities: { workspaceAdd: true },
+        projects: [{ id: "demo-app", path: "/workspace/demo-app", tasks: [], isDefault: true }],
+        connections: [{ id: "conn-1", label: "Gemini · demo" }],
+        policies: [],
+        plugins: [],
+        pendingCount: 0,
+        activeCalls: [],
+        lastToolCall: null,
+      }),
+      listApprovals: async () => ({ items: [] }),
+      listActivity: async () => ({ items: [], nextCursor: null }),
+    };
+    const ov = mountGeminiConnectOverlay({ transport, shadowMode: "open" });
+    await new Promise((r) => setTimeout(r, 30));
+    await ov.refresh(false);
+    await new Promise((r) => setTimeout(r, 30));
+    const res = await ov.activateConnector();
+    assert.equal(res.status, "activated");
+    assert.deepEqual(scene.picked, ["My Workstation MCP"], "刷新后仍应使用旧的全局连接器名");
+    assert.equal(scene.editor.value, "\ufeffMy Workstation MCP\ufeff 任务");
     ov.destroy();
   }
 
@@ -4163,6 +4260,45 @@ function makeDoc(...cards) {
     await new Promise((r) => setTimeout(r, 20));
     assert.ok(mock.state.dashboard.ownerNotes.some((n) => n.text === "请优先修改单元测试"));
 
+    ctrl.destroy();
+  }
+
+  // 19B2. 项目连接器卡片：脱敏展示 + 显式复制完整 URL
+  {
+    const doc = makeConsoleDoc();
+    const mock = new MockWorkbenchBackend("pending", {
+      latencyMs: 0,
+      connectors: [
+        {
+          project: "demo-app",
+          name: "Gemini Connect · demo-app",
+          urlRedacted: "https://gc.example.com/mcp/****abcd",
+          url: "https://gc.example.com/mcp/full-secret-token",
+          lastVerify: "ok",
+        },
+      ],
+    });
+    const copied = [];
+    const ctrl = createConsoleController({
+      doc,
+      backend: mock,
+      isDesktop: true,
+      isLive: true,
+      clipboardWrite: async (text) => {
+        copied.push(text);
+      },
+      enableTimers: false,
+    });
+    await ctrl.refreshAll(true);
+    const panel = doc.getElementById("panel-connect");
+    const card = panel.querySelector('[data-card="project-connectors"]');
+    assert.ok(card, "配置了项目连接器时应渲染连接器卡片");
+    assert.ok(card.textContent.includes("Gemini Connect · demo-app"));
+    assert.ok(card.textContent.includes("****abcd"), "卡片必须只展示脱敏 URL");
+    assert.equal(card.textContent.includes("full-secret-token"), false, "卡片不得泄露完整 token");
+    card.querySelector('[data-action="copy-connector-url"]').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(copied, ["https://gc.example.com/mcp/full-secret-token"], "复制按钮应通过显式 op 取完整 URL");
     ctrl.destroy();
   }
 

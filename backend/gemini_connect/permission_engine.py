@@ -17,8 +17,9 @@ from .config import load_config
 from .control_store import Problem, Store
 from .files import before_publish, path_bindings
 from .i18n import t
+from .connector_store import project_for_connection_id
 from .owner_auth import LOCAL_CONNECTION_ID, LOCAL_MCP_PATH
-from .permission_scope import Resolver, Scope, file_stamp, preview
+from .permission_scope import Resolver, Scope, bound_project, file_stamp, preview
 
 active_call = contextvars.ContextVar("bridge_authorized_call")
 logger = logging.getLogger(__name__)
@@ -535,6 +536,8 @@ class Permissions:
         if name == "file_access_scope":
             if self._is_delegated_local_cli(cid):
                 raw["registered_projects"] = list(self.projects.config["projects"])
+            elif bound := bound_project.get():
+                raw["registered_projects"] = [bound]
             else:
                 with self.store.tx() as db:
                     raw["registered_projects"] = [
@@ -548,7 +551,7 @@ class Permissions:
             plugin_tool.on_result(self, cid, name, scope, raw)
         if file_cards := getattr(self, "file_cards", None):
             channel = "local" if (cid == LOCAL_CONNECTION_ID or request_channel.get() == "local") else "remote"
-            file_cards.publish(name, raw, channel=channel)
+            file_cards.publish(name, raw, channel=channel, project=scope.project)
         converted = tool.fn_metadata.convert_result(raw)
         if isinstance(converted, types.CallToolResult):
             result = converted
@@ -608,6 +611,16 @@ class Permissions:
 
     async def _snapshot_run_approved(self, row):
         aid, cid, name = row["id"], row["cid"], row["action"]
+        # 后台审批 worker 没有请求级 ContextVar：按 cid 还原项目绑定，避免越界执行。
+        bound = project_for_connection_id(cid)
+        token = bound_project.set(bound) if bound else None
+        try:
+            return await self._run_approved_locked(row, aid, cid, name)
+        finally:
+            if token is not None:
+                bound_project.reset(token)
+
+    async def _run_approved_locked(self, row, aid, cid, name):
         try:
             self.identity(cid)
             args = json.loads(row["args"])

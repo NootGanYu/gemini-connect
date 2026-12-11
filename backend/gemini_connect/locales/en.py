@@ -91,6 +91,7 @@ MESSAGES = {
     "approval.scope.git_unsupported": "These Git arguments have no project-scoped permission.",
     "approval.scope.must_be_registered": "Target must belong to one registered project.",
     "approval.scope.no_grant": "No project-scoped grant is defined for this tool.",
+    "approval.scope.project_bound": "This connector is bound to a different project.",
     "approval.scope.same_project": "All targets must belong to the same project.",
     "approval.scope.unknown_handle": "Unknown handle for this connection.",
     "approval.scope.unknown_project": "Unknown or unavailable project.",

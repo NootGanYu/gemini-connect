@@ -91,6 +91,7 @@ MESSAGES = {
     "approval.scope.git_unsupported": "这些 Git 参数没有对应的项目权限。",
     "approval.scope.must_be_registered": "目标必须属于一个已登记的项目。",
     "approval.scope.no_grant": "此工具没有对应的项目权限。",
+    "approval.scope.project_bound": "此连接器已绑定到其他项目。",
     "approval.scope.same_project": "所有目标必须属于同一项目。",
     "approval.scope.unknown_handle": "未找到属于当前连接的操作句柄。",
     "approval.scope.unknown_project": "未知或不可用的项目。",

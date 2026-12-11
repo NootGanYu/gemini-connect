@@ -130,21 +130,25 @@ def run_delegate(directory: Path, args) -> int:
         return _error(EXIT_LOCAL_ERROR, "local_error", str(exc), as_json)
 
     if args.no_wait or args.no_browser:
+        from .connector_store import connector_name
+
+        queued_name = args.app_name or connector_name(directory, project)
         payload = {
             "ok": True,
             "task_id": task["task_id"],
             "status": task["status"],
             "project": task["project"],
             "checkout": str(checkout),
+            "connector": queued_name,
             "next": (
                 "Open a Gemini web Task chat, mention @"
-                + args.app_name
+                + queued_name
                 + ", and send: "
                 + _trigger_prompt(task["task_id"], task["project"])
             )
             if args.no_browser
             else "Task queued. Open a Gemini web Task chat and mention @"
-            + args.app_name
+            + queued_name
             + " to let it claim the task.",
         }
         _print(payload, as_json)
@@ -163,11 +167,39 @@ def run_delegate(directory: Path, args) -> int:
     page = None
     client = None
     try:
+        from .connector_store import connector_name
         from .delegate_browser import CdpClient
+        from .delegate_sessions import GEMINI_HOME, SessionStore, make_record, plan_session
 
+        app_name = args.app_name or connector_name(directory, project)
         client = CdpClient(args.cdp_port, timeout=10.0)
-        page = GeminiPage(client, app_name=args.app_name, ui_mode=args.ui_mode)
-        page.open_new_chat()
+        page = GeminiPage(client, app_name=app_name, ui_mode=args.ui_mode)
+        sessions = SessionStore(directory)
+        record = None if getattr(args, "fresh_tab", False) else sessions.get(project)
+        targets = client.list_targets() if record is not None else []
+        plan = plan_session(
+            record,
+            targets,
+            fresh_tab=bool(getattr(args, "fresh_tab", False)),
+        )
+        page.open_or_resume(plan.target, navigate=plan.action == "navigate")
+        if getattr(args, "new_chat", False) and plan.action != "create":
+            # 保留标签但开新会话：回到 /app 首页，避免上下文继续累积。
+            client.navigate(GEMINI_HOME)
+            time.sleep(1.5)
+            page.wait_ready()
+        # 先落盘标签指针：即使后续发送失败/需要人工，下一次仍复用同一标签。
+        if page.target_id and page.ws_url:
+            sessions.put(
+                project,
+                make_record(
+                    target_id=page.target_id,
+                    ws_url=page.ws_url,
+                    cdp_port=args.cdp_port,
+                    connector_name=app_name,
+                    chat_url=page.chat_url(),
+                ),
+            )
         page.send_prompt(_trigger_prompt(task["task_id"], task["project"]), mention_app=True)
         chat_url = page.chat_url()
 
@@ -198,6 +230,8 @@ def run_delegate(directory: Path, args) -> int:
                 task = bus.cancel(task["task_id"], status="needs_human", reason=block)
 
         chat_url = page.chat_url() or chat_url
+        if page.target_id and page.ws_url:
+            sessions.touch(project, chat_url=chat_url, connector_name=app_name)
         code = _STATUS_EXIT.get(task.get("status"), EXIT_FAILED)
         payload = _result_payload(
             task,

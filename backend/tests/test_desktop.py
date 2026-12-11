@@ -960,9 +960,30 @@ class DesktopUiTests(unittest.TestCase):
                     1,
                 )
             catalog = Projects(registry_path, state, state)
+            # 连接器/标签/legacy 绑定都应随 UI 删除工作区一起清理。
+            from gemini_connect import connector_store as cs
+            from gemini_connect.config import ensure_secret_url_token, read_secret_url_token
+            from gemini_connect.delegate_sessions import SessionStore, make_record
+
+            ensure_secret_url_token(state)
+            cs.bind_legacy_token(state, "ws-two")
+            cs.write_connector(state, "ws-two", {"name": "WS Two"})
+            SessionStore(state).put(
+                "ws-two",
+                make_record(
+                    target_id="T1",
+                    ws_url="ws://127.0.0.1:9222/devtools/page/T1",
+                    cdp_port=9222,
+                    connector_name="WS Two",
+                ),
+            )
             admin = WorkspaceAdmin(catalog, store, origin, registry_path, write_json)
             live_result = admin.remove("ws-two")
             self.assertEqual(live_result, {"removedId": "ws-two", "defaultProjectId": None, "projectsCount": 0})
+            self.assertIsNone(cs.read_connector(state, "ws-two"))
+            self.assertIsNone(SessionStore(state).get("ws-two"))
+            self.assertIsNone(cs.legacy_token_binding(state))
+            self.assertIsNone(read_secret_url_token(state))
             self.assertEqual(catalog.config["projects"], {})
             self.assertEqual(store.catalog(origin)["projects"], {})
             with store.tx() as db:

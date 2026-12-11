@@ -248,6 +248,29 @@ gemini-connect delegate \
 - 退出码：`0` completed、`2` failed、`3` needs_input、`4` needs_human、`5` timed_out、`10` service unavailable、`12` CDP unavailable、`15` rate_limited。
 - 任务总线保存在 `control.sqlite3`；CDP 仅回环，不经 daemon 暴露。此通道使用 Gemini 网页额度，不使用 Antigravity。
 
+### 每项目一个连接器与常驻标签（多目录并行）
+
+默认情况下所有网页标签共享同一个 secret URL 与连接身份，工具落在哪个目录取决于模型传入的 `project`。
+若要让「一个 Gemini 标签 = 一个本地目录」成为硬约束，可为每个项目配置独立的 Custom MCP App：
+
+```bash
+gemini-connect connector setup my-project      # 生成项目专属 URL/名称，并尝试打开 Gemini 设置页预填
+# 重启守护服务，使新 URL 生效
+gemini-connect connector verify my-project     # 在 Gemini @ 菜单中精确校验连接器名称
+gemini-connect connector list                  # 脱敏列出项目、连接器名、验证状态
+gemini-connect connector url my-project        # 默认脱敏；加 --copy 复制完整 URL
+gemini-connect connector remove my-project     # 删除本地绑定与标签指针
+gemini-connect connector retire-legacy --yes   # 显式吊销旧 legacy URL（所有客户端都会失效）
+```
+
+- 默认项目会原地复用现有的 legacy token（不换 URL）；其他项目自动生成独立 token。
+- 后端把「token → 项目」绑定写入请求上下文：显式 `project` 冲突、绝对路径越界、跨项目 Git/任务领取都会被拒绝；审批、策略、notes 按项目连接隔离。
+- `connector setup` 会尝试通过 CDP 打开 Gemini 的关联应用入口、预填名称/URL，并尝试点击创建/保存；遇到登录、验证码、OAuth、条款/授权页或未知表单时停在提交前，改由人工完成。使用 `--no-submit` 可只预填、不自动点击。
+- 删除绑定 legacy token 的项目/连接器会立即吊销旧 legacy URL（无需重启），不会把它留成无绑定的全局 URL。
+- `delegate` 默认复用该项目上次的 Gemini 标签（保存在 `<state>/delegate_sessions.json`，0600），任务结束后不关闭标签，方便人工复审与延续上下文；`--fresh-tab` 强制新标签，`--new-chat` 保留标签但新开会话。
+- 连接器名称与验证状态保存在 `<state>/connectors.json`（0600，不含 token）；token 仍在 `<state>/secret_url.json`（0600）。这些文件不要提交到项目仓库。
+- 若 `connector verify` 报 `origin_changed`，说明公网域名变化（常见于 Quick Tunnel）；改用 Named Tunnel 或自建反代后更新连接器 URL。
+
 ---
 
 ## 远程认证与分层安全说明
@@ -383,6 +406,8 @@ gemini-connect autostart uninstall   # 删除 Run 键
 | `gemini-connect cli install\|status\|uninstall [--rotate-token] [--settings-path 文件] [--json]` | 管理本机 Gemini CLI 一键 MCP 接入 |
 | `gemini-connect setup [--mode none\|cloudflare_quick\|cloudflare_named\|self_hosted] [--template nginx\|caddy] [--probe\|--no-probe] [--json]` | 交互式或参数化代理配置向导 |
 | `gemini-connect autostart install\|status\|uninstall [--port 端口] [--label 标签] [--json]` | 管理 macOS `launchd` / Windows Run 键开机自启 |
+| `gemini-connect connector setup\|list\|url\|verify\|remove\|retire-legacy <项目> [--name 名称] [--new-token] [--rotate] [--no-open] [--no-submit] [--yes] [--json]` | 管理每项目独立的 Gemini Custom MCP App 连接器 |
+| `gemini-connect delegate ... [--fresh-tab] [--new-chat]` | 委派任务；默认复用项目常驻标签，可强制新标签/新会话 |
 | `gemini-connect approve <配对码>` | 批准 OAuth 2.1 本地配对请求（`oauth` 模式） |
 | `gemini-connect install-host [--chrome-id 扩展ID]` | 注册用户级浏览器 Native Messaging Host |
 

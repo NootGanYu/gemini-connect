@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .i18n import t
 from .project_edit import Edit, PatchFile, batch_paths, batch_write_data, make_edit, plan_patches, read_text, unified
-from .project_registry import git
+from .project_registry import bound_project, git
 
 BATCH_EDIT_TOOLS = {"patch_project_files", "write_project_files"}
 PROJECT_TOOLS = {
@@ -418,9 +418,27 @@ class Resolver:
             raise PermissionError(t("approval.scope.unknown_handle", directory=self.store.directory))
         return row
 
+    def _file_path_for(self, value, bound, checkouts):
+        """Resolve a file path, honouring a project-bound connector.
+
+        Relative paths resolve inside the bound project instead of the global
+        default; absolute paths must belong to the bound project.
+        """
+        path = Path(value).expanduser()
+        if bound and path.is_absolute():
+            resolved = self.projects.guard(str(path))
+            if self.owner(resolved, self.project_roots(checkouts)) != bound:
+                raise PermissionError(t("approval.scope.project_bound", directory=self.store.directory))
+            return resolved
+        return self.projects.file_path(value)
+
     def resolve(self, cid, action, a):
+        bound = bound_project.get()
         if action in self.plugin_tools:
-            return self.plugin_tools[action].resolve(self, cid, action, a)
+            scope = self.plugin_tools[action].resolve(self, cid, action, a)
+            if bound and scope.project != bound:
+                raise PermissionError(t("approval.scope.project_bound", directory=self.store.directory))
+            return scope
         # This cache belongs to one resolution. The execution recheck calls resolve again.
         checkouts = cache(self.projects.checkouts)
         project_roots = None
@@ -428,6 +446,12 @@ class Resolver:
         rights = ("read",)
         detail = ""
         impact_args = {}
+        if bound and action in PROJECT_TOOLS | DELEGATION_TOOLS | POWER:
+            explicit = a.get("project")
+            if explicit and explicit != bound:
+                raise PermissionError(t("approval.scope.project_bound", directory=self.store.directory))
+            # Fill the binding so we never fall back to the global default project.
+            a = {**a, "project": bound}
         if action in PROJECT_TOOLS:
             if a.get("project") and a["project"] not in self.projects.config["projects"]:
                 raise PermissionError(t("approval.scope.unknown_project", directory=self.store.directory))
@@ -462,14 +486,16 @@ class Resolver:
                 if action == "create_download_urls"
                 else ([a["source"], a["destination"]] if action == "move_file" else [a["path"]])
             )
-            paths = [self.projects.file_path(v) for v in values]
+            paths = [self._file_path_for(v, bound, checkouts) for v in values]
+            if bound:
+                project = bound
             rights = ("write", "delete") if action == "move_file" else (FILES[action],)
             if action == "create_upload_url":
                 impact_args = {"overwrite": a.get("overwrite", False)}
             elif action == "write_file":
                 impact_args = {"count": len(a["content"]), "encoding": a["encoding"], "overwrite": a["overwrite"]}
         elif action in ("git_read", "git_exec"):
-            checkout = self.projects.file_path(a["repo_path"])
+            checkout = self._file_path_for(a["repo_path"], bound, checkouts)
             project_roots = self.project_roots(checkouts)
             project = self.owner(checkout, project_roots)
             self.projects.select(project, str(checkout), checkouts=checkouts)
@@ -497,6 +523,8 @@ class Resolver:
             impact_args = {"task": detail}
         else:
             raise PermissionError(t("approval.scope.no_grant", directory=self.store.directory))
+        if bound and project != bound:
+            raise PermissionError(t("approval.scope.project_bound", directory=self.store.directory))
         if project_roots is None:
             project_roots = self.project_roots(checkouts)
         if action in _LEGACY_IMPACT_DETAILS:

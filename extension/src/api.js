@@ -123,6 +123,8 @@ async function request(op, fields = {}) {
 
 export const getDashboard = () => request("dashboard.get");
 
+export const getConnectorUrl = (projectId) => request("connector.url", { projectId });
+
 export const saveProjectPolicy = (projectId, policy, revision) =>
   request("policy.save", { projectId, policy, revision });
 

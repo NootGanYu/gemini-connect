@@ -241,6 +241,7 @@ class DelegationBus:
         *,
         claimed_by: str = "gemini-web",
         lease_seconds: float = 900,
+        bound_cid: str | None = None,
     ) -> dict:
         timestamp = _now()
         with self.store.tx() as db:
@@ -275,6 +276,12 @@ class DelegationBus:
                 }
             token = row["lease_token"]
             if row["status"] in {"claimed", "running"} and token and (row["lease_expires_at"] or 0) > timestamp:
+                # 同一 lease 只能交还给首次认领者，防止另一个标签重复执行同一任务。
+                if bound_cid and row["claimed_by"] and row["claimed_by"] != bound_cid:
+                    raise DelegationError(
+                        "task_claimed",
+                        "The delegated task is already claimed by another Gemini session.",
+                    )
                 task = self._task(row, lease_token=token)
                 task["has_task"] = True
                 return task
@@ -586,15 +593,26 @@ class DelegationBus:
 
 def add_delegation_tools(mcp, bus: DelegationBus, projects) -> None:
     """Register the two MCP tools a Gemini web chat uses to pull and report a task."""
+    from .permission_scope import bound_project
 
     @mcp.tool(
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
     )
     def get_pending_task(task_id: str | None = None, project: str | None = None) -> dict:
         """Claim a delegated Gemini Connect task. Pass the task_id from the delegation prompt."""
-        if project and project not in projects.config["projects"]:
-            raise DelegationError("unknown_project", f"Unknown registered project {project!r}.")
-        claimed = bus.claim(task_id=task_id, project=project, claimed_by="gemini-web")
+        bound = bound_project.get()
+        if bound and project and project != bound:
+            raise DelegationError("project_mismatch", "This connector is bound to a different project.")
+        # A bound connector never falls back to the global default or cross-project queue.
+        effective_project = bound or project
+        if effective_project and effective_project not in projects.config["projects"]:
+            raise DelegationError("unknown_project", f"Unknown registered project {effective_project!r}.")
+        claimed = bus.claim(
+            task_id=task_id,
+            project=effective_project,
+            claimed_by=bound or "gemini-web",
+            bound_cid=bound,
+        )
         if not claimed.get("has_task"):
             return claimed
         return {
@@ -631,6 +649,9 @@ def add_delegation_tools(mcp, bus: DelegationBus, projects) -> None:
         risk_points: list[str] | None = None,
     ) -> dict:
         """Report a delegated task result. status is completed, failed, or needs_input."""
+        bound = bound_project.get()
+        if bound and project != bound:
+            raise DelegationError("project_mismatch", "This connector is bound to a different project.")
         if project not in projects.config["projects"]:
             raise DelegationError("unknown_project", f"Unknown registered project {project!r}.")
         return bus.report(
