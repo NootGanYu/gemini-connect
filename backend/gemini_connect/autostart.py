@@ -457,7 +457,12 @@ class WindowsRunKeyBackend(AutostartBackend):
     def _reg(self):
         if self._registry is not None:
             return self._registry
-        import winreg
+        try:
+            import winreg
+        except ImportError as exc:
+            # 非 Windows 环境（例如 macOS 上的跨平台测试或模拟 UI）没有 winreg；
+            # 转成 OSError，让 status() 走既有的降级分支，而不是抛出 ModuleNotFoundError。
+            raise OSError("Windows registry (winreg) is unavailable on this platform") from exc
 
         return winreg
 

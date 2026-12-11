@@ -4220,6 +4220,7 @@ function makeDoc(...cards) {
     const winMock = new MockWorkbenchBackend("pending", {
       latencyMs: 0,
       autostartSupported: false,
+      platform: "win32",
     });
     const winCtrl = createConsoleController({
       doc: winDoc,
@@ -4236,6 +4237,7 @@ function makeDoc(...cards) {
       latencyMs: 0,
       autostartSupported: true,
       autostartInstalled: false,
+      platform: "win32",
     });
     const winSupportedCtrl = createConsoleController({
       doc: winSupportedDoc,

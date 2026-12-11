@@ -768,14 +768,21 @@ export function renderConnectPanel(container, state, handlers) {
   // 开机自启（守护服务，仅桌面伴侣展示；按 macOS / Windows / Linux 给出对应说明）
   if (isDesktop && info?.autostart) {
     const auto = info.autostart;
-    const autoLabel = isWindowsPlatform()
+    // 自启属于守护服务所在主机；优先使用后端回报的平台，避免浏览器/桌面端平台与
+    // 服务端不一致时（例如 macOS 控制远程 Windows）显示错文案。无平台字段时回退到 navigator。
+    const autoPlatform = String(auto.platform || "").toLowerCase();
+    const autoIsWindows = autoPlatform ? autoPlatform.includes("win") : isWindowsPlatform();
+    const autoIsMac = autoPlatform
+      ? ["darwin", "mac", "macos", "macintosh"].includes(autoPlatform)
+      : isMacPlatform();
+    const autoLabel = autoIsWindows
       ? t("connect.autostartLabelWindows")
-      : isMacPlatform()
+      : autoIsMac
         ? t("connect.autostartLabel")
         : t("connect.autostartLabelGeneric");
-    const autoUnsupported = isWindowsPlatform()
+    const autoUnsupported = autoIsWindows
       ? t("connect.autostartUnsupportedWindows")
-      : isMacPlatform()
+      : autoIsMac
         ? t("connect.autostartUnsupported")
         : t("connect.autostartUnsupportedLinux");
     const autoBlock = el("div", { class: "control-block", "data-section": "autostart" });
@@ -804,9 +811,9 @@ export function renderConnectPanel(container, state, handlers) {
           toggleBtn,
         ])
       );
-      const autoHint = isWindowsPlatform()
+      const autoHint = autoIsWindows
         ? t("connect.autostartHintWindows")
-        : isMacPlatform()
+        : autoIsMac
           ? t("connect.autostartHintMac")
           : t("connect.autostartHintLinux");
       if (autoHint) autoBlock.append(el("p", { class: "control-hint", text: autoHint }));

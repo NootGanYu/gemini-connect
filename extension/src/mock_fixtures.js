@@ -480,9 +480,14 @@ function buildScenarioState(scenarioId, options = {}) {
       reasons: options.cliConfigured ? [] : ["not_configured"],
     },
     autostart: {
-      platform: options.autostartSupported === false ? (options.platform || "linux") : "darwin",
+      platform: options.platform || (options.autostartSupported === false ? "linux" : "darwin"),
       supported: options.autostartSupported !== false,
-      backend: options.autostartSupported === false ? "unsupported" : "launchd",
+      backend:
+        options.autostartSupported === false
+          ? "unsupported"
+          : options.platform === "win32"
+            ? "windows_run_key"
+            : "launchd",
       installed: Boolean(options.autostartInstalled),
       loaded: Boolean(options.autostartInstalled),
       in_sync: Boolean(options.autostartInstalled),

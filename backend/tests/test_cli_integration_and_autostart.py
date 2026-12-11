@@ -565,6 +565,18 @@ class AutostartTests(unittest.TestCase):
         again = autostart.uninstall_autostart(self.state, platform="win32", registry=registry)
         self.assertFalse(again["removed"])
 
+    def test_windows_backend_degrades_gracefully_without_winreg(self):
+        # macOS/Linux 上的桌面伴侣可能以 platform=win32 展示 Windows 配置；
+        # 没有 winreg 时应返回 error 状态，而不是让 ModuleNotFoundError 冒泡。
+        import sys
+
+        backend = autostart.WindowsRunKeyBackend(self.state, executable=self.fake_bin)
+        with patch.dict(sys.modules, {"winreg": None}):
+            result = backend.status()
+        self.assertTrue(result["supported"])
+        self.assertEqual(result["status"], "error")
+        self.assertIn("winreg", result["message"])
+
     def test_unsupported_platforms_return_clear_response_without_side_effects(self):
         runner = FakeLaunchctlRunner()
         for plat in ("linux", "freebsd"):
