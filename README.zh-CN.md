@@ -318,7 +318,7 @@ gemini-connect install-host --chrome-id <你的扩展ID>
 
 ---
 
-## 后台开机自启（macOS `launchd` 与 Windows 说明）
+## 后台开机自启（macOS `launchd` 与 Windows Run 键）
 
 ### macOS（轻量 `launchd` LaunchAgent）
 
@@ -330,11 +330,22 @@ gemini-connect autostart status      # 检查 plist 同步与 launchctl 运行�
 gemini-connect autostart uninstall   # 卸载并移除 LaunchAgent
 ```
 
-### Windows 与 Linux 兼容说明
+### Windows（当前用户 Run 键）
 
-代码层已抽象跨平台自启接口 `AutostartBackend`（`backend/gemini_connect/autostart.py`），**本版本仅内置实现 macOS `launchd` 自启**：
+Windows 使用当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，无需管理员权限：
 
-- **Windows**：本版不提供自动写入开机自启，运行 `gemini-connect autostart status/install` 会明确提示暂不支持并给出替代方案。你可以手动运行 `gemini-connect serve` / `gemini-connect app`，将 `scripts\install.ps1 -Desktop -Shortcut` 创建的桌面快捷方式放入 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`，或通过 Windows 任务计划程序配置登录启动。
+```powershell
+gemini-connect autostart install     # 写入 Run 键：登录时以 pythonw.exe 启动 app --start-hidden
+gemini-connect autostart status      # 检查 Run 键是否与当前入口/端口一致
+gemini-connect autostart uninstall   # 删除 Run 键
+```
+
+登录后自动在系统托盘启动桌面审批伴侣（不弹控制台窗口）。也可以在桌面伴侣「接入」页的开机自启开关中一键切换。
+
+### Linux 兼容说明
+
+代码层已抽象跨平台自启接口 `AutostartBackend`（`backend/gemini_connect/autostart.py`），目前内置 macOS `launchd` 与 Windows Run 键两种实现：
+
 - **Linux**：可手动启动 `gemini-connect serve`，或使用 `systemd --user` 单元托管。
 
 ---
@@ -369,7 +380,7 @@ gemini-connect autostart uninstall   # 卸载并移除 LaunchAgent
 | `gemini-connect desktop [--no-tray] [--start-hidden]` | 仅启动独立桌面伴侣窗口 |
 | `gemini-connect cli install\|status\|uninstall [--rotate-token] [--settings-path 文件] [--json]` | 管理本机 Gemini CLI 一键 MCP 接入 |
 | `gemini-connect setup [--mode none\|cloudflare_quick\|cloudflare_named\|self_hosted] [--template nginx\|caddy] [--probe\|--no-probe] [--json]` | 交互式或参数化代理配置向导 |
-| `gemini-connect autostart install\|status\|uninstall [--port 端口] [--label 标签] [--json]` | 管理 macOS `launchd` 轻量后台自启 |
+| `gemini-connect autostart install\|status\|uninstall [--port 端口] [--label 标签] [--json]` | 管理 macOS `launchd` / Windows Run 键开机自启 |
 | `gemini-connect approve <配对码>` | 批准 OAuth 2.1 本地配对请求（`oauth` 模式） |
 | `gemini-connect install-host [--chrome-id 扩展ID]` | 注册用户级浏览器 Native Messaging Host |
 

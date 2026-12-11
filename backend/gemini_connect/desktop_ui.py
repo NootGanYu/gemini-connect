@@ -1035,6 +1035,7 @@ class DesktopBridgeApi:
         autostart_launch_agents_dir: Path | str | None = None,
         autostart_runner=None,
         autostart_executable=None,
+        autostart_registry=None,
         tunnel_adapter: TunnelAdapter | None = None,
         probe_adapter: HealthProbeAdapter | None = None,
         platform: str | None = None,
@@ -1048,6 +1049,7 @@ class DesktopBridgeApi:
         self._autostart_launch_agents_dir = autostart_launch_agents_dir
         self._autostart_runner = autostart_runner
         self._autostart_executable = autostart_executable
+        self._autostart_registry = autostart_registry
         self._tunnel_adapter = tunnel_adapter
         self._probe_adapter = probe_adapter
         self._platform = platform
@@ -1131,6 +1133,7 @@ class DesktopBridgeApi:
                 executable=self._autostart_executable,
                 port=port,
                 runner=self._autostart_runner,
+                registry=self._autostart_registry,
             )
         except (ValueError, OSError) as exc:
             return {
@@ -1461,6 +1464,7 @@ class DesktopBridgeApi:
                 executable=self._autostart_executable,
                 port=port,
                 runner=self._autostart_runner,
+                registry=self._autostart_registry,
             )
             return {"ok": True, **result}
         except (ValueError, OSError) as exc:
@@ -1475,6 +1479,7 @@ class DesktopBridgeApi:
                 executable=self._autostart_executable,
                 port=port,
                 runner=self._autostart_runner,
+                registry=self._autostart_registry,
             )
         except (ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc)}
@@ -1490,6 +1495,7 @@ class DesktopBridgeApi:
                 launch_agents_dir=self._autostart_launch_agents_dir,
                 executable=self._autostart_executable,
                 runner=self._autostart_runner,
+                registry=self._autostart_registry,
             )
         except (ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc)}

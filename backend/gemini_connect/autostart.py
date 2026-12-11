@@ -107,6 +107,48 @@ def resolve_daemon_command(
     return argv
 
 
+def resolve_windows_autostart_command(
+    directory: Path | str | None = None,
+    *,
+    executable: Path | str | Sequence[str] | None = None,
+    port: int | None = None,
+) -> list[str]:
+    """Resolve the argv Windows runs at login: the desktop companion minimized to the tray.
+
+    `app --start-hidden` 会启动本地守护服务、托盘图标与窗口，等价于用户双击桌面快捷方式；
+    优先使用 `pythonw.exe`，因此登录时不会出现控制台窗口。
+    """
+    state = _resolve_state_dir(directory)
+    base_cmd: list[str]
+    if executable is not None:
+        if isinstance(executable, (str, Path)):
+            base_cmd = [_validate_arg(str(Path(executable).expanduser()), field="executable")]
+        else:
+            items = [_validate_arg(str(item), field="executable") for item in executable]
+            if not items:
+                raise ValueError("executable must not be empty.")
+            base_cmd = items
+    else:
+        python = Path(sys.executable)
+        windowed = python.with_name("pythonw.exe")
+        candidates = [
+            windowed if windowed.is_file() else python,
+            state / "install" / "venv" / "Scripts" / "pythonw.exe",
+            state / "install" / "venv" / "Scripts" / "gemini-connect.exe",
+        ]
+        found = next((c for c in candidates if c.is_file()), None)
+        if found is not None and found.suffix.casefold() == ".exe" and found.stem.casefold() == "gemini-connect":
+            base_cmd = [_validate_arg(str(found), field="executable")]
+        else:
+            interpreter = found if found is not None else python
+            base_cmd = [_validate_arg(str(interpreter), field="executable"), "-m", "gemini_connect.cli"]
+
+    argv = [*base_cmd, "app", "--start-hidden"]
+    if port is not None:
+        argv.extend(["--port", str(port_number(port))])
+    return argv
+
+
 def build_launchd_plist(
     directory: Path | str | None = None,
     *,
@@ -381,34 +423,210 @@ class MacOSLaunchdBackend(AutostartBackend):
         }
 
 
+class WindowsRunKeyBackend(AutostartBackend):
+    """Windows per-user autostart via `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run`.
+
+    使用当前用户注册表 Run 键：无需管理员权限，登录时由 Explorer 启动，等价于把快捷方式
+    放进「启动」文件夹。值内容是带引号的命令行（`pythonw.exe -m gemini_connect.cli serve`），
+    因此不会弹出控制台窗口。
+    """
+
+    platform_name = "win32"
+    backend_name = "windows_run_key"
+    supported = True
+    RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    VALUE_NAME = "GeminiConnectDaemon"
+
+    def __init__(
+        self,
+        directory: Path | str | None = None,
+        *,
+        executable: Path | str | Sequence[str] | None = None,
+        port: int | None = None,
+        registry=None,
+        value_name: str = VALUE_NAME,
+        run_key: str = RUN_KEY,
+    ) -> None:
+        self.state_dir = _resolve_state_dir(directory)
+        self.executable = executable
+        self.port = port
+        self.value_name = _validate_arg(value_name, field="value_name")
+        self.run_key = run_key
+        self._registry = registry
+
+    def _reg(self):
+        if self._registry is not None:
+            return self._registry
+        import winreg
+
+        return winreg
+
+    def _expected_argv(self) -> list[str]:
+        return resolve_windows_autostart_command(
+            self.state_dir, executable=self.executable, port=self.port
+        )
+
+    @staticmethod
+    def _quote(value: str) -> str:
+        # Windows 命令行引用：路径含空格时必须加引号，内部引号翻倍。
+        return '"' + value.replace('"', '""') + '"'
+
+    def _command_line(self, argv: Sequence[str]) -> str:
+        if not argv:
+            raise ValueError("command line must not be empty")
+        return " ".join(self._quote(item) for item in argv)
+
+    def _read(self) -> str | None:
+        reg = self._reg()
+        try:
+            with reg.OpenKey(reg.HKEY_CURRENT_USER, self.run_key, 0, reg.KEY_READ) as handle:
+                value, _ = reg.QueryValueEx(handle, self.value_name)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 2:  # ERROR_FILE_NOT_FOUND
+                return None
+            raise
+        return str(value) if value is not None else None
+
+    def status(self) -> dict[str, Any]:
+        expected = self._expected_argv()
+        expected_cmd = self._command_line(expected)
+        try:
+            configured = self._read()
+        except OSError as exc:
+            return {
+                "platform": self.platform_name,
+                "supported": True,
+                "backend": self.backend_name,
+                "label": self.value_name,
+                "installed": False,
+                "loaded": False,
+                "in_sync": False,
+                "plist_path": None,
+                "registry_key": f"HKCU\\{self.run_key}",
+                "program_arguments": expected,
+                "configured_command": None,
+                "state_dir": str(self.state_dir),
+                "configured_state_dir": None,
+                "stdout_log": None,
+                "stderr_log": None,
+                "status": "error",
+                "message": f"Cannot read Windows autostart registry value: {exc}",
+                "docs_hint": None,
+            }
+        installed = configured is not None
+        in_sync = installed and configured.strip() == expected_cmd
+        if not installed:
+            state_code, message = "not_installed", (
+                f"Windows autostart registry value {self.value_name} is not set."
+            )
+        elif not in_sync:
+            state_code, message = "out_of_sync", (
+                "Windows autostart command does not match the current gemini-connect entrypoint or state directory."
+            )
+        else:
+            state_code, message = "active", (
+                f"Windows autostart {self.value_name} is registered (runs at login)."
+            )
+        return {
+            "platform": self.platform_name,
+            "supported": True,
+            "backend": self.backend_name,
+            "label": self.value_name,
+            "installed": installed,
+            "loaded": installed and in_sync,
+            "in_sync": in_sync,
+            "plist_path": None,
+            "registry_key": f"HKCU\\{self.run_key}",
+            "program_arguments": expected,
+            "configured_command": configured,
+            "state_dir": str(self.state_dir),
+            "configured_state_dir": None,
+            "stdout_log": None,
+            "stderr_log": None,
+            "status": state_code,
+            "message": message,
+            "docs_hint": None,
+        }
+
+    def install(self) -> dict[str, Any]:
+        expected = self._expected_argv()
+        command = self._command_line(expected)
+        reg = self._reg()
+        with reg.CreateKeyEx(reg.HKEY_CURRENT_USER, self.run_key, 0, reg.KEY_SET_VALUE) as handle:
+            reg.SetValueEx(handle, self.value_name, 0, reg.REG_SZ, command)
+        status = self.status()
+        return {
+            **status,
+            "action": "installed",
+            "installed": True,
+            "loaded": True,
+            "in_sync": True,
+            "status": "active",
+            "message": f"Registered Windows autostart {self.value_name}; the daemon starts at next login.",
+            "docs_hint": None,
+        }
+
+    def uninstall(self) -> dict[str, Any]:
+        reg = self._reg()
+        existed = False
+        try:
+            with reg.OpenKey(reg.HKEY_CURRENT_USER, self.run_key, 0, reg.KEY_SET_VALUE) as handle:
+                try:
+                    reg.DeleteValue(handle, self.value_name)
+                    existed = True
+                except FileNotFoundError:
+                    existed = False
+        except FileNotFoundError:
+            existed = False
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 2:
+                existed = False
+            else:
+                raise
+        return {
+            "action": "removed" if existed else "not_installed",
+            "removed": existed,
+            "platform": self.platform_name,
+            "supported": True,
+            "backend": self.backend_name,
+            "label": self.value_name,
+            "installed": False,
+            "loaded": False,
+            "in_sync": False,
+            "plist_path": None,
+            "registry_key": f"HKCU\\{self.run_key}",
+            "state_dir": str(self.state_dir),
+            "status": "not_installed",
+            "message": (
+                f"Removed Windows autostart {self.value_name}."
+                if existed
+                else f"Windows autostart {self.value_name} was not installed."
+            ),
+            "docs_hint": None,
+        }
+
+
 class UnsupportedPlatformBackend(AutostartBackend):
-    """Explicit unsupported-platform backend (Windows and other non-macOS systems)."""
+    """Explicit unsupported-platform backend for non-macOS, non-Windows systems."""
 
     supported = False
 
     def __init__(self, platform_name: str, directory: Path | str | None = None) -> None:
         self.platform_name = platform_name
-        self.backend_name = "windows_unimplemented" if platform_name == "win32" else f"{platform_name}_unsupported"
+        self.backend_name = f"{platform_name}_unsupported"
         self.state_dir = _resolve_state_dir(directory)
 
     def _payload(self, action: str) -> dict[str, Any]:
-        if self.platform_name == "win32":
-            message = (
-                "Background autostart is not implemented on Windows in this version of Gemini Connect."
-            )
-            docs_hint = (
-                "Start the local daemon manually with `gemini-connect serve` (or `gemini-connect app`), "
-                "or create a Windows Task Scheduler logon task / Startup folder shortcut per the README."
-            )
-        else:
-            message = (
-                f"Background autostart is not supported on platform {self.platform_name!r} in this version "
-                "(currently macOS launchd only)."
-            )
-            docs_hint = (
-                "Start the local daemon manually with `gemini-connect serve`, or manage it with your "
-                "system service manager (for example, a systemd --user unit on Linux)."
-            )
+        message = (
+            f"Background autostart is not supported on platform {self.platform_name!r} in this version "
+            "(macOS launchd and Windows Run key are supported)."
+        )
+        docs_hint = (
+            "Start the local daemon manually with `gemini-connect serve`, or manage it with your "
+            "system service manager (for example, a systemd --user unit on Linux)."
+        )
         return {
             "action": action,
             "removed": False,
@@ -447,6 +665,8 @@ def get_autostart_backend(
     port: int | None = None,
     runner: CommandRunner | None = None,
     uid: int | None = None,
+    registry=None,
+    windows_run_key: str = WindowsRunKeyBackend.RUN_KEY,
 ) -> AutostartBackend:
     """Select the appropriate autostart backend for the target platform."""
     plat = sys.platform if platform is None else platform
@@ -460,6 +680,14 @@ def get_autostart_backend(
             port=port,
             runner=runner,
             uid=uid,
+        )
+    if plat == "win32":
+        return WindowsRunKeyBackend(
+            directory,
+            executable=executable,
+            port=port,
+            registry=registry,
+            run_key=windows_run_key,
         )
     return UnsupportedPlatformBackend(plat, directory)
 
@@ -475,6 +703,8 @@ def install_autostart(
     port: int | None = None,
     runner: CommandRunner | None = None,
     uid: int | None = None,
+    registry=None,
+    windows_run_key: str = WindowsRunKeyBackend.RUN_KEY,
 ) -> dict[str, Any]:
     """Install and load background autostart for the local daemon on supported platforms."""
     backend = get_autostart_backend(
@@ -487,6 +717,8 @@ def install_autostart(
         port=port,
         runner=runner,
         uid=uid,
+        registry=registry,
+        windows_run_key=windows_run_key,
     )
     return backend.install()
 
@@ -502,6 +734,8 @@ def autostart_status(
     port: int | None = None,
     runner: CommandRunner | None = None,
     uid: int | None = None,
+    registry=None,
+    windows_run_key: str = WindowsRunKeyBackend.RUN_KEY,
 ) -> dict[str, Any]:
     """Query background autostart installation and load status."""
     backend = get_autostart_backend(
@@ -514,6 +748,8 @@ def autostart_status(
         port=port,
         runner=runner,
         uid=uid,
+        registry=registry,
+        windows_run_key=windows_run_key,
     )
     return backend.status()
 
@@ -529,6 +765,8 @@ def uninstall_autostart(
     port: int | None = None,
     runner: CommandRunner | None = None,
     uid: int | None = None,
+    registry=None,
+    windows_run_key: str = WindowsRunKeyBackend.RUN_KEY,
 ) -> dict[str, Any]:
     """Unload and remove background autostart on supported platforms."""
     backend = get_autostart_backend(
@@ -541,6 +779,8 @@ def uninstall_autostart(
         port=port,
         runner=runner,
         uid=uid,
+        registry=registry,
+        windows_run_key=windows_run_key,
     )
     return backend.uninstall()
 
@@ -552,11 +792,13 @@ __all__ = [
     "DEFAULT_MACOS_PATH",
     "LABEL_PATTERN",
     "MacOSLaunchdBackend",
+    "WindowsRunKeyBackend",
     "UnsupportedPlatformBackend",
     "autostart_status",
     "build_launchd_plist",
     "get_autostart_backend",
     "install_autostart",
     "resolve_daemon_command",
+    "resolve_windows_autostart_command",
     "uninstall_autostart",
 ]

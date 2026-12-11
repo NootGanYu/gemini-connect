@@ -1704,22 +1704,65 @@ class DesktopBridgeApiV2Tests(unittest.TestCase):
             self.assertTrue(as_un["removed"])
             self.assertFalse(Path(as_inst["plist_path"]).exists())
 
-            # Windows autostart bridge returns explicit unsupported + docs_hint
+            # Windows autostart bridge uses the per-user Run key and supports install/uninstall.
+            class _WinRegistry:
+                HKEY_CURRENT_USER = "HKCU"
+                KEY_READ = 1
+                KEY_SET_VALUE = 2
+                REG_SZ = 1
+
+                def __init__(self):
+                    self.values: dict[tuple[str, str], str] = {}
+
+                class _Handle:
+                    def __init__(self, key):
+                        self.key = key
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *exc):
+                        return False
+
+                def OpenKey(self, root, key, reserved, access):
+                    return self._Handle(key)
+
+                def CreateKeyEx(self, root, key, reserved, access):
+                    return self._Handle(key)
+
+                def QueryValueEx(self, handle, name):
+                    if (handle.key, name) not in self.values:
+                        raise FileNotFoundError(name)
+                    return self.values[(handle.key, name)], 1
+
+                def SetValueEx(self, handle, name, reserved, kind, value):
+                    self.values[(handle.key, name)] = value
+
+                def DeleteValue(self, handle, name):
+                    if (handle.key, name) not in self.values:
+                        raise FileNotFoundError(name)
+                    del self.values[(handle.key, name)]
+
             win_api = DesktopBridgeApi(
                 state,
                 cli_settings_path=cli_settings,
                 autostart_platform="win32",
+                autostart_registry=_WinRegistry(),
+                autostart_executable="/opt/stub/gemini-connect",
                 tunnel_adapter=_FakeTunnelAdapter(),
                 probe_adapter=_FakeProbeAdapter(),
             )
             win_st = win_api.get_autostart_status()
             self.assertTrue(win_st["ok"])
-            self.assertFalse(win_st["supported"])
-            self.assertTrue(bool(win_st["docs_hint"]))
+            self.assertTrue(win_st["supported"])
+            self.assertEqual(win_st["backend"], "windows_run_key")
+            self.assertEqual(win_st["status"], "not_installed")
             win_inst = win_api.install_autostart()
-            self.assertFalse(win_inst["ok"])
-            self.assertFalse(win_inst["supported"])
-            self.assertTrue(bool(win_inst["docs_hint"]))
+            self.assertTrue(win_inst["ok"])
+            self.assertTrue(win_inst["installed"])
+            win_un = win_api.uninstall_autostart()
+            self.assertTrue(win_un["ok"])
+            self.assertTrue(win_un["removed"])
 
     def test_proxy_wizard_bridge_templates_cloudflared_probe_and_save(self):
         from gemini_connect import config as gc_config

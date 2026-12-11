@@ -101,6 +101,11 @@ export default Object.freeze({
   "connect.autostartLabelGeneric": "Launch at login",
   "connect.autostartUnsupportedWindows": "One-click autostart is not available on Windows yet. Move the desktop shortcut into the Startup folder (Win+R → shell:startup) or create a Task Scheduler logon task.",
   "connect.autostartUnsupportedLinux": "One-click autostart is not available on Linux yet. Configure a systemd user service manually (see docs).",
+  "connect.autostartEnabledToastWindows": "Registered Windows autostart (runs at login)",
+  "connect.autostartDisabledToastWindows": "Disabled Windows autostart",
+  "connect.autostartHintWindows": "Starts the local service and approval window in the system tray at Windows login (per-user Run key, no admin rights).",
+  "connect.autostartHintMac": "launchd starts the local daemon in the background at macOS login.",
+  "connect.autostartHintLinux": "Starts the local daemon at Linux login (requires desktop session autostart support).",
 
   "connect.remoteTitle": "Remote Web / Desktop",
   "connect.remoteDesc": "For Gemini Web and Gemini Desktop. Uses a 256-bit secret URL by default—zero pairing friction.",

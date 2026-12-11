@@ -101,6 +101,11 @@ export default Object.freeze({
   "connect.autostartLabelGeneric": "开机自动启动",
   "connect.autostartUnsupportedWindows": "Windows 版暂不支持一键开机自启。可将桌面快捷方式放入「启动」文件夹（Win+R 输入 shell:startup），或通过任务计划程序创建登录任务。",
   "connect.autostartUnsupportedLinux": "Linux 版暂不支持一键开机自启，请按文档手动配置 systemd 用户服务。",
+  "connect.autostartEnabledToastWindows": "已注册 Windows 开机自启（登录时自动启动）",
+  "connect.autostartDisabledToastWindows": "已取消 Windows 开机自启",
+  "connect.autostartHintWindows": "登录 Windows 时自动在系统托盘启动本地服务与审批窗口（写入当前用户 Run 键，无需管理员权限）。",
+  "connect.autostartHintMac": "登录 macOS 时由 launchd 在后台启动本地守护服务。",
+  "connect.autostartHintLinux": "登录 Linux 时自动启动本地守护服务（需要桌面会话自启支持）。",
 
   "connect.remoteTitle": "远程网页 / 桌面端",
   "connect.remoteDesc": "面向 Gemini 网页端与官方桌面端，默认使用 256 位访问密钥（secret-url）开箱即用。",

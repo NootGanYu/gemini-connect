@@ -599,6 +599,9 @@ def _run_autostart(directory: Path, args, parser) -> None:
     else:
         result = uninstall_autostart(directory, label=args.label)
 
+    # Windows 使用 Run 键，没有 plist 路径；用注册表键名代替展示。
+    location = result.get("plist_path") or result.get("registry_key") or result["label"]
+
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
     elif not result["supported"]:
@@ -611,7 +614,7 @@ def _run_autostart(directory: Path, args, parser) -> None:
                 "autostart.installed",
                 directory=directory,
                 label=result["label"],
-                plist_path=result["plist_path"],
+                plist_path=location,
             )
         )
     elif action == "uninstall":
@@ -621,7 +624,7 @@ def _run_autostart(directory: Path, args, parser) -> None:
                 key,
                 directory=directory,
                 label=result["label"],
-                plist_path=result["plist_path"],
+                plist_path=location,
             )
         )
     else:
@@ -637,7 +640,7 @@ def _run_autostart(directory: Path, args, parser) -> None:
                 key,
                 directory=directory,
                 label=result["label"],
-                plist_path=result["plist_path"],
+                plist_path=location,
             )
         )
 
@@ -742,7 +745,9 @@ def main(argv=None):
             sub_parser.add_argument("--rotate-token", action="store_true", help="Rotate the local Bearer token")
         sub_parser.add_argument("--json", action="store_true", help="Output result as JSON")
 
-    autostart_cmd = commands.add_parser("autostart", help="Manage lightweight background daemon autostart (macOS launchd)")
+    autostart_cmd = commands.add_parser(
+        "autostart", help="Manage background daemon autostart (macOS launchd, Windows Run key)"
+    )
     autostart_sub = autostart_cmd.add_subparsers(dest="autostart_action", required=True)
     for sub_name, sub_help in (
         ("install", "Install and load background autostart for the local daemon"),
@@ -750,7 +755,7 @@ def main(argv=None):
         ("uninstall", "Unload and remove background autostart"),
     ):
         sub_parser = autostart_sub.add_parser(sub_name, help=sub_help)
-        sub_parser.add_argument("--label", default="com.geminiconnect.daemon", help="macOS LaunchAgent label")
+        sub_parser.add_argument("--label", default="com.geminiconnect.daemon", help="macOS LaunchAgent label (ignored on Windows)")
         if sub_name in ("install", "status"):
             sub_parser.add_argument("--port", type=int, default=None, help="Override local daemon port")
         sub_parser.add_argument("--json", action="store_true", help="Output result as JSON")

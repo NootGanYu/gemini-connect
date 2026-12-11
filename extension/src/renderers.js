@@ -804,6 +804,12 @@ export function renderConnectPanel(container, state, handlers) {
           toggleBtn,
         ])
       );
+      const autoHint = isWindowsPlatform()
+        ? t("connect.autostartHintWindows")
+        : isMacPlatform()
+          ? t("connect.autostartHintMac")
+          : t("connect.autostartHintLinux");
+      if (autoHint) autoBlock.append(el("p", { class: "control-hint", text: autoHint }));
     } else {
       autoBlock.append(
         el("span", { class: "control-label", text: autoLabel }),

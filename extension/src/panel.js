@@ -13,6 +13,7 @@ import {
 } from "./i18n.js";
 import {
   formatRemaining,
+  isWindowsPlatform,
   renderActivityHubPanel,
   renderConnectPanel,
   renderProxyWizardModal,
@@ -944,7 +945,15 @@ export function createConsoleController({
         const fn = enable ? backend.installAutostart : backend.uninstallAutostart;
         const res = await fn.call(backend);
         if (res?.ok) {
-          showToast(enable ? t("connect.autostartEnabledToast") : t("connect.autostartDisabledToast"));
+          const win = isWindowsPlatform();
+          const key = enable
+            ? win
+              ? "connect.autostartEnabledToastWindows"
+              : "connect.autostartEnabledToast"
+            : win
+              ? "connect.autostartDisabledToastWindows"
+              : "connect.autostartDisabledToast";
+          showToast(t(key));
           await refreshAll(false, true);
         } else {
           showToast(res?.error || t("connect.autostartFailed"), "error");

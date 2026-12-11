@@ -4230,8 +4230,41 @@ function makeDoc(...cards) {
     });
     await winCtrl.refreshAll(true);
     const winConnect = winDoc.getElementById("panel-connect");
+    // 扩展侧边栏同样支持 Windows 一键自启：标题按平台区分，并给出托盘启动说明。
+    const winSupportedDoc = makeConsoleDoc();
+    const winSupportedMock = new MockWorkbenchBackend("pending", {
+      latencyMs: 0,
+      autostartSupported: true,
+      autostartInstalled: false,
+    });
+    const winSupportedCtrl = createConsoleController({
+      doc: winSupportedDoc,
+      backend: winSupportedMock,
+      isDesktop: true,
+      isLive: true,
+      enableTimers: false,
+    });
+    await winSupportedCtrl.refreshAll(true);
+    const winSupportedPanel = winSupportedDoc.getElementById("panel-connect");
+    const winToggle = winSupportedPanel.querySelector('[data-action="autostart-toggle"]');
+    assert.ok(winToggle, "Windows 桌面伴侣应提供开机自启开关");
+    assert.ok(
+      winSupportedPanel.textContent.includes("Windows"),
+      "Windows 自启标题应明确标注 Windows"
+    );
+    assert.ok(
+      winSupportedPanel.textContent.includes("system tray") || winSupportedPanel.textContent.includes("tray"),
+      "Windows 自启说明应提到托盘启动"
+    );
+    winToggle.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(winSupportedMock.state.desktopMeta.autostart.installed, true);
+    assert.equal(/[\u4e00-\u9fff]/.test(winSupportedPanel.textContent), false, "英文模式 Windows 自启区不应包含中文字符");
+    winSupportedCtrl.destroy();
+
+    // Linux 仍为不支持：保留清晰的替代方案说明。
     const unsup = winConnect.querySelector('[data-autostart-unsupported="1"]');
-    assert.ok(unsup, "非 macOS 桌面伴侣应展示清晰的自启不支持提示");
+    assert.ok(unsup, "非 macOS/Windows 桌面伴侣应展示清晰的自启不支持提示");
     assert.equal(
       unsup.textContent.includes("Startup folder"),
       true,

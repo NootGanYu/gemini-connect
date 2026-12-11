@@ -322,7 +322,7 @@ gemini-connect install-host --chrome-id <YOUR_EXTENSION_ID>
 
 ---
 
-## Background Autostart (macOS `launchd` & Windows Notes)
+## Background Autostart (macOS `launchd` & Windows Run key)
 
 ### macOS (`launchd` LaunchAgent)
 
@@ -334,11 +334,22 @@ gemini-connect autostart status      # Check plist sync and launchctl load statu
 gemini-connect autostart uninstall   # Bootout & remove LaunchAgent
 ```
 
-### Windows & Linux Compatibility
+### Windows (per-user Run key)
 
-Gemini Connect defines a cross-platform `AutostartBackend` interface (`backend/gemini_connect/autostart.py`), but **this release implements built-in autostart for macOS `launchd` only**.
+Windows uses `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, so no administrator rights are required:
 
-- On **Windows**, running `gemini-connect autostart status` or `install` explicitly reports unsupported with guidance. To start on login, either run `gemini-connect serve` / `gemini-connect app` manually, copy the shortcut created by `scripts\install.ps1 -Desktop -Shortcut` into `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`, or create a Windows Task Scheduler logon task.
+```powershell
+gemini-connect autostart install     # Register Run key: launch app --start-hidden via pythonw.exe at login
+gemini-connect autostart status      # Check whether the Run key matches the current entrypoint/port
+gemini-connect autostart uninstall   # Remove the Run key
+```
+
+At login the desktop approval companion starts hidden in the system tray without a console window. The same toggle is available in the Connect view of the desktop companion.
+
+### Linux Compatibility
+
+Gemini Connect defines a cross-platform `AutostartBackend` interface (`backend/gemini_connect/autostart.py`) with macOS `launchd` and Windows Run-key backends:
+
 - On **Linux**, manage `gemini-connect serve` with a `systemd --user` service unit or start it manually.
 
 ---
@@ -373,7 +384,7 @@ Upgrading from the older **Gemini Bridge** package is automatic and non-destruct
 | `gemini-connect desktop [--no-tray] [--start-hidden]` | Launch the standalone Desktop Companion UI |
 | `gemini-connect cli install\|status\|uninstall [--rotate-token] [--settings-path FILE] [--json]` | Manage one-click Gemini CLI local MCP integration |
 | `gemini-connect setup [--mode none\|cloudflare_quick\|cloudflare_named\|self_hosted] [--template nginx\|caddy] [--probe\|--no-probe] [--json]` | Interactive or scripted Proxy Setup Wizard |
-| `gemini-connect autostart install\|status\|uninstall [--port PORT] [--label LABEL] [--json]` | Manage macOS `launchd` background autostart |
+| `gemini-connect autostart install\|status\|uninstall [--port PORT] [--label LABEL] [--json]` | Manage macOS `launchd` / Windows Run-key autostart |
 | `gemini-connect approve <code>` | Approve a local OAuth 2.1 pairing code (`oauth` mode) |
 | `gemini-connect install-host [--chrome-id ID]` | Register user-level browser native messaging host manifests |
 

@@ -480,7 +480,7 @@ function buildScenarioState(scenarioId, options = {}) {
       reasons: options.cliConfigured ? [] : ["not_configured"],
     },
     autostart: {
-      platform: options.autostartSupported === false ? "win32" : "darwin",
+      platform: options.autostartSupported === false ? (options.platform || "linux") : "darwin",
       supported: options.autostartSupported !== false,
       backend: options.autostartSupported === false ? "unsupported" : "launchd",
       installed: Boolean(options.autostartInstalled),
@@ -494,7 +494,7 @@ function buildScenarioState(scenarioId, options = {}) {
             : "not_installed",
       message:
         options.autostartSupported === false
-          ? "Windows autostart is not implemented yet; please start manually or use Task Scheduler."
+          ? "Background autostart is not supported on this platform."
           : "",
     },
     cloudflared: {

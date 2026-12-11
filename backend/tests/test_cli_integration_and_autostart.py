@@ -477,9 +477,97 @@ class AutostartTests(unittest.TestCase):
             )
         self.assertIn("launchctl bootstrap", str(ctx.exception))
 
-    def test_windows_and_linux_return_clear_unsupported_response_without_side_effects(self):
+    def test_windows_run_key_lifecycle_with_fake_registry(self):
+        class FakeRegistry:
+            HKEY_CURRENT_USER = "HKCU"
+            KEY_READ = 1
+            KEY_SET_VALUE = 2
+            REG_SZ = 1
+
+            def __init__(self):
+                self.values: dict[tuple[str, str], str] = {}
+                self.calls: list[tuple] = []
+
+            class _Handle:
+                def __init__(self, reg, key):
+                    self.reg, self.key = reg, key
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            def OpenKey(self, root, key, reserved, access):
+                self.calls.append(("open", key, access))
+                if root != "HKCU":
+                    raise FileNotFoundError(key)
+                return self._Handle(self, key)
+
+            def CreateKeyEx(self, root, key, reserved, access):
+                self.calls.append(("create", key, access))
+                return self._Handle(self, key)
+
+            def QueryValueEx(self, handle, name):
+                if (handle.key, name) not in self.values:
+                    raise FileNotFoundError(name)
+                return self.values[(handle.key, name)], 1
+
+            def SetValueEx(self, handle, name, reserved, kind, value):
+                self.values[(handle.key, name)] = value
+
+            def DeleteValue(self, handle, name):
+                if (handle.key, name) not in self.values:
+                    raise FileNotFoundError(name)
+                del self.values[(handle.key, name)]
+
+        registry = FakeRegistry()
+        run_key = autostart.WindowsRunKeyBackend.RUN_KEY
+        name = autostart.WindowsRunKeyBackend.VALUE_NAME
+        status = autostart.autostart_status(
+            self.state, platform="win32", executable=self.fake_bin, port=48123, registry=registry
+        )
+        self.assertTrue(status["supported"])
+        self.assertEqual(status["backend"], "windows_run_key")
+        self.assertEqual(status["status"], "not_installed")
+        self.assertFalse(status["installed"])
+
+        installed = autostart.install_autostart(
+            self.state, platform="win32", executable=self.fake_bin, port=48123, registry=registry
+        )
+        self.assertTrue(installed["supported"])
+        self.assertTrue(installed["installed"])
+        self.assertTrue(installed["in_sync"])
+        self.assertEqual(installed["status"], "active")
+        stored = registry.values[(run_key, name)]
+        self.assertIn(str(self.fake_bin), stored)
+        self.assertIn('"app"', stored)
+        self.assertIn('"--start-hidden"', stored)
+        self.assertIn('"--port" "48123"', stored)
+
+        active = autostart.autostart_status(
+            self.state, platform="win32", executable=self.fake_bin, port=48123, registry=registry
+        )
+        self.assertEqual(active["status"], "active")
+        self.assertTrue(active["in_sync"])
+
+        # 端口或入口变化后应报告 out_of_sync。
+        drift = autostart.autostart_status(
+            self.state, platform="win32", executable=self.fake_bin, port=49999, registry=registry
+        )
+        self.assertEqual(drift["status"], "out_of_sync")
+        self.assertFalse(drift["in_sync"])
+
+        removed = autostart.uninstall_autostart(self.state, platform="win32", registry=registry)
+        self.assertTrue(removed["removed"])
+        self.assertFalse(removed["installed"])
+        self.assertNotIn((run_key, name), registry.values)
+        again = autostart.uninstall_autostart(self.state, platform="win32", registry=registry)
+        self.assertFalse(again["removed"])
+
+    def test_unsupported_platforms_return_clear_response_without_side_effects(self):
         runner = FakeLaunchctlRunner()
-        for plat in ("win32", "linux"):
+        for plat in ("linux", "freebsd"):
             for fn in (
                 autostart.autostart_status,
                 autostart.install_autostart,
@@ -500,8 +588,6 @@ class AutostartTests(unittest.TestCase):
                     self.assertEqual(res["status"], "unsupported")
                     self.assertTrue(res["message"])
                     self.assertTrue(res["docs_hint"])
-                    if plat == "win32":
-                        self.assertIn("Windows", res["message"])
         self.assertEqual(runner.calls, [])
         self.assertFalse(self.launch_agents.exists())
 
@@ -528,6 +614,18 @@ class AutostartTests(unittest.TestCase):
         ):
             argv = autostart.resolve_daemon_command(empty_state, port=49123)
             self.assertEqual(argv, [fake_py, "-m", "gemini_connect.cli", "serve", "--port", "49123"])
+
+        # Windows autostart launches the desktop companion hidden in the tray via pythonw.exe.
+        py_dir = self.root / "winpy"
+        py_dir.mkdir()
+        (py_dir / "python.exe").write_text("", encoding="utf-8")
+        (py_dir / "pythonw.exe").write_text("", encoding="utf-8")
+        with patch("gemini_connect.autostart.sys.executable", str(py_dir / "python.exe")):
+            argv = autostart.resolve_windows_autostart_command(self.root / "win-empty", port=49124)
+            self.assertEqual(
+                argv,
+                [str(py_dir / "pythonw.exe"), "-m", "gemini_connect.cli", "app", "--start-hidden", "--port", "49124"],
+            )
 
         with self.assertRaises(ValueError):
             autostart.build_launchd_plist(self.state, label="../bad")
@@ -661,22 +759,69 @@ class CliSubcommandTests(unittest.TestCase):
             self.assertTrue(removed["removed"])
             self.assertFalse(removed["installed"])
 
-        # Windows platform returns supported=False cleanly (status -> exit 0, install -> exit 1)
-        def fake_win_backend(directory=None, **_):
-            return autostart.UnsupportedPlatformBackend("win32", directory)
+        # Windows Run-key backend is supported and works through the CLI.
+        class FakeRegistry:
+            HKEY_CURRENT_USER = "HKCU"
+            KEY_READ = 1
+            KEY_SET_VALUE = 2
+            REG_SZ = 1
+
+            def __init__(self):
+                self.values: dict[tuple[str, str], str] = {}
+
+            class _Handle:
+                def __init__(self, key):
+                    self.key = key
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            def OpenKey(self, root, key, reserved, access):
+                return self._Handle(key)
+
+            def CreateKeyEx(self, root, key, reserved, access):
+                return self._Handle(key)
+
+            def QueryValueEx(self, handle, name):
+                if (handle.key, name) not in self.values:
+                    raise FileNotFoundError(name)
+                return self.values[(handle.key, name)], 1
+
+            def SetValueEx(self, handle, name, reserved, kind, value):
+                self.values[(handle.key, name)] = value
+
+            def DeleteValue(self, handle, name):
+                if (handle.key, name) not in self.values:
+                    raise FileNotFoundError(name)
+                del self.values[(handle.key, name)]
+
+        registry = FakeRegistry()
+
+        def fake_win_backend(directory=None, *, platform=None, executable=None, port=None, **_):
+            return autostart.WindowsRunKeyBackend(
+                directory, executable=self.fake_bin, port=port, registry=registry
+            )
 
         with patch("gemini_connect.autostart.get_autostart_backend", side_effect=fake_win_backend):
             code, out, err = self._run_cli(["autostart", "status", "--json"])
             self.assertEqual(code, 0, msg=err)
             win_status = json.loads(out)
-            self.assertFalse(win_status["supported"])
-            self.assertIn("Windows", win_status["message"])
+            self.assertTrue(win_status["supported"])
+            self.assertEqual(win_status["backend"], "windows_run_key")
+            self.assertEqual(win_status["status"], "not_installed")
 
-            code, out, err = self._run_cli(["autostart", "install", "--json"])
-            self.assertEqual(code, 1)
+            code, out, err = self._run_cli(["autostart", "install", "--port", "48777", "--json"])
+            self.assertEqual(code, 0, msg=err)
             win_install = json.loads(out)
-            self.assertFalse(win_install["supported"])
-            self.assertTrue(win_install["docs_hint"])
+            self.assertTrue(win_install["supported"])
+            self.assertTrue(win_install["installed"])
+
+            code, out, err = self._run_cli(["autostart", "uninstall", "--json"])
+            self.assertEqual(code, 0, msg=err)
+            self.assertTrue(json.loads(out)["removed"])
 
     def test_cli_install_rotate_warns_on_stderr_and_reports_restart_required_in_json(self):
         # Non-rotation JSON output always carries restart_required=false.
