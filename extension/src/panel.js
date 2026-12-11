@@ -1663,6 +1663,10 @@ export function createConsoleController({
         state.alwaysOnTop = Boolean(pinned);
         updateHeaderAndBanners();
       };
+
+      globalThis.__geminiBridgeDesktopToast = (message) => {
+        if (typeof message === "string" && message) showToast(message);
+      };
     }
 
     for (const name of TABS) {

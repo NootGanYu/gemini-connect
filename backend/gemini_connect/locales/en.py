@@ -149,6 +149,8 @@ MESSAGES = {
     "desktop.standalone_mode": "The desktop companion is running in standalone mode. Use gemini-connect app to control the service.",
     "desktop.toggle_pin_failed": "Couldn't change the window's always-on-top setting.",
     "desktop.tray_copy_mcp_url": "Copy MCP URL",
+    "desktop.tray_copied": "Copied: {url}",
+    "desktop.tray_no_endpoint": "No MCP URL available yet. Start the service first.",
     "desktop.tray_open_console": "Open Console",
     "desktop.tray_pin_window": "Always on Top",
     "desktop.tray_quit": "Quit Gemini Connect",

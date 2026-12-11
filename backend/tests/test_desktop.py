@@ -108,7 +108,44 @@ class DesktopUiTests(unittest.TestCase):
             webview.start.side_effect = run_ui
             run_desktop_companion(directory, controller=controller)
 
-    def test_service_errors_follow_saved_language(self):
+    def test_tray_copy_mcp_url_copies_local_channel_when_remote_disabled(self):
+        """仅本机模式下托盘「复制 MCP 网址」必须复制本地通道地址并给出反馈。"""
+        webview = MagicMock()
+        tray = MagicMock()
+        tray.Icon.return_value.visible = True
+        copied: list[str] = []
+        notified: list[str] = []
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(sys.modules, {"webview": webview, "pystray": tray}),
+            patch("gemini_connect.desktop_ui.sys.platform", "win32"),
+            patch("gemini_connect.desktop_ui.LocalStaticAssetServer"),
+            patch("gemini_connect.desktop_ui._load_tray_image"),
+            patch("gemini_connect.desktop_ui.ApprovalWatcher") as watcher,
+            patch("gemini_connect.desktop_ui.copy_to_clipboard", side_effect=copied.append),
+        ):
+            directory = Path(tmp)
+            save_ui_lang_pref(directory, "zh-CN")
+            controller = ServiceController(directory)
+
+            def run_ui(setup, **_kwargs):
+                setup()
+                info = watcher.call_args  # noqa: F841  (keep parity with other test)
+                # 找到「复制 MCP 网址」对应的回调并触发（第二个位置参数即 action）。
+                copy_handler = None
+                for call in tray.MenuItem.call_args_list:
+                    if call.args[0](None) == "复制 MCP 网址":
+                        copy_handler = call.args[1]
+                self.assertIsNotNone(copy_handler, "托盘菜单必须包含复制 MCP 网址项")
+
+                copy_handler(None, None)
+                self.assertEqual(len(copied), 1, "仅本机模式应回退复制本地通道 URL")
+                self.assertIn("/mcp/local", copied[0])
+                self.assertEqual(tray.Icon.return_value.notify.call_count, 1)
+
+            webview.start.side_effect = run_ui
+            run_desktop_companion(directory, controller=controller)
         from gemini_connect import config as gc_config
 
         with tempfile.TemporaryDirectory() as tmp:

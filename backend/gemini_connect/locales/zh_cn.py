@@ -149,6 +149,8 @@ MESSAGES = {
     "desktop.standalone_mode": "当前以独立界面模式运行，请使用 gemini-connect app 启停服务。",
     "desktop.toggle_pin_failed": "切换窗口置顶失败。",
     "desktop.tray_copy_mcp_url": "复制 MCP 网址",
+    "desktop.tray_copied": "已复制：{url}",
+    "desktop.tray_no_endpoint": "当前没有可复制的 MCP 地址，请先启动服务。",
     "desktop.tray_open_console": "打开控制台",
     "desktop.tray_pin_window": "窗口始终置顶",
     "desktop.tray_quit": "退出 Gemini Connect",

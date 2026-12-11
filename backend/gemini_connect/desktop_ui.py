@@ -2182,6 +2182,23 @@ def run_desktop_companion(
     )
     api.attach_window(window)
 
+    def notify_info(message: str):
+        """Tray 菜单反馈：气泡优先，失败时直接弹窗提示。"""
+        icon = tray_holder["icon"]
+        if icon is not None and icon.visible:
+            try:
+                icon.notify(message, "Gemini Connect")
+                return
+            except Exception:
+                pass
+        try:
+            window.evaluate_js(
+                "window.__geminiBridgeDesktopToast && window.__geminiBridgeDesktopToast("
+                + json.dumps(message, ensure_ascii=False) + ")"
+            )
+        except Exception:
+            pass
+
     def show_window(*, focus_approvals: bool = False, force_top: bool = False):
         try:
             window.show()
@@ -2267,8 +2284,13 @@ def run_desktop_companion(
 
         def copy_endpoint_action(_icon, _item):
             info = api.get_desktop_info()
-            if info.get("mcpEndpoint"):
-                copy_to_clipboard(info["mcpEndpoint"])
+            # 远程未开启时退回复制本地 MCP 通道地址，保证菜单始终可用。
+            target = info.get("mcpEndpoint") or (info.get("localChannel") or {}).get("url") or ""
+            if target:
+                copy_to_clipboard(target)
+                notify_info(t("desktop.tray_copied", lang=lang, url=target))
+            else:
+                notify_info(t("desktop.tray_no_endpoint", lang=lang))
 
         def toggle_pin_action(_icon, _item):
             res = api.set_always_on_top(not api.user_pinned)
