@@ -215,6 +215,39 @@ gemini-connect serve
 
 ---
 
+## 子代理委派：让本机 Agent 驱动 Gemini 网页端
+
+`gemini-connect delegate` 把已登录的 **Gemini 网页任务会话**变成 Claude Code、Cursor 或任意本机 Host Agent 的子代理。Host 把任务入队，Gemini 通过现有 MCP App 领取任务，使用常规 Gemini Connect 工具执行，并通过任务总线回报；Host 等待紧凑 JSON 报告并独立验收。
+
+要求：
+- 本版本在 Gemini Connect MCP App 中暴露 **29 个工具**，包含 `get_pending_task` / `report_task_done`。升级后需在 Gemini Developer Mode 刷新 Custom MCP App。
+- Chrome 136+ 使用独立 profile + 回环 CDP：
+
+  ```bash
+  open -na "Google Chrome" --args \
+    --remote-debugging-port=9222 \
+    --user-data-dir="$HOME/.gemini-connect-chrome-profile"
+  ```
+
+- Gemini 网页已登录并处于 **任务 / Task** 模式；首次委派时在 Allow 卡上为 Write / Run command / Report task done 选「始终允许」。
+
+```bash
+gemini-connect delegate \
+  --project my-project \
+  --prompt-file .scratch/feat/gemini/task-01.md \
+  --title "fix add" \
+  --app-name "Gemini Connect" \
+  --acceptance "python3 -m unittest -v" \
+  --timeout 900 --json
+```
+
+- `--no-wait` 只入队；`--no-browser` 只入队并打印 trigger prompt，手动在 Gemini 打开。
+- `--acceptance` 在 `completed` 后由服务端真实执行；失败会打回 Gemini 重试。
+- 退出码：`0` completed、`2` failed、`3` needs_input、`4` needs_human、`5` timed_out、`10` service unavailable、`12` CDP unavailable、`15` rate_limited。
+- 任务总线保存在 `control.sqlite3`；CDP 仅回环，不经 daemon 暴露。此通道使用 Gemini 网页额度，不使用 Antigravity。
+
+---
+
 ## 远程认证与分层安全说明
 
 ### 默认模式：`secret-url`（256-bit 访问密钥）

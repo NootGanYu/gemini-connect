@@ -217,6 +217,39 @@ Key guarantees of the built-in templates:
 
 ---
 
+## Subagent Delegation: Drive Gemini Web from a Local Agent
+
+`gemini-connect delegate` turns a signed-in **Gemini Web** task chat into a subagent for Claude Code, Cursor, or any local host agent. The host enqueues a task; Gemini claims it through the existing MCP app, works with the normal Gemini Connect tools, and reports back through the task bus. The host waits for a compact JSON report and independently verifies the result.
+
+Requirements:
+- This build exposes **29 tools** in the Gemini Connect MCP app, including `get_pending_task` / `report_task_done`. After upgrading, refresh the Custom MCP App in Gemini Developer Mode.
+- Chrome 136+ with a dedicated profile and loopback CDP:
+
+  ```bash
+  open -na "Google Chrome" --args \
+    --remote-debugging-port=9222 \
+    --user-data-dir="$HOME/.gemini-connect-chrome-profile"
+  ```
+
+- Gemini Web logged in and in **Task** mode. On the first delegated tool group, choose **Always allow** for Write / Run command / Report task done.
+
+```bash
+gemini-connect delegate \
+  --project my-project \
+  --prompt-file .scratch/feat/gemini/task-01.md \
+  --title "fix add" \
+  --app-name "Gemini Connect" \
+  --acceptance "python3 -m unittest -v" \
+  --timeout 900 --json
+```
+
+- `--no-wait` enqueues only; `--no-browser` prints the trigger prompt for a manually opened Gemini chat.
+- `--acceptance` runs server-side after `completed`; failures are fed back to Gemini for retries.
+- Exit codes: `0` completed, `2` failed, `3` needs_input, `4` needs_human, `5` timed_out, `10` service unavailable, `12` CDP unavailable, `15` rate_limited.
+- The task bus lives in `control.sqlite3`; CDP is loopback-only and is not exposed through the daemon. This path uses your Gemini Web quota, not Antigravity.
+
+---
+
 ## Remote Authentication & Security Model
 
 ### Default: `secret-url` (256-bit Secret URL Token)

@@ -34,6 +34,7 @@ FILES = {
     "create_download_urls": "read",
 }
 POWER = {"shutdown_pc", "suspend_pc", "power_status", "cancel_power_request"}
+DELEGATION_TOOLS = {"get_pending_task", "report_task_done"}
 
 PERMISSION_PRESET_IDS = ("readonly", "standard", "full_trust")
 _BASE_POLICY_KEYS = ("read", "write", "delete", "push", "power")
@@ -483,6 +484,17 @@ class Resolver:
         elif action in POWER:
             project, _, checkout = self.projects.select(a.get("project"))
             paths, rights = [checkout], ("power",)
+        elif action in DELEGATION_TOOLS:
+            # These tools only read/write the delegation task bus, not project files.
+            # Requiring the project's read grant keeps them usable without an extra
+            # approval card while still enforcing the project boundary.
+            if a.get("project") and a["project"] not in self.projects.config["projects"]:
+                raise PermissionError(t("approval.scope.unknown_project", directory=self.store.directory))
+            project, spec, checkout = self.projects.select(a.get("project"), checkouts=checkouts)
+            paths = [checkout]
+            rights = ("read",)
+            detail = str(a.get("task_id", ""))
+            impact_args = {"task": detail}
         else:
             raise PermissionError(t("approval.scope.no_grant", directory=self.store.directory))
         if project_roots is None:

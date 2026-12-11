@@ -796,6 +796,30 @@ def main(argv=None):
     desktop = commands.add_parser("desktop", help="Launch the standalone desktop approval companion")
     desktop.add_argument("--no-tray", action="store_true", help="Close directly instead of minimizing to system tray")
     desktop.add_argument("--start-hidden", action="store_true", help="Start minimized in system tray")
+
+    delegate = commands.add_parser(
+        "delegate",
+        help="Delegate a task to a new Gemini web chat through the Gemini Connect MCP task bus",
+    )
+    prompt_group = delegate.add_mutually_exclusive_group(required=True)
+    prompt_group.add_argument("--prompt", help="Delegated task prompt")
+    prompt_group.add_argument("--prompt-file", type=Path, help="Read the delegated task prompt from a UTF-8 file")
+    delegate.add_argument("--project", default=None, help="Registered project name (defaults to the default project)")
+    delegate.add_argument("--title", default="", help="Short task title for the task bus")
+    delegate.add_argument("--wait", action="store_true", help="Wait for completion (default)")
+    delegate.add_argument("--no-wait", action="store_true", help="Only enqueue the task and return")
+    delegate.add_argument("--no-browser", action="store_true", help="Only enqueue; do not open or drive Gemini web")
+    delegate.add_argument("--timeout", type=float, default=900.0, help="Overall wait timeout in seconds (default 900)")
+    delegate.add_argument("--cdp-port", type=int, default=9222, help="Chrome DevTools remote debugging port")
+    delegate.add_argument("--app-name", default="Gemini Connect", help="Gemini Custom MCP App mention name")
+    delegate.add_argument("--ui-mode", choices=("task", "chat", "none"), default="task", help="Required Gemini UI mode")
+    delegate.add_argument("--acceptance", action="append", default=[], metavar="CMD",
+                          help="Server-side acceptance command; repeat for multiple checks")
+    delegate.add_argument("--acceptance-timeout", type=int, default=180, help="Per acceptance command timeout")
+    delegate.add_argument("--max-acceptance-attempts", type=int, default=3, help="Acceptance retry limit")
+    delegate.add_argument("--force", action="store_true", help="Cancel an active task for the same project")
+    delegate.add_argument("--json", action="store_true", help="Output the task report as JSON")
+
     for name in ("serve", "tunnel", "app"):
         help_text = {
             "serve": "Serve MCP locally",
@@ -859,6 +883,12 @@ def main(argv=None):
             _run_autostart(directory, args, parser)
         elif args.command == "setup":
             _run_setup(directory, args)
+        elif args.command == "delegate":
+            from .delegate_cli import run_delegate
+
+            code = run_delegate(directory, args)
+            if code:
+                parser.exit(code)
         elif args.command == "desktop":
             from .desktop_ui import run_desktop_companion
 
