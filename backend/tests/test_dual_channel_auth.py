@@ -299,7 +299,7 @@ class RemoteSecretUrlTests(unittest.TestCase):
         save_ui_lang_pref(self.state, "en")
         self.project = self.root / "demo"
         self.project.mkdir()
-        (self.project / "note.txt").write_text("secret-url payload\n", encoding="utf-8")
+        (self.project / "note.txt").write_bytes(b"secret-url payload\n")
         write_json(
             self.state / "projects.json",
             {

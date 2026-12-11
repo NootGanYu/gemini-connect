@@ -117,6 +117,9 @@ def build_path_guard(root: Path, bridge_dir: Path):
         sensitive.extend(Path(path) for path in ("/proc", "/sys", "/dev", "/run", "/etc", "/private/etc"))
         sensitive.extend((home / ".mozilla", home / ".local/share/keyrings", home / "Library"))
     blocked = tuple(path.resolve() for path in sensitive)
+    # Windows 的系统临时目录位于 %LOCALAPPDATA%\Temp，落在上面列出的受保护 AppData 内。
+    # 临时目录是任务与测试的合法工作区，不应被 AppData 保护规则一并拒绝。
+    scratch = Path(tempfile.gettempdir()).resolve()
     resolved_root = root.resolve() if root is not None else None
 
     def get_path(value: str) -> Path:
@@ -138,7 +141,11 @@ def build_path_guard(root: Path, bridge_dir: Path):
         bindings = path_bindings.get()
         if bindings is not None and bindings.setdefault(source, p) != p:
             raise PermissionError("A validated path changed during this operation.")
-        if (resolved_root is not None and not p.is_relative_to(resolved_root)) or any(p.is_relative_to(x) for x in blocked):
+        if (resolved_root is not None and not p.is_relative_to(resolved_root)) or any(
+            p.is_relative_to(x)
+            and not (p.is_relative_to(scratch) and scratch.is_relative_to(x))
+            for x in blocked
+        ):
             raise PermissionError("This path is outside the allowed filesystem.")
         return p
 

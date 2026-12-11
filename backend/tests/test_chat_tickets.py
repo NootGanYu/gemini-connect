@@ -71,10 +71,11 @@ class TicketlessContractTests(unittest.TestCase):
 
             cards = FileCards(store, "inst-1")
             self.assertEqual(cards.path_for("gbf_0123456789abcdef0123456789abcdef"), "/tmp/legacy.txt")
-            out = {"path": "/tmp/new.txt"}
+            new_path = str(Path(folder) / "new.txt")
+            out = {"path": new_path}
             cards.publish("read_file", out)
             self.assertEqual(len(out["file_cards"]), 1)
-            self.assertEqual(cards.path_for(out["file_cards"][0]["fileRef"]), "/tmp/new.txt")
+            self.assertEqual(cards.path_for(out["file_cards"][0]["fileRef"]), new_path)
 
             with store.tx() as db:
                 cid = store.start_tool_call(db, "inst-1", "demo", "read_file", summary="new.txt")

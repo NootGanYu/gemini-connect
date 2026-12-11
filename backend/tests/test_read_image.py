@@ -37,7 +37,12 @@ class ReadImageTests(unittest.IsolatedAsyncioTestCase):
         state.mkdir()
         outside = root / "unregistered.png"
         outside.write_bytes(PNG)
-        (self.project / "escape.png").symlink_to(outside)
+        try:
+            (self.project / "escape.png").symlink_to(outside)
+            self.symlink_created = True
+        except OSError:
+            # Windows 普通账户默认没有创建符号链接的特权；其余用例仍应运行。
+            self.symlink_created = False
         (self.project / "ok.png").write_bytes(PNG)
         (self.project / "fake.png").write_text("not an image")
         registry = {"default": "demo", "projects": {
@@ -104,7 +109,10 @@ class ReadImageTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_outside_project_and_symlink_are_denied(self):
         engine = self.make_engine()
-        for path in ("escape.png", str(self.project.parent / "unregistered.png")):
+        paths = [str(self.project.parent / "unregistered.png")]
+        if self.symlink_created:
+            paths.insert(0, "escape.png")
+        for path in paths:
             with self.subTest(path=path), self.assertRaises(PermissionError):
                 await engine.call("fixture-link", "read_image", {"path": path})
 
