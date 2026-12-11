@@ -67,7 +67,9 @@ To use the graphical **Desktop Companion** (`gemini-connect app` / `gemini-conne
 bash scripts/install.sh --desktop
 ```
 
-This installs the `desktop` extra and copies the complete UI source tree (`extension/src`, including `i18n.js` and `locales/`) plus the built-in Skill into the persistent install directory (`<state>/install/ui_assets`, e.g. `~/Library/Application Support/Gemini Connect/install/ui_assets` on macOS). The assets live outside site-packages, so a later plain `bash scripts/install.sh` re-install does not remove them, and `gemini-connect desktop` works without setting `GEMINI_CONNECT_UI_DIR`. Alternatively, install the extra manually into the virtualenv:
+This installs the `desktop` extra and copies the complete UI source tree (`extension/src`, including `i18n.js` and `locales/`) plus the built-in Skill into the persistent install directory (`<state>/install/ui_assets`, e.g. `~/Library/Application Support/Gemini Connect/install/ui_assets` on macOS). The assets live outside site-packages, so a later plain `bash scripts/install.sh` re-install does not remove them, and `gemini-connect desktop` works without setting `GEMINI_CONNECT_UI_DIR`.
+
+On macOS the installer also creates `~/Applications/Gemini Connect.app`. Launching it from Finder, Launchpad, or Spotlight shows **Gemini Connect** in the Dock; running `gemini-connect app` or `gemini-connect desktop` from a terminal hands off to the same app automatically. Set `GEMINI_CONNECT_NO_MACOS_APP=1` to keep the plain-Python behavior (the Dock then shows the interpreter name, e.g. `python3.13`). Alternatively, install the extra manually into the virtualenv:
 
 ```bash
 # Example on macOS (dependencies only; then point GEMINI_CONNECT_UI_DIR at extension/src):

@@ -895,6 +895,11 @@ def main(argv=None):
             if code:
                 parser.exit(code)
         elif args.command == "desktop":
+            from .macos_app import relaunch as relaunch_macos_app
+
+            if relaunch_macos_app(argv):
+                print("Opened Gemini Connect.app (set GEMINI_CONNECT_NO_MACOS_APP=1 to stay in the terminal).")
+                return
             from .desktop_ui import run_desktop_companion
 
             run_desktop_companion(
@@ -903,6 +908,11 @@ def main(argv=None):
                 start_hidden=args.start_hidden,
             )
         elif args.command == "app":
+            from .macos_app import relaunch as relaunch_macos_app
+
+            if relaunch_macos_app(argv):
+                print("Opened Gemini Connect.app (set GEMINI_CONNECT_NO_MACOS_APP=1 to stay in the terminal).")
+                return
             prior = signal.signal(signal.SIGTERM, terminate)
             try:
                 run_app(directory, args)

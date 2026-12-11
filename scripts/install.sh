@@ -92,6 +92,10 @@ sync_desktop_assets() {
 
 if $install_desktop; then
     sync_desktop_assets "$repo" "$venv/bin/python"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        desktop_app=$("$venv/bin/python" -c 'from gemini_connect.macos_app import ensure_app; print(ensure_app())')
+        printf 'Desktop app: %s\n' "$desktop_app"
+    fi
 fi
 
 command_path="$bin_dir/gemini-connect"

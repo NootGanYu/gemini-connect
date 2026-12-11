@@ -65,7 +65,9 @@ bash scripts/install.sh
 bash scripts/install.sh --desktop
 ```
 
-它会安装 `desktop` 依赖，并把完整的界面源码树（`extension/src`，含 `i18n.js` 与 `locales/`）及内置 Skill 复制到持久化安装目录（`<state>/install/ui_assets`，例如 macOS 上是 `~/Library/Application Support/Gemini Connect/install/ui_assets`）。静态资源不在 site-packages 内，因此之后执行普通的 `bash scripts/install.sh` 重装不会将其抹掉，`gemini-connect desktop` 无需设置 `GEMINI_CONNECT_UI_DIR` 即可启动。也可以手动为该虚拟环境安装依赖（备选方式）：
+它会安装 `desktop` 依赖，并把完整的界面源码树（`extension/src`，含 `i18n.js` 与 `locales/`）及内置 Skill 复制到持久化安装目录（`<state>/install/ui_assets`，例如 macOS 上是 `~/Library/Application Support/Gemini Connect/install/ui_assets`）。静态资源不在 site-packages 内，因此之后执行普通的 `bash scripts/install.sh` 重装不会将其抹掉，`gemini-connect desktop` 无需设置 `GEMINI_CONNECT_UI_DIR` 即可启动。
+
+在 macOS 上，安装器还会生成 `~/Applications/Gemini Connect.app`。从 Finder、Launchpad 或 Spotlight 启动时，Dock 中显示为 **Gemini Connect**；在终端执行 `gemini-connect app` / `gemini-connect desktop` 也会自动转交给同一个 App。设置 `GEMINI_CONNECT_NO_MACOS_APP=1` 可保留纯 Python 进程模式（此时 Dock 显示解释器名，如 `python3.13`）。也可以手动为该虚拟环境安装依赖（备选方式）：
 
 ```bash
 # macOS 示例（仅安装依赖；之后需将 GEMINI_CONNECT_UI_DIR 指向 extension/src）：
