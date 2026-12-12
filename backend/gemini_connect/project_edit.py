@@ -152,11 +152,136 @@ def _format_line_snippet(lines, start_idx, end_idx, *, max_lines=6, max_chars=40
     return f" Closest lines ({span}):\n" + "\n".join(rendered)
 
 
+def _leading_ws(line):
+    return line[:len(line) - len(line.lstrip(" \t"))]
+
+
+def _find_indented_block_matches(original, offsets, needle, start_line=None, *, limit=None):
+    if not needle.strip():
+        return []
+    has_trailing_nl = needle.endswith("\n")
+    needle_lines = (needle[:-1] if has_trailing_nl else needle).split("\n")
+    win = len(needle_lines)
+    if win == 0:
+        return []
+    lines = re.findall(r"[^\n]*\n|[^\n]+$", original)
+    if win > len(lines):
+        return []
+
+    needle_specs = [(ln.strip(" \t"), _leading_ws(ln)) for ln in needle_lines]
+    needle_indents = [ws for core, ws in needle_specs if core]
+    if not needle_indents:
+        return []
+    needle_base = min(needle_indents, key=len)
+    if any(not ws.startswith(needle_base) for ws in needle_indents):
+        return []
+    needle_rel = [ws[len(needle_base):] for ws in needle_indents]
+
+    if start_line is not None:
+        if start_line < 1 or start_line - 1 > len(lines) - win:
+            return []
+        idx_range = (start_line - 1,)
+    else:
+        idx_range = range(0, len(lines) - win + 1)
+
+    found = []
+    for idx in idx_range:
+        last_idx = idx + win - 1
+        if has_trailing_nl and not lines[last_idx].endswith("\n"):
+            continue
+        cand_indents = []
+        matched = True
+        for k, (needle_core, _) in enumerate(needle_specs):
+            cand_no_nl = lines[idx + k].rstrip("\r\n")
+            cand_core = cand_no_nl.strip(" \t")
+            if not needle_core:
+                if cand_core:
+                    matched = False
+                    break
+            else:
+                if cand_core != needle_core:
+                    matched = False
+                    break
+                cand_indents.append(_leading_ws(cand_no_nl))
+        if not matched:
+            continue
+        cand_base = min(cand_indents, key=len)
+        if any(not ws.startswith(cand_base) for ws in cand_indents):
+            continue
+        if [ws[len(cand_base):] for ws in cand_indents] != needle_rel:
+            continue
+        span_start = offsets[idx]
+        last_raw = lines[last_idx]
+        span_end = offsets[last_idx] + (len(last_raw) if has_trailing_nl else len(last_raw.rstrip("\r\n")))
+        found.append((span_start, span_end, idx + 1, needle_base, cand_base))
+        if limit is not None and len(found) >= limit:
+            break
+    return found
+
+
+def _reindent_replacement(new_text, needle_base, cand_base):
+    normalized = new_text.replace("\r\n", "\n")
+    if not normalized or needle_base == cand_base:
+        return normalized
+    parts = normalized.split("\n")
+    non_empty = [p for p in parts if p.strip(" \t")]
+    if not non_empty:
+        return normalized
+    if all(p.startswith(needle_base) for p in non_empty):
+        return "\n".join(
+            (cand_base + p[len(needle_base):]) if p.strip(" \t") else p
+            for p in parts
+        )
+    if cand_base.startswith(needle_base):
+        extra = cand_base[len(needle_base):]
+        return "\n".join((extra + p) if p.strip(" \t") else p for p in parts)
+    if needle_base.startswith(cand_base):
+        drop = needle_base[len(cand_base):]
+        if all(p.startswith(drop) for p in non_empty):
+            return "\n".join(p[len(drop):] if p.strip(" \t") else p for p in parts)
+    return None
+
+
+def _search_closest_window(lines, norm_needle, win, lo, hi):
+    best_score = 0.0
+    best_offset = 0
+    if not norm_needle or lo >= hi:
+        return best_score, best_offset
+    norm_lines = [line.strip() for line in lines[lo:hi]]
+    window_count = max(1, len(norm_lines) - win + 1)
+    for offset in range(window_count):
+        candidate = "\n".join(norm_lines[offset:offset + win])
+        matcher = difflib.SequenceMatcher(None, norm_needle, candidate)
+        if matcher.quick_ratio() <= best_score:
+            continue
+        score = matcher.ratio()
+        if score > best_score:
+            best_score = score
+            best_offset = offset
+    return best_score, lo + best_offset
+
+
 def _closest_lines_hint(original, offsets, needle, exact_pattern, fallback_pattern, start_line=None):
+    if "\n" not in needle and "\\n" in needle:
+        unescaped = needle.replace("\\r\\n", "\n").replace("\\n", "\n")
+        unescaped_pat = re.compile(r"\r?\n".join(re.escape(s) for s in unescaped.split("\n")))
+        hits = _match_line_numbers(unescaped_pat, original, offsets)
+        if not hits:
+            fb = _trailing_ws_pattern(unescaped)
+            if fb is not None:
+                hits = _match_line_numbers(fb, original, offsets)
+        if not hits:
+            hits = [item[2] for item in _find_indented_block_matches(original, offsets, unescaped, limit=5)]
+        if hits:
+            locs = ", ".join(str(n) for n in hits)
+            return f' old_text contains literal "\\n" escapes instead of real newlines (unescaped match at line(s) {locs}).'
     if start_line is not None:
         other = _match_line_numbers(exact_pattern, original, offsets)
         if not other and fallback_pattern is not None:
             other = _match_line_numbers(fallback_pattern, original, offsets)
+        if not other:
+            indented = _find_indented_block_matches(original, offsets, needle, limit=5)
+            other = [item[2] for item in indented]
         if other:
             locs = ", ".join(str(n) for n in other)
             return f" Found match at line(s) {locs} instead of start_line {start_line}."
@@ -165,29 +290,18 @@ def _closest_lines_hint(original, offsets, needle, exact_pattern, fallback_patte
         return ""
     needle_lines = needle.splitlines() or [needle]
     win = max(1, min(len(needle_lines), 12))
+    norm_needle = "\n".join(line.strip() for line in needle_lines[:win])
+    full_hi = min(len(lines), 2000)
     if start_line is not None:
         lo = max(0, start_line - 1 - 40)
         hi = min(len(lines), start_line - 1 + 40 + win)
+        best_score, best_start = _search_closest_window(lines, norm_needle, win, lo, hi)
+        if best_score < 0.45 and (lo > 0 or hi < full_hi):
+            best_score, best_start = _search_closest_window(lines, norm_needle, win, 0, full_hi)
     else:
-        lo = 0
-        hi = min(len(lines), 2000)
-    norm_needle = "\n".join(line.strip() for line in needle_lines[:win])
-    if norm_needle and lo < hi:
-        norm_lines = [line.strip() for line in lines[lo:hi]]
-        best_score = 0.0
-        best_offset = 0
-        window_count = max(1, len(norm_lines) - win + 1)
-        for offset in range(window_count):
-            candidate = "\n".join(norm_lines[offset:offset + win])
-            matcher = difflib.SequenceMatcher(None, norm_needle, candidate)
-            if matcher.quick_ratio() <= best_score:
-                continue
-            score = matcher.ratio()
-            if score > best_score:
-                best_score = score
-                best_offset = offset
-        if best_score >= 0.45:
-            return _format_line_snippet(lines, lo + best_offset, lo + best_offset + win)
+        best_score, best_start = _search_closest_window(lines, norm_needle, win, 0, full_hi)
+    if best_score >= 0.45:
+        return _format_line_snippet(lines, best_start, best_start + win)
     if start_line is not None and 1 <= start_line <= len(lines):
         return _format_line_snippet(lines, start_line - 1, start_line - 1 + win)
     return ""
@@ -215,34 +329,55 @@ def make_edit(original, edits, *, include_hints=True):
                 if fb_match and (edit.start_line is None or fb_match.start() < end):
                     active_pattern = fallback
                     match = fb_match
-        if not match or (edit.start_line is not None and match.start() >= end):
+        span_start = span_end = None
+        replacement_text = edit.new_text.replace("\r\n", "\n")
+        if match and (edit.start_line is None or match.start() < end):
+            second = active_pattern.search(original, match.start() + 1)
+            if second and (edit.start_line is None or second.start() < end):
+                if include_hints:
+                    line_nums = _match_line_numbers(
+                        active_pattern, original, offsets, beg, end if edit.start_line is not None else None
+                    )
+                    if len(line_nums) == 1:
+                        locs = f" (multiple matches on line {line_nums[0]})"
+                    elif line_nums:
+                        locs = f" (matches lines {', '.join(str(n) for n in line_nums)})"
+                    else:
+                        locs = ""
+                else:
+                    locs = ""
+                raise ValueError(f"Edit {i}: old_text is ambiguous{locs}; include context or a start_line.")
+            span_start, span_end = match.start(), match.end()
+        else:
+            indented = _find_indented_block_matches(
+                original, offsets, needle, edit.start_line, limit=5
+            )
+            if len(indented) > 1:
+                if include_hints:
+                    locs = f" (matches lines {', '.join(str(item[2]) for item in indented)})"
+                else:
+                    locs = ""
+                raise ValueError(f"Edit {i}: old_text is ambiguous{locs}; include context or a start_line.")
+            if len(indented) == 1:
+                cand_start, cand_end, _, needle_base, cand_base = indented[0]
+                reindented = _reindent_replacement(edit.new_text, needle_base, cand_base)
+                if reindented is not None:
+                    span_start, span_end = cand_start, cand_end
+                    replacement_text = reindented
+        if span_start is None:
             hint = (
                 _closest_lines_hint(original, offsets, needle, pattern, fallback, edit.start_line)
                 if include_hints else ""
             )
             raise ValueError(f"Edit {i}: old_text does not match; read_lines again.{hint}")
-        second = active_pattern.search(original, match.start() + 1)
-        if second and (edit.start_line is None or second.start() < end):
-            if include_hints:
-                line_nums = _match_line_numbers(
-                    active_pattern, original, offsets, beg, end if edit.start_line is not None else None
-                )
-                if len(line_nums) == 1:
-                    locs = f" (multiple matches on line {line_nums[0]})"
-                elif line_nums:
-                    locs = f" (matches lines {', '.join(str(n) for n in line_nums)})"
-                else:
-                    locs = ""
-            else:
-                locs = ""
-            raise ValueError(f"Edit {i}: old_text is ambiguous{locs}; include context or a start_line.")
         # Preserve the local newline convention even when the client supplied LF.
-        line_idx = bisect.bisect_right(offsets, match.start()) - 1
+        line_idx = bisect.bisect_right(offsets, span_start) - 1
         nearby = original[offsets[line_idx]:offsets[line_idx+1]] if line_idx+1 < len(offsets) else original
-        sample = match.group() if "\n" in match.group() else nearby
+        matched_text = original[span_start:span_end]
+        sample = matched_text if "\n" in matched_text else nearby
         first_nl = sample.find("\n")
         sep = "\r\n" if first_nl > 0 and sample[first_nl-1] == "\r" else "\n"
-        spans.append((match.start(), match.end(), edit.new_text.replace("\r\n", "\n").replace("\n", sep)))
+        spans.append((span_start, span_end, replacement_text.replace("\n", sep)))
     parts, last = [], 0
     for a, b, value in sorted(spans):
         if a < last:
