@@ -7,8 +7,11 @@ is attempted automatically through CDP; anything requiring human consent
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import secrets
+import unicodedata
 import shutil
 import subprocess
 import sys
@@ -19,7 +22,7 @@ from urllib.parse import urlsplit
 from . import connector_store as cs
 from .config import load_config
 from .delegate_sessions import GEMINI_HOME, SessionStore, is_gemini_url, make_record
-from .settings import read_json
+from .settings import read_json, state_lock, validate_https_origin, write_json
 
 # Opening the connector settings: the CLI never hardcodes a guessed Gemini
 # settings URL. It opens Gemini and tries the "Manage connected apps" entry in
@@ -60,6 +63,173 @@ def _stable_origin(directory: Path) -> str:
             "Quick Tunnel origins change on restart; use a Named Tunnel or self-hosted origin for stable connectors.",
         )
     return origin
+
+
+def _web_binding(directory: Path, project: str, *, register_name: bool = False) -> tuple:
+    """Resolve the live endpoint, never the saved proxy config or shared URL."""
+    from .native_host import health
+
+    registry = read_json(directory / 'projects.json', {})
+    spec = registry.get('projects', {}).get(project)
+    if not project or not isinstance(spec, dict) or not spec.get('root'):
+        raise ConnectorError('unknown_project')
+    origin, service = health(directory)
+    if not origin or service.get('origin') != origin:
+        raise ConnectorError('service_unavailable')
+    if service.get('remoteEnabled') is not True or service.get('authMode') != 'secret-url':
+        raise ConnectorError('remote_secret_url_required')
+    try:
+        origin = validate_https_origin(origin)
+    except ValueError:
+        raise ConnectorError('unstable_origin') from None
+    if urlsplit(origin).hostname.endswith('trycloudflare.com'):
+        raise ConnectorError('unstable_origin')
+
+    # A legacy top-level token only counts if explicitly bound to this project.
+    token = cs.resolved_project_token(directory, project)
+    bindings = cs.token_bindings(directory)
+    matches = [b for b in bindings if b.project == project]
+    raw = cs.read_secret_config(directory)
+    values = [raw.get('token')] + [r.get('token') for r in raw.get('projects', {}).values()
+                                   if isinstance(r, dict)]
+    if (not token or values.count(token) != 1 or len(matches) != 1 or matches[0].token != token
+            or matches[0].cid != cs.project_connection_id(project)):
+        raise ConnectorError('project_binding_required')
+
+    # Don't overwrite malformed metadata via the store's tolerant reader.
+    records = read_json(directory / cs.CONNECTORS_FILENAME, {'projects': {}})['projects']
+    record = records.get(project)
+    name = (cs.connector_name(directory, project) if project in records
+            else cs.default_connector_name(project, registry.get('default')))
+    if (not name or any(ord(c) < 32 for c in name) or any(b.token in name or b.token in project for b in bindings)
+            or any(not isinstance(r, dict) or not isinstance(r.get('name'), str) or not r['name'].strip()
+                   for r in records.values())):
+        raise ConnectorError('invalid_connector_metadata')
+
+    def key(text):
+        return ' '.join(unicodedata.normalize('NFKC', text).casefold().split())
+
+    if any(key(r['name']) == key(name) for other, r in records.items() if other != project):
+        raise ConnectorError('duplicate_name')
+    if record is None and register_name:
+        record = cs.write_connector(directory, project, {
+            'name': name, 'originHint': origin, 'tokenSource': 'legacy' if raw.get('token') == token else 'project',
+            'verifiedAt': 0, 'lastVerify': '',
+        })
+    if record is None or cs.connector_name(directory, project) != name:
+        raise ConnectorError('connector_changed')
+    return name, f'{origin}/mcp/{token}', spec['root'], bool(record.get('verifiedAt') or record.get('lastVerify') == 'ok')
+
+
+def prepare_web_connector(directory: Path, project: str, browser: str, *, cdp_port: int = 9222) -> dict:
+    """Explicit, post-approval init only. Never issue credentials or dispatch a task.
+
+    Old and new connectors require a unique @ option AND an independent live
+    settings readback of the exact project endpoint. A historical verify, a
+    submit receipt or a checkpoint alone is never enough. The caller still
+    gates the real probe on live permissions and verifies its audit/lease.
+    """
+    if browser not in ('ego', 'cdp'):
+        return {'ok': False, 'reason': 'invalid_browser'}
+    if browser == 'cdp' and (type(cdp_port) is not int or not 1 <= cdp_port <= 65535):
+        return {'ok': False, 'reason': 'invalid_cdp_port'}
+    if not (directory / 'projects.json').is_file():
+        return {'ok': False, 'reason': 'state_not_initialized'}
+    # A separate lock: the daemon owns the top-level instance lock. Serialize
+    # name registration and the write-ahead submit barrier across both drivers.
+    base = directory / 'web_connectors'
+    try:
+        with state_lock(base):
+            return _prepare_web(directory, base, project, browser, cdp_port)
+    except ConnectorError as exc:
+        return {'ok': False, 'reason': exc.reason}
+    except ValueError:
+        return {'ok': False, 'reason': 'busy_or_invalid_state'}
+    except Exception:
+        # Neither driver errors nor subprocess output are safe for CLI JSON.
+        return {'ok': False, 'reason': 'connector_unavailable'}
+
+
+def _prepare_web(directory, base, project, browser, cdp_port):
+    from .connector_ego import ConnectorPage
+
+    path = base / (hashlib.sha256(project.encode()).hexdigest() + '.json')
+    previous = read_json(path, None)
+    if path.exists() and (not isinstance(previous, dict) or type(previous.get('observeOnly')) is not bool):
+        raise ConnectorError('invalid_checkpoint')
+    binding = _web_binding(directory, project, register_name=True)
+    name, url, root, historical = binding
+    digest = hashlib.sha256(json.dumps([project, root, name, url]).encode()).hexdigest()
+    state = {'binding': digest, 'observeOnly': historical, 'space': secrets.token_hex(12)}
+    if previous:
+        state['observeOnly'] |= previous['observeOnly'] or previous.get('binding') != digest
+        state['space'] = previous['space']
+
+    def save(phase):
+        state['phase'] = phase
+        write_json(path, state, mode=0o600)
+
+    def recheck():
+        if _web_binding(directory, project) != binding:
+            raise ConnectorError('binding_changed')
+
+    def stop(reason):
+        if reason in ('duplicate_name', 'binding_unconfirmed', 'submission_uncertain'):
+            state['observeOnly'] = True
+        save(reason)
+        return {'ok': False, 'reason': reason}
+
+    save('checking')
+    page = ConnectorPage(directory, project, browser, cdp_port, state['space'], name, url)
+    try:
+        for attempt in range(2):
+            menu = page.step('start')
+            if menu != 'focused':
+                return stop(menu)
+            listed = page.step('menu')
+            if listed not in ('listed', 'missing'):
+                return stop(listed)
+            if listed == 'listed':
+                state['observeOnly'] = True
+            save(listed)
+            status = page.step('inspect')
+            if status == 'details':
+                status = page.step('details')
+            if status == 'matched':
+                state['observeOnly'] = True
+                if listed != 'listed':
+                    return stop('mention_missing')
+                recheck()
+                page.finish()
+                save('probe_possible')
+                return {'ok': True, 'reason': 'probe_possible', 'expected_cid': cs.project_connection_id(project)}
+            if status != 'absent':
+                return stop(status)
+            if state['observeOnly'] or attempt:
+                return stop('binding_unconfirmed')
+            recheck()
+            status = page.step('open')
+            if status != 'opened':
+                return stop(status)
+            save('opened')
+            status = page.step('form')
+            if status != 'ready':
+                return stop(status)
+            recheck()
+            # Persist BEFORE the first secret-bearing operation. Even loss of
+            # the entire process now permits only inspection, never resubmit.
+            state['observeOnly'] = True
+            save('submission_uncertain')
+            status = page.step('submit')
+            if status != 'submitted':
+                return stop(status)
+            status = page.step('after')
+            if status != 'created':
+                return stop(status)
+            save('submitted')
+        return stop('binding_unconfirmed')
+    finally:
+        page.close()
 
 
 def setup_project_connector(
@@ -552,6 +722,7 @@ __all__ = [
     "copy_to_clipboard",
     "full_url",
     "list_connectors",
+    "prepare_web_connector",
     "remove_connector",
     "setup_project_connector",
     "try_autofill",

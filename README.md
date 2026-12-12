@@ -223,6 +223,8 @@ Key guarantees of the built-in templates:
 
 `gemini-connect delegate` turns a signed-in **Gemini Web** task chat into a subagent for Claude Code, Cursor, or any local host agent. The host enqueues a task; Gemini claims it through the existing MCP app, works with the normal Gemini Connect tools, and reports back through the task bus. The host waits for a compact JSON report and independently verifies the result.
 
+**Codex Desktop session resumption:** run `gemini-connect codex doctor` first, then use `gemini-connect codex verify` to verify access when needed, or `gemini-connect codex delegate` after readiness checks and receipt preparation. Completion reaches the original session through `codex queue`; run `gemini-connect codex receive` only for the registered job and one-time ticket, then independently review and consume the receipt. Do not mix the legacy `--continue` / `--finish` commands below with the new receipt flow; use the `--receipt` protocol for revisions and cleanup.
+
 Requirements:
 - This build exposes **29 tools** in the Gemini Connect MCP app, including `get_pending_task` / `report_task_done`. After upgrading, refresh the Custom MCP App in Gemini Developer Mode.
 - **`--browser ego`**: use the `ego-browser` CLI and a signed-in ego lite session. Each initial task gets its own space. The CDP setup below is for the default driver.
@@ -317,7 +319,7 @@ gemini-connect setup --mode self_hosted --origin https://mcp.example.com --auth 
 Both the **Desktop Companion** (`gemini-connect app` / `gemini-connect desktop`) and the **Browser Extension Side Panel** share the same 3-view interface:
 
 1. **Connect** — Live daemon status indicator & start/stop, **Local Gemini CLI (Recommended)** card (one-click setup & `delegate_cli` / `desktop_approval` toggle), **Remote Web / Desktop** card (Proxy Setup Wizard, copy MCP URL, rotate secret, File Cards mode), and OAuth pairing (shown only in `oauth` mode).
-2. **Workspaces** — Add/remove local folders, switch connection identity (`local-cli` vs remote), apply **3 beginner permission presets** — **Read-only**, **Standard Dev**, and **Full Trust** — or expand the fine-grained matrix (`read`, `write`, `delete`, `push`, `command`, `tasks`, `plugins`, `power`).
+2. **Workspaces** — Add/remove local folders, automatically select each workspace’s remote connector (choose only when multiple remote grants apply), apply **3 beginner permission presets** — **Read-only**, **Standard Dev**, and **Full Trust** — or expand the fine-grained matrix (`read`, `write`, `delete`, `push`, `command`, `tasks`, `plugins`, `power`).
 3. **Activity** — Pending approval cards pinned at the top with diff/command preview, **Global Owner Notes** input (delivered to subsequent tool calls via `_owner_messages`), one-click stop for active commands/tasks, and searchable audit history.
 
 ### Slim Web Overlay & `GC_FILES_V1` File Cards

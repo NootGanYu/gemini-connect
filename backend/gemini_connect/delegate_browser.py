@@ -224,12 +224,21 @@ PROBE_JS = f"""
   const buttons = [...document.querySelectorAll('button,[role="button"]')].filter(isVisible);
   const allow = /^(allow|allow once|allow this time|always allow|\\u5141\\u8bb8|\\u5141\\u8a31|\\u4e00\\u5f8b\\u5141\\u8bb8|\\u59cb\\u7ec8\\u5141\\u8bb8)$/;
   const deny = /^(don't allow|do not allow|deny|decline|reject|\\u4e0d\\u5141\\u8bb8|\\u62d2\\u7edd|\\u62d2\\u7d55)$/;
-  const allowButton = buttons.find((el) => allow.test(buttonText(el)));
-  const denyButton = buttons.find((el) => deny.test(buttonText(el)));
+  const enabled = (el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+  const allowButton = buttons.find((el) => enabled(el) && allow.test(buttonText(el)));
+  const denyButton = buttons.find((el) => enabled(el) && deny.test(buttonText(el)));
   const approvalCards = [...document.querySelectorAll(
     'remy-confirmation-card-v2, gem-banner.remy-confirmation-card-v2'
   )];
-  const approvalCard = approvalCards.some((el) => /let gemini use|choose to let gemini|\\u8ba9 gemini \\u4f7f\\u7528|\\u5141\\u8bb8 gemini/i.test(el.textContent || ''));
+  const approvalCard = approvalCards.filter(isVisible).some((el) => {{
+    if (!/let gemini use|choose to let gemini|\\u8ba9 gemini \\u4f7f\\u7528|\\u5141\\u8bb8 gemini/i.test(el.textContent || '')) return false;
+    // Completed Gemini tasks retain the entire card, including disabled
+    // buttons. Unknown or partially rendered controls must still block.
+    const choices = [...el.querySelectorAll('button,[role="button"]')].filter(isVisible);
+    const decisions = choices.filter(b => allow.test(buttonText(b)) || deny.test(buttonText(b)));
+    return !decisions.some(b => allow.test(buttonText(b))) ||
+      !decisions.some(b => deny.test(buttonText(b))) || decisions.some(enabled);
+  }});
   const login = location.href.includes('accounts.google.com') || location.href.includes('servicelogin');
   const loginCta = [...document.querySelectorAll('button,a')].some((el) => isVisible(el)
     && /^(sign in|\\u767b\\u5f55|\\u767b\\u5165)$/.test(buttonText(el)));

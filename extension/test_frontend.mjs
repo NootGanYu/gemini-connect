@@ -1055,7 +1055,84 @@ function makeDoc(...cards) {
   }
 }
 
-// ---------- 测试 6：首页 ↔ 对话页往返穿梭动画（含隐藏旧节点过滤与跨刷新坐标接力） ----------
+// The in-page overlay receives raw dashboard.get, just like the side panel.
+{
+  const doc = makeDoc(new MockElement("div", { "data-gemini-connect-composer": "1" }));
+  const alpha = "remote-secret:alpha", beta = "remote-secret:beta";
+  const dash = {
+    service: { state: "ready", remoteEnabled: true }, enforcement: "active", authMode: "secret-url",
+    mode: "local", plugins: [], capabilities: {command:true}, pendingCount: 0, activeCalls: [],
+    projects: [{ id: "alpha", path:"/alpha", tasks:[], isDefault:true }, { id:"beta",path:"/beta",tasks:[] }],
+    connections: ["local-cli", beta, alpha].map(id => ({id, label:id})),
+    secretConnectionIds:[alpha,beta], sharedSecretAvailable:false,
+    connectors:[{project:"alpha",name:"Alpha app"},{project:"beta",name:"Beta app"}],
+    policies: ["alpha","beta"].map((projectId,i) => ({projectId,revision:i+3, policy:{
+      connectionId:"remote-secret:"+projectId, read:"allow", write:"ask", delete:"ask",
+      push:"deny", power:"deny",command:"ask",tasks:{},plugins:{},commandAllowPrefixes:[],
+    }})),
+  };
+  const saves = [];
+  let deferred, rejectSave = false;
+  const transport = {
+    mode:"extension", getDashboard: async () => structuredClone(dash),
+    listActivity:async()=>({items:[]}),listApprovals:async()=>({items:[]}),
+    getSkipWebConsent:async()=>false,setSkipWebConsent:async()=>{},
+    saveProjectPolicy:async(projectId,policy,revision)=>{
+      saves.push([projectId,policy.connectionId,revision]);
+      if(policy.connectionId !== "remote-secret:"+projectId) throw new Error("project_bound");
+      if(rejectSave) throw new Error("save failed");
+      if(deferred)await deferred;
+      return {projectId,policy,revision:revision+1};
+    }
+  };
+  const ov=mountGeminiConnectOverlay({transport,shadowMode:"open"});
+  const tick=()=>new Promise(r=>setTimeout(r,25));
+  const top=doc.querySelector('[data-gemini-connect-host="top"]')._shadow;
+  const change=(index)=>{
+    top.querySelector(".gc-proj-trigger").click();
+    top.querySelectorAll(".gc-proj-item")[index].click();
+  };
+  const confirm=()=>{
+    top.querySelector('[data-auto="true"]').click();
+    const check=top.querySelector(".gc-risk-check").children.find(c=>c.tagName==="INPUT");
+    check.checked=true;
+    check.dispatchEvent({type:"change"});
+    top.querySelectorAll("button").find(b=>b.className.includes("gc-btn-danger")).click();
+  };
+  try {
+    await tick();
+    ov.openDrawer("settings");
+    confirm();
+    await tick();
+    assert.deepEqual(saves[0],["alpha",alpha,3],"selected project must save to its own connector, not the first remote one");
+    change(1);
+    top.querySelectorAll(".gc-mode-card")[0].click();
+    await tick();
+    assert.deepEqual(saves[1],["beta",beta,4]);
+    change(0);
+    let release;
+    deferred=new Promise(r=>{release=r;});
+    confirm();
+    change(1);
+    release();
+    await tick();
+    assert.equal(top.querySelector(".gc-toggle-pill")?.getAttribute("aria-checked"),"false","a late save must not enable another project's web confirmation");
+    deferred=null;
+    rejectSave=true;
+    confirm();
+    await tick();
+    assert.equal(top.querySelector(".gc-toggle-pill")?.getAttribute("aria-checked"),"false");
+    assert.ok(top.textContent.includes("save failed"));
+    dash.connections=[{id:"local-cli"},{id:alpha},{id:"remote-secret"}];
+    dash.secretConnectionIds=[alpha,beta,"remote-secret"];
+    await ov.refresh(false);
+    assert.equal(top.querySelector(".gc-mode-card"),null,"do not save a project policy to a stale or shared identity while its binding is pending");
+    assert.equal(top.querySelector(".gc-risk-check"),null);
+    assert.equal(saves.length,4);
+  } finally { ov.destroy(); }
+}
+
+// ---------- 测试 6：顶部灵动岛在首页、会话、无输入框列表与整页刷新时保持原位 ----------
 {
   const origRaf = globalThis.requestAnimationFrame;
   const origCancelRaf = globalThis.cancelAnimationFrame;
@@ -1169,7 +1246,7 @@ function makeDoc(...cards) {
     const bottomHost = doc.querySelector('[data-gemini-connect-host="bottom"]');
     assert.equal(parseTranslateY(bottomHost), 14, "首页应停泊在顶部 14px");
 
-    // 6A. 首页 -> 开始新会话：应向下展开穿梭至底部
+    // 6A. 开始新会话，输入框到底部时灵动岛仍在顶部
     modeBar.remove();
     const userTurn = new MockElement("user-query", {}, "你好");
     userTurn._rect = { left: 320, top: 120, width: 720, height: 48, right: 1040, bottom: 168 };
@@ -1178,44 +1255,24 @@ function makeDoc(...cards) {
     globalThis.location.pathname = "/app/chat-1";
     emitWin("popstate");
 
-    const downYs = [];
-    for (let i = 0; i < 65; i++) {
-      stepFrames(1);
-      downYs.push(parseTranslateY(bottomHost));
-    }
-    assert.ok(downYs.some((y) => y > 80 && y < 780), `去程应有清晰中间飞行帧，实测: ${downYs.slice(0, 12).join(",")}`);
-    assert.ok(parseTranslateY(bottomHost) >= 840, `去程落地应在底部，实际: ${parseTranslateY(bottomHost)}`);
-    assert.equal(parseWidth(bottomHost), 720, "去程落地宽度应对齐输入框");
-
-    // 6B. 对话页 -> 返回首页（并故意保留一个 display:none 的隐藏 user-query 退场节点）
+    const assertPinned = (host) => {
+      for (let i = 0; i < 65; i++) {
+        stepFrames(1);
+        assert.equal(parseTranslateY(host), 14, "切换路由时每帧都在顶部");
+        assert.equal(host._shadow.querySelector(".gc-bar")?.getAttribute("data-island"), "true");
+      }
+      assert.equal(host.style.opacity, "1");
+      assert.ok(parseWidth(host) < 720);
+    };
+    assertPinned(bottomHost);
+    assert.ok(doc.querySelector('[data-gemini-connect-host="top"]').style.cssText.includes("top:60px"));
+    assert.equal(pill.style.paddingBottom || "", "");
     userTurn.setAttribute("data-mock-hidden", "1");
     pill._rect = { left: 320, top: 420, width: 720, height: 64, right: 1040, bottom: 484 };
     globalThis.location.pathname = "/app";
     emitWin("popstate");
-
-    let sawReturningAttr = false;
-    const upYs = [];
-    const upWs = [];
-    for (let i = 0; i < 65; i++) {
-      stepFrames(1);
-      const y = parseTranslateY(bottomHost);
-      const w = parseWidth(bottomHost);
-      upYs.push(y);
-      upWs.push(w);
-      const curBar = bottomHost._shadow?.querySelector(".gc-bar");
-      if (curBar?.getAttribute("data-shuttle-returning") === "true") {
-        sawReturningAttr = true;
-      }
-    }
-    assert.ok(upYs.some((y) => y > 80 && y < 780), `返程应有清晰中间上飞帧，实测: ${upYs.slice(0, 14).join(",")}`);
-    assert.ok(sawReturningAttr, "返程前半段应开启平滑淡出态 data-shuttle-returning=true");
-    assert.equal(parseTranslateY(bottomHost), 14, `返程落地应精确回到顶部 14px，实际: ${parseTranslateY(bottomHost)}`);
-    const landedBar = bottomHost._shadow?.querySelector(".gc-bar");
-    assert.equal(landedBar?.getAttribute("data-island"), "true", "返程落地后应为灵动岛态");
-    assert.equal(landedBar?.getAttribute("data-island-compact"), "true", "返程落地后应切回对称紧凑小药丸");
-    assert.equal(landedBar?.getAttribute("data-shuttle-returning"), null, "返程落地后应清除 returning 过渡标记");
-
-    // 6C. 模拟对话页跨文档重载返回首页（sessionStorage 坐标接力）：新挂载即从底部飞回顶部
+    assertPinned(bottomHost);
+    // 旧版保存的底部坐标不能让新版首帧闪到底部。
     globalThis.sessionStorage.setItem(
       "gemini_connect_dock_handoff_v1",
       JSON.stringify({ left: 320, top: 858, width: 720, isHome: false, ts: Date.now() })
@@ -1230,23 +1287,17 @@ function makeDoc(...cards) {
 
     const ov2 = mountGeminiConnectOverlay({ transport: shuttleTransport, shadowMode: "open" });
     const bottomHost2 = doc2.querySelector('[data-gemini-connect-host="bottom"]');
-    assert.equal(parseTranslateY(bottomHost2), 858, "跨刷新返回首页首帧应从保存的底部位置起飞");
-    const reloadUpYs = [];
-    for (let i = 0; i < 65; i++) {
-      stepFrames(1);
-      reloadUpYs.push(parseTranslateY(bottomHost2));
-    }
-    assert.ok(reloadUpYs.some((y) => y > 80 && y < 780), "跨刷新返回首页应完整播放中间飞行帧");
-    assert.equal(parseTranslateY(bottomHost2), 14, "跨刷新返回首页最终应落位顶部 14px");
-
-    // 同态刷新（首页 -> 首页）不应误触发穿梭动画
+    assert.equal(parseTranslateY(bottomHost2), 14);
+    assertPinned(bottomHost2);
     ov2.destroy();
-    const pill3 = new MockElement("input-area-v2", { class: "text-input-field" });
-    pill3._rect = { left: 320, top: 420, width: 720, height: 64, right: 1040, bottom: 484 };
-    const doc3 = makeDoc(pill3);
+
+    const doc3 = makeDoc();
+    globalThis.location.pathname = "/customize/connectors";
     const ov3 = mountGeminiConnectOverlay({ transport: shuttleTransport, shadowMode: "open" });
     const bottomHost3 = doc3.querySelector('[data-gemini-connect-host="bottom"]');
-    assert.equal(parseTranslateY(bottomHost3), 14, "首页同态刷新应直接落位顶部，不误触发穿梭");
+    assert.equal(parseTranslateY(bottomHost3), 14);
+    assertPinned(bottomHost3);
+    assert.ok(doc3.querySelector('[data-gemini-connect-host="top"]').style.cssText.includes("top:60px"));
     ov3.destroy();
   } finally {
     globalThis.requestAnimationFrame = origRaf;
@@ -2355,8 +2406,15 @@ function makeDoc(...cards) {
     },
   };
 
+  const delegated = new MockElement("user-query", {},
+    'You are a delegated Gemini Connect subagent. get_pending_task task_id="gc_20261212_000001_abcdef" report_task_done');
+  doc.body.children[0].append(delegated);
   const overlay = mountGeminiConnectOverlay({ transport, theme: "dark", shadowMode: "open" });
   await new Promise((r) => setTimeout(r, 30));
+  overlay.rescanConsent();
+  assert.deepEqual(clickedBridge, [], "委派对话由受项目授权约束的驱动处理，浮窗不能重复点击");
+  assert.equal(consentCard.getAttribute("data-gc-hijacked"), null);
+  delegated.remove();
   overlay.rescanConsent();
   overlay.rescanPaths();
 
@@ -4170,11 +4228,14 @@ function makeDoc(...cards) {
     await new Promise((r) => setTimeout(r, 15));
     assert.deepEqual(mock.approvedCodes, ["a1b2c3d4e5f60718293a4b5c"]);
 
-    // 19E. 工作区与权限视图（Workspaces）：连接身份切换、3 档权限预设、细粒度矩阵展开保存、添加工作区
+    // 19E. 模拟配对完成后的远程设备，验证工作区权限预设与细粒度保存。
+    mock.state.dashboard.connections.push({ id: "conn_gemini_web", label: "Gemini Web" });
+    await ctrl.refreshAll(true);
     doc.getElementById("tab-workspaces").click();
     assert.equal(ctrl.state.activeTab, "workspaces");
     const wsPanel = doc.getElementById("panel-workspaces");
-    assert.ok(wsPanel.querySelector('[data-control="connection-switcher"]'), "工作区页应展示连接身份切换器");
+    assert.equal(wsPanel.querySelector('[data-control="connection-switcher"]'), null);
+    assert.equal(ctrl.state.selectedConnectionId, "conn_gemini_web");
     assert.equal(wsPanel.querySelector('[data-section="fine-matrix"]'), null, "细粒度权限矩阵应默认收起");
 
     // 应用 3 档预设：readonly -> standard -> full_trust（需勾选确认）
@@ -4221,10 +4282,8 @@ function makeDoc(...cards) {
     await new Promise((r) => setTimeout(r, 20));
     assert.ok(wsPanel.querySelector('[data-preset-badge="custom"]'), "微调细粒度矩阵后应标示自定义（custom）");
 
-    // 切换连接身份到 local-cli 并通过控制面切回 delegate_cli 验证提示条
-    await ctrl.handlers.onSetLocalCliApproval("delegate_cli");
-    wsPanel.querySelector('[data-connection-id="local-cli"]').click();
-    assert.ok(wsPanel.querySelector('[data-notice="delegate-cli"]'), "选中本机 CLI 且为委托模式时应展示说明提示");
+    assert.equal(wsPanel.querySelector('[data-connection-id="local-cli"]'), null);
+    assert.equal(wsPanel.querySelector('[data-notice="delegate-cli"]'), null);
 
     // 19F. 审批与活动视图（Activity）：置顶待审批、运行中强停、全局提示、本机 CLI vs 远程来源标识
     doc.getElementById("tab-activity").click();
@@ -4260,6 +4319,155 @@ function makeDoc(...cards) {
     await new Promise((r) => setTimeout(r, 20));
     assert.ok(mock.state.dashboard.ownerNotes.some((n) => n.text === "请优先修改单元测试"));
 
+    ctrl.destroy();
+  }
+
+  // 项目专属权限优先，切换项目、连接变化或多个独立授权都不能串用策略。
+  {
+    const doc = makeConsoleDoc();
+    const mock = new MockWorkbenchBackend("pending", { latencyMs: 0 });
+    const dash = mock.state.dashboard;
+    const a = "remote-secret:acme-web";
+    const b = "remote-secret:api-service";
+    const original = JSON.stringify(dash.policies);
+    dash.connections.push({ id: b }, { id: a });
+    dash.sharedSecretAvailable = false;
+    await mock.applyPermissionPreset("acme-web", a, "readonly", 0);
+    await mock.applyPermissionPreset("api-service", b, "standard", 0);
+    const ctrl = createConsoleController({ doc, backend: mock, isDesktop: true, isLive: true, enableTimers: false });
+    await ctrl.refreshAll(true);
+    doc.getElementById("tab-workspaces").click();
+    const panel = doc.getElementById("panel-workspaces");
+    assert.equal(panel.querySelector('[data-control="connection-switcher"]'), null);
+    assert.equal(ctrl.state.selectedConnectionId, a);
+    assert.equal(ctrl.state.policyDraft.write, "deny");
+    const rows = panel.querySelectorAll('[data-action="select-workspace"]');
+    assert.ok(rows[0].textContent.includes("只读"));
+    assert.ok(rows[1].textContent.includes("标准开发"));
+    await ctrl.handlers.onApplyPreset("standard");
+    assert.equal(ctrl.state.policyRevision, 2);
+    ctrl.handlers.onSelectProject("api-service");
+    assert.equal(ctrl.state.selectedConnectionId, b);
+    ctrl.handlers.onChangePolicyField("write", "deny");
+    await ctrl.handlers.onSavePolicy();
+    assert.equal(dash.policies.find((p) => p.policy.connectionId === b).policy.write, "deny");
+    assert.equal(JSON.stringify(dash.policies.filter((p) => ![a, b].includes(p.policy.connectionId))), original);
+
+    ctrl.handlers.onChangePolicyField("write", "allow");
+    ctrl.handlers.onRequestFullTrust();
+    dash.connections = dash.connections.filter((c) => c.id !== b);
+    await ctrl.refreshAll(false);
+    assert.equal(ctrl.state.policyDraft, null);
+    assert.equal(ctrl.state.riskConfirm, null);
+    assert.ok(panel.querySelector('[data-notice="no-remote"]'));
+    assert.equal(panel.querySelector('[data-control="permission-presets"]'), null);
+    dash.sharedSecretAvailable = true;
+    dash.connectors = [{ project: "api-service", connectionId: b }];
+    await ctrl.refreshAll(false);
+    assert.equal(ctrl.state.selectedConnectionId, "", "专属连接尚未就绪，不能自动改通用权限");
+    assert.ok(panel.querySelector('[data-notice="pending-connector"]'));
+    panel.querySelector('[data-connection-id="remote-secret"]').click();
+    assert.equal(ctrl.state.policyDraft.connectionId, "remote-secret");
+    dash.connectors = [];
+    await ctrl.refreshAll(false);
+    assert.equal(ctrl.state.selectedConnectionId, "remote-secret");
+    ctrl.handlers.onSelectProject("acme-web");
+    assert.equal(ctrl.state.selectedConnectionId, a);
+    assert.ok(panel.querySelector('[data-connection-id="remote-secret"]'));
+    assert.equal(panel.querySelector('[data-connection-id="local-cli"]'), null);
+    delete dash.sharedSecretAvailable;
+    await ctrl.refreshAll(false);
+    assert.ok(panel.querySelector('[data-connection-id="remote-secret"]'), "旧后端仍可管理通用授权");
+    dash.secretConnectionIds = ["remote-secret"];
+    await ctrl.refreshAll(false);
+    assert.equal(ctrl.state.selectedConnectionId, "remote-secret", "已撤销的专属连接不再参与选择");
+    assert.equal(panel.querySelector('[data-connection-id="' + a + '"]'), null);
+    ctrl.handlers.onChangePolicyField("write", ctrl.state.policyDraft.write === "deny" ? "ask" : "deny");
+    const dirty = JSON.stringify(ctrl.state.policyDraft);
+    dash.secretConnectionIds.push(a);
+    await ctrl.refreshAll(false, true);
+    assert.equal(ctrl.state.selectedConnectionId, "remote-secret", "新连接不得抢占正在编辑的授权");
+    assert.equal(JSON.stringify(ctrl.state.policyDraft), dirty);
+    assert.equal(ctrl.state.policyDirty, true);
+    dash.secretConnectionIds = [a];
+    await ctrl.refreshAll(false, true);
+    assert.equal(ctrl.state.selectedConnectionId, a);
+    assert.equal(ctrl.state.policyDraft.connectionId, a);
+    assert.equal(ctrl.state.policyDirty, false);
+    assert.ok(panel.querySelector('[data-notice="draft-invalidated"]'));
+    dash.connections = [{ id: "local-cli" }];
+    await ctrl.refreshAll(false);
+    assert.equal(ctrl.state.selectedConnectionId, "");
+    assert.equal(ctrl.state.policyDraft, null);
+    dash.authMode = "oauth";
+    dash.connections.push({ id: "device1" }, { id: "device2" });
+    await ctrl.refreshAll(false);
+    ctrl.handlers.onChangePolicyField("write", "ask");
+    dash.connections.unshift({ id: "device0" });
+    await ctrl.refreshAll(false, true);
+    assert.equal(ctrl.state.selectedConnectionId, "device1");
+    assert.equal(ctrl.state.policyDraft.write, "ask");
+    assert.equal(ctrl.state.policyDirty, true);
+    panel.querySelector('[data-connection-id="device2"]').click();
+    assert.equal(ctrl.state.selectedConnectionId, "device2");
+    mock.saveProjectPolicy = async () => { throw new Error("旧工作区保存失败"); };
+    ctrl.handlers.onChangePolicyField("write", "ask");
+    const saving = ctrl.handlers.onSavePolicy();
+    ctrl.handlers.onSelectProject("api-service");
+    ctrl.handlers.onChangePolicyField("write", "allow");
+    await saving;
+    assert.equal(ctrl.state.policySaveState, "idle");
+    assert.equal(ctrl.state.policyDraft.write, "allow");
+    assert.equal(ctrl.state.policyDirty, true);
+    ctrl.destroy();
+  }
+
+  // Desktop approval must have an independent local target, even without a remote app.
+  {
+    const doc = makeConsoleDoc();
+    const mock = new MockWorkbenchBackend("pending", { latencyMs: 0 });
+    const dash = mock.state.dashboard;
+    dash.connections = [{id:"local-cli"}];
+    dash.remoteEnabled = false;
+    dash.secretConnectionIds = [];
+    dash.connectors = [];
+    const ctrl = createConsoleController({doc, backend:mock, isDesktop:true, isLive:true, enableTimers:false});
+    await ctrl.refreshAll(true);
+    doc.getElementById("tab-workspaces").click();
+    const panel = doc.getElementById("panel-workspaces");
+    const channel = () => panel.querySelector('[data-control="policy-channel"]');
+    assert.equal(channel(), null);
+    await ctrl.handlers.onSetLocalCliApproval("desktop_approval");
+    assert.ok(channel(), "桌面审批模式应提供独立的本机通道入口");
+    assert.equal(ctrl.state.selectedConnectionId, "local-cli");
+    await ctrl.handlers.onApplyPreset("readonly");
+    assert.equal(ctrl.state.policyDraft.read, "allow");
+    ctrl.handlers.onChangePolicyField("read", "deny");
+    await ctrl.handlers.onSavePolicy();
+    assert.equal(ctrl.state.policyDraft.read, "deny");
+    const project = ctrl.state.selectedProjectId;
+    const remote = "remote-secret:" + project;
+    dash.remoteEnabled = true;
+    dash.connections.push({id:remote});
+    dash.secretConnectionIds = [remote];
+    await ctrl.refreshAll(true);
+    assert.equal(ctrl.state.selectedConnectionId, remote);
+    await ctrl.handlers.onApplyPreset("standard");
+    const savedRemote = structuredClone(dash.policies.find(p => p.policy.connectionId === remote));
+    channel().querySelector('[data-value="local"]').click();
+    assert.equal(ctrl.state.policyDraft.connectionId, "local-cli");
+    assert.equal(ctrl.state.policyDraft.read, "deny");
+    await ctrl.handlers.onApplyPreset("readonly");
+    assert.deepEqual(dash.policies.find(p => p.policy.connectionId === remote), savedRemote);
+    channel().querySelector('[data-value="remote"]').click();
+    assert.equal(ctrl.state.policyDraft.connectionId, remote);
+    assert.equal(panel.querySelector('[data-connection-id="local-cli"]'), null);
+    channel().querySelector('[data-value="local"]').click();
+    ctrl.handlers.onRequestFullTrust();
+    await ctrl.handlers.onSetLocalCliApproval("delegate_cli");
+    assert.equal(channel(), null);
+    assert.equal(ctrl.state.riskConfirm, null);
+    assert.equal(ctrl.state.selectedConnectionId, remote);
     ctrl.destroy();
   }
 
@@ -5058,4 +5266,4 @@ function makeDoc(...cards) {
   assert.equal(mock.state.desktopMeta.configuredLocalPort, null, "null 清空后 configuredLocalPort 应为 null");
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat + console_3_views_and_proxy_wizard + r1_frontend_fixes + r2_mock_port_validation)");
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + pinned island across chat, list and reload + workspaceAdd/remove 0/1/many & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat + console_3_views_and_proxy_wizard + r1_frontend_fixes + r2_mock_port_validation)");

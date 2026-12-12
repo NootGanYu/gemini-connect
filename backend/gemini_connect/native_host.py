@@ -7,7 +7,8 @@ import struct
 import sys
 
 from . import __version__
-from .config import load_config, save_config
+from .config import SECRET_URL_FILENAME, load_config, save_config
+from .connector_store import SECRET_PREFIX, token_bindings
 from .control_store import Problem, Store
 from .i18n import save_ui_lang_pref, t, ui_language_payload
 from .owner_auth import LOCAL_CONNECTION_ID, LOCAL_MCP_PATH
@@ -200,8 +201,18 @@ def dashboard(directory, store, instance, service):
         service_payload.setdefault("localChannel", local_channel)
         service_payload.setdefault("webFileCards", web_file_cards)
     connectors = _connector_summary(directory, origin)
+    secret_ids = []
+    if auth_mode == "secret-url":
+        secret_ids = [b.cid for b in token_bindings(directory)]
+        # 显式传入令牌的服务可没有本地令牌文件，通用连接以运行时登记为准。
+        if not (directory / SECRET_URL_FILENAME).is_file() and any(
+            c["id"] == "remote-secret" for c in summary["connections"]
+        ):
+            secret_ids.append("remote-secret")
     return {
         "service": service_payload,
+        "secretConnectionIds": secret_ids,
+        "sharedSecretAvailable": "remote-secret" in secret_ids,
         "remoteEnabled": bool(remote_enabled),
         "proxyMode": cfg["proxy_mode"],
         "authMode": auth_mode,
@@ -299,6 +310,13 @@ def dispatch(request, directory=None):
         instance, service = health(directory)
         path = directory / "control.sqlite3"
         store = Store(path, note_instance=instance) if instance and path.is_file() else None
+        if store and op in ("policy.save", "policy.applyPreset"):
+            target = request["policy"] if op == "policy.save" else request
+            cid = target.get("connectionId") if isinstance(target, dict) else None
+            managed_shared = cid == "remote-secret" and (directory / SECRET_URL_FILENAME).is_file()
+            if managed_shared or (isinstance(cid, str) and cid.startswith(SECRET_PREFIX)):
+                if not any(binding.cid == cid for binding in token_bindings(directory)):
+                    return error("unknown_connection", t("approval.unknown_connection", directory=directory))
         if op == "dashboard.get":
             data = dashboard(directory, store, instance, service)
         elif op == "prefs.setLanguage":

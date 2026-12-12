@@ -294,9 +294,14 @@ class Permissions:
         with self.store.tx() as db:
             revision, policy = self.store.policy(db, cid, scope.project)
             mode = "allow" if self._is_delegated_local_cli(cid) else scope.mode(policy)
+            bus = getattr(self.mcp, "delegation_bus", None)
             if mode == "deny":
                 summary = self._activity_summary(name, a, scope, lang=lang)
                 self.store.event(db, None, cid, scope.project, name, "denied", summary)
+                if bus:
+                    bus.record_denial(db, cid, scope.project, name, a)
+            elif bus:
+                scope.probe_context = bus.probe_context(db, cid, scope, name)
         if mode == "deny":
             raise PermissionError(t("permission.project_action_denied", lang=lang))
         if mode == "ask":
@@ -312,6 +317,8 @@ class Permissions:
                 if interrupted := self.owner_interruption(db, cid, tool, scope):
                     return interrupted
                 snap_payload = {"signature": signature, "permissions": scope.permissions}
+                if scope.probe_context:
+                    snap_payload["probe"] = scope.probe_context
                 aid = self.store.enqueue(
                     db,
                     self.instance,
@@ -367,13 +374,19 @@ class Permissions:
             result = await self.execute(cid, name, a, scope, revision)
         except Exception as exc:
             with self.store.tx() as db:
-                self.store.event(db, None, cid, scope.project, name, "failed", str(exc)[:800])
+                self.store.event(db, None, cid, scope.project, name, "failed", self._failure_summary(name, exc))
             raise
         with self.store.tx() as db:
             state, log = self.describe(result)
             summary = self._activity_summary(name, a, scope, lang=self.store.language())
             self.store.event(db, None, cid, scope.project, name, state, summary, log)
         return result
+
+    def _failure_summary(self, name, exc):
+        # Patch and acceptance errors may include private content. Keep it out of activity.
+        if name in {"apply_patch", "patch_project_files", "report_task_done"}:
+            return self._text("permission.execution_failed")
+        return str(exc)[:800]
 
     @staticmethod
     def describe(result):
@@ -558,6 +571,16 @@ class Permissions:
         else:
             blocks, data = converted if isinstance(converted, tuple) else (converted, None)
             result = types.CallToolResult(content=blocks, structuredContent=data)
+        if scope.probe_context and self.describe(result)[0] == "succeeded":
+            # Inspect the actual tool return, not the rendered MCP text or an activity summary.
+            same_path = isinstance(raw, dict) and raw.get("path") == scope.targets[0]
+            if (
+                (name == "read_file" and same_path and raw.get("content"))
+                or (name == "read_lines" and same_path and raw.get("text"))
+                or (name == "apply_patch" and same_path and raw.get("written") is True)
+                or (name == "write_file" and isinstance(raw, str))
+            ):
+                self.mcp.delegation_bus.record_probe_io(cid, scope, name)
         if executing_job.get()[1] is None:
             return self.attach_notes(result, self.store.claim_pending_notes(cid, name), raw)
         return result
@@ -637,6 +660,8 @@ class Permissions:
                 # Legacy rows stored only the file fingerprint and support single approval.
                 expected_mode = "ask"
                 if isinstance(snapshot, dict):
+                    # A delayed approval must never count toward a newer claim.
+                    scope.probe_context = snapshot.get("probe")
                     decision = snapshot.get("decision")
                     if decision in ("allow_all", "allow_similar"):
                         expected_mode = "allow"
@@ -665,7 +690,7 @@ class Permissions:
                 state = db.execute("SELECT status FROM approvals WHERE id=?", (aid,)).fetchone()[0]
                 if state in ("running", "approved"):
                     self.store.finish(
-                        db, row, "failed" if state == "running" else "stale", str(exc)[:800]
+                        db, row, "failed" if state == "running" else "stale", self._failure_summary(name, exc)
                     )
             return
         state, log = self.describe(result)

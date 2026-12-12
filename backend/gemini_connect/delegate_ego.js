@@ -1,13 +1,68 @@
 // 由 ego-browser nodejs 从标准输入执行。参数仅含触发指令，不含任务正文或租约。
+// Only on an already-sent, agent-owned task page. A persistent grant requires
+// the owner's explicit preference in addition to the per-project tool checks.
+function confirmTool({project, connector, taskId, tools, chatUrl, expires, seen, preferAlways}) {
+  if (window !== window.top || location.origin !== 'https://gemini.google.com' ||
+      location.href !== chatUrl || !/^\/(u\/\d+\/)?app\/[\w-]+\/?$/.test(location.pathname) ||
+      !(Date.now() < expires) || !tools.length ||
+      document.querySelector('dialog[open],[role="dialog"],[role="alertdialog"],[aria-modal="true"]')) return null;
+  const norm = x => (x || '').normalize('NFKC').replace(/[\u200b-\u200d\ufeff]/g,'')
+    .replace(/\s+/g,' ').trim();
+  const visible = e => {
+    if (!e.isConnected || e.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
+    const r = e.getBoundingClientRect(), style = getComputedStyle(e);
+    return r.width > 1 && r.height > 1 && style.visibility !== 'hidden' &&
+      style.display !== 'none' && style.opacity !== '0';
+  };
+  const text = e => norm(e.innerText || e.getAttribute('aria-label'));
+  const last = [...document.querySelectorAll('user-query,[data-message-author-role="user"]')].filter(visible).at(-1);
+  if (!last || !text(last).includes('get_pending_task') || !text(last).includes('task_id="' + taskId + '"') ||
+      !text(last).includes('project="' + project + '"')) return null;
+  const cards = [...document.querySelectorAll('remy-confirmation-card-v2,remy-confirmation-card')];
+  const choices = cards.map((el, index) => {
+    if (!visible(el)) return null;
+    const buttons = [...el.querySelectorAll('button,[role="button"]')].filter(visible);
+    const enabled = buttons.filter(b => !b.disabled && b.getAttribute('aria-disabled') !== 'true');
+    const once = enabled.filter(b => /^(allow once|allow this time|允许一次|仅允许一次|允许此次操作)$/i.test(text(b)));
+    const always = enabled.filter(b => /^(always allow|始终允许|一律允许)$/i.test(text(b)));
+    const deny = enabled.filter(b => /^(don['’]t allow|do not allow|deny|不允许|拒绝)$/i.test(text(b)));
+    if (!once.length && !always.length && !deny.length) return null;
+    return {el, index, buttons, once, always, deny};
+  }).filter(Boolean);
+  if (choices.length !== 1) return null;
+  const {el, index, buttons, once, always, deny} = choices[0];
+  if (once.length > 1 || always.length > 1 || deny.length !== 1) return null;
+  const persistent = preferAlways === true && always.length === 1;
+  const button = persistent ? always[0] : once[0];
+  if (!button) return null;
+  const headings = [...el.querySelectorAll('h1,h2,h3,h4')].filter(visible);
+  if (headings.length !== 1 || text(headings[0]) !== norm(connector)) return null;
+  const titles = buttons.map(b => text(b).match(/^(?:let gemini use |(?:要)?允许\s*gemini\s*使用\s*|让\s*gemini\s*使用\s*)[“"‘]?([a-z_ ]+)[”"’]?\s*(?:吗)?\?$/i))
+    .filter(Boolean);
+  if (titles.length !== 1) return null;
+  const tool = titles[0][1].trim().toLowerCase().replace(/\s+/g, '_');
+  const key = index + ':' + tool;
+  if (!tools.includes(tool) || seen.includes(key) || !visible(button) || Date.now() >= expires) return null;
+  button.click();
+  return {tool, key, choice: persistent ? 'always' : 'once'};
+}
+
 async function run(input) {
   const { session, action, connector, prompt, taskId, mode, probe } = input;
   let stage = 'ego_space_unavailable';
   let space;
+  let handBack = false;
   try {
+    if (action === 'return_after_report' && !session) return {error: stage};
     if (session) {
       const entry = (await listTaskSpaces()).find(s => s.id === session.spaceId);
-      if (!entry || entry.name !== session.name || entry.ownership !== 'agent') return {error: 'ego_space_unavailable'};
-      space = await taskSpace(entry.id);
+      if (!entry || entry.name !== session.name) return {error: stage};
+      if (action === 'return_after_report' && entry.ownership === 'agentDelegatedToUser') {
+        space = await takeOverTaskSpace(entry.id);
+        handBack = true;
+      } else if (entry.ownership === 'agent') {
+        space = await taskSpace(entry.id);
+      } else return {error: stage};
     } else {
       space = await taskSpace(`Gemini ${taskId}`);
     }
@@ -17,16 +72,42 @@ async function run(input) {
     if (session && await page.url() !== session.chatUrl) return {error: 'chat_mismatch'};
     if (!session) {
       stage = 'gemini_navigation_failed';
-      await page.goto('https://gemini.google.com/app');
+      // The editor and approval checks below determine readiness. Waiting for
+      // all page assets can time out even after the app has rendered.
+      await page.goto('https://gemini.google.com/app', {waitUntil: 'domcontentloaded', timeout: 45000});
     }
     const state = async () => JSON.parse(await page.evaluate(probe));
+    if (action === 'return_after_report') {
+      const current = await state();
+      if (pages.length !== 1 || (await space.tabs()).length !== 1 || current.url !== session.chatUrl ||
+          current.input_empty !== true || !current.input_ready || current.login_redirect ||
+          current.approval_card || current.captcha_required || current.rate_limited) return {error: stage};
+      handBack = false;
+      return {returned: true};
+    }
     async function blocked(s) {
       const reason = s.login_redirect ? 'login' : s.captcha_required ? 'captcha' :
         s.approval_card ? 'approval' : s.rate_limited ? 'rate_limited' : null;
       if (reason && reason !== 'rate_limited') await space.handOff();
       return reason;
     }
-    if (action === 'probe') return {error: await blocked(await state())};
+    if (action === 'probe') {
+      const snapshot = await state();
+      if (!session || snapshot.url !== session.chatUrl) return {error: 'chat_mismatch'};
+      if (snapshot.approval_card && input.consent && !snapshot.login_redirect && !snapshot.captcha_required &&
+          !snapshot.rate_limited && pages.length === 1 && (await space.tabs()).length === 1) {
+        const clicked = await page.evaluate(confirmTool, {...input.consent, chatUrl: session.chatUrl});
+        if (clicked) return {allowedTool: clicked, generating: true, idle: false};
+      }
+      const error = await blocked(snapshot);
+      if (error) return {error};
+      return {
+        generating: snapshot.generating === true,
+        idle: snapshot.generating === false && snapshot.input_ready === true,
+        canFinish: snapshot.generating === false && snapshot.input_ready === true &&
+          snapshot.input_empty === true && pages.length === 1 && (await space.tabs()).length === 1,
+      };
+    }
 
     stage = 'gemini_not_ready';
     const check = await blocked(await state());
@@ -79,11 +160,15 @@ async function run(input) {
         content !== normalize(`${connector} ${prompt}`)) return {error: 'composer_changed'};
     stage = 'send_unconfirmed';
     await page.click('button[aria-label="发送"],button[aria-label="Send"],button[data-test-id="send-button"],button.send-button', {label:'发送 Gemini 委派任务'});
-    await page.waitForFunction(sel => /\/app\/[\w-]+/.test(location.pathname) && [...document.querySelectorAll(sel)].some(e => e.offsetWidth && !e.innerText.trim()), editor, {timeout: 20000});
+    // A slow task can be accepted well before its stable chat URL appears.
+    // Wait for the original click only. The caller still caps the entire send.
+    await page.waitForFunction(sel => /\/app\/[\w-]+/.test(location.pathname) && [...document.querySelectorAll(sel)].some(e => e.offsetWidth && !e.innerText.trim()), editor, {timeout: 60000});
     const chatUrl = await page.url();
     if (session && chatUrl !== expected) return {error: 'chat_mismatch'};
     return {spaceId: space.spaceId, name: space.name, label: page.label, chatUrl};
   } catch (err) {
     return {error: stage, code: err.code || err.name};
+  } finally {
+    if (handBack) await space.handOff();
   }
 }

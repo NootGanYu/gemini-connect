@@ -14,11 +14,14 @@ import os
 import secrets
 import subprocess
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from mcp.types import ToolAnnotations
+
+from .connector_store import project_for_connection_id
 
 TASK_PROMPT_LIMIT = 64 * 1024
 TASK_TITLE_LIMIT = 200
@@ -37,6 +40,8 @@ TERMINAL = {
 ACTIVE = {"queued", "claimed", "running"}
 REPORT_STATUSES = {"completed", "failed", "needs_input"}
 DELEGATION_TOOLS = {"get_pending_task", "report_task_done"}
+_PROBE_READS = {"read_file", "read_lines"}
+_PROBE_WRITES = {"write_file", "apply_patch"}
 
 
 def _now() -> float:
@@ -112,8 +117,17 @@ class DelegationBus:
                     detail TEXT,
                     created_at REAL NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS delegation_event_lookup
+                    ON delegation_events(task_id, status);
                 """
             )
+        # executescript ends the transaction. Serialize upgrades across CLI and daemon.
+        with store.tx() as db:
+            columns = {r["name"] for r in db.execute("PRAGMA table_info(delegation_tasks)")}
+            if "expected_cid" not in columns:
+                db.execute("ALTER TABLE delegation_tasks ADD COLUMN expected_cid TEXT")
+            if "claim_hash" not in columns:
+                db.execute("ALTER TABLE delegation_tasks ADD COLUMN claim_hash TEXT")
 
     # ------------------------------------------------------------------ reads
     @staticmethod
@@ -173,6 +187,120 @@ class DelegationBus:
             ).fetchall()
         return [self._task(row) for row in rows]
 
+    def _observed_task(self, db, task_id, project, cid):
+        if not task_id or not project or project_for_connection_id(cid) != project:
+            return None
+        now = _now()
+        return db.execute(
+            "SELECT status,lease_token FROM delegation_tasks "
+            "WHERE task_id=? AND instance=? AND project=? AND expected_cid=? AND "
+            "((status='queued' AND expires_at>?) OR (status IN ('claimed','running') "
+            "AND claimed_by=? AND lease_token IS NOT NULL AND lease_expires_at>?))",
+            (task_id, self.instance, project, cid, now, cid, now),
+        ).fetchone()
+
+    @staticmethod
+    def _last_phase(db, task_id):
+        # A fresh claim supersedes every signal from the previous lease. Ignore probe I/O.
+        event = db.execute(
+            "SELECT status FROM delegation_events WHERE task_id=? "
+            "AND status IN ('claim_denied','claimed','report_denied','acceptance_started',"
+            "'acceptance_failed','acceptance_interrupted') ORDER BY seq DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        return event["status"] if event else None
+
+    def record_denial(self, db, cid, project, name, args):
+        if name not in DELEGATION_TOOLS:
+            return
+        task_id = args.get("task_id")
+        row = self._observed_task(db, task_id, project, cid)
+        if not row:
+            return
+        if name == "get_pending_task" and row["status"] == "queued":
+            self._event(db, task_id, "claim_denied")
+        elif (name == "report_task_done" and row["status"] != "queued" and args["project"] == project
+              and secrets.compare_digest(row["lease_token"].encode(), args["lease_token"].encode())
+              and self._last_phase(db, task_id) != "acceptance_started"):
+            self._event(db, task_id, "report_denied")
+
+    def observation_signals(self, task_id: str, project: str, cid: str) -> dict:
+        with self.store.tx() as db:
+            row = self._observed_task(db, task_id, project, cid)
+            if not row:
+                return dict(denied=False, accepting=False)
+            phase = self._last_phase(db, task_id)
+            if row["status"] == "queued":
+                return dict(denied=phase == "claim_denied", accepting=False)
+            return dict(denied=phase == "report_denied", accepting=phase == "acceptance_started")
+
+    @staticmethod
+    def _probe_key(row, relative: Path) -> str:
+        # Reclaiming rotates the key. Neither the lease nor the path enters the audit log.
+        fields = [row["task_id"], row["project"], row["expected_cid"], row["claim_hash"], relative.as_posix()]
+        return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+    def probe_context(self, db, cid, scope, name):
+        """Pin an authorized single-file request to the project's one live claim."""
+        if self.projects is None or (name not in _PROBE_READS and name not in _PROBE_WRITES):
+            return None
+        row = db.execute(
+            "SELECT task_id,project,expected_cid,claim_hash FROM delegation_tasks "
+            "WHERE instance=? AND project=? AND expected_cid=? AND claimed_by=? "
+            "AND status IN ('claimed','running') AND lease_expires_at>? AND claim_hash IS NOT NULL",
+            (self.instance, scope.project, cid, cid, _now()),
+        ).fetchone()
+        if not row:
+            return None
+        root = self.projects.guard(self.projects.config["projects"][scope.project]["root"])
+        target = Path(scope.targets[0])
+        if not target.is_relative_to(root):
+            return None
+        key = self._probe_key(row, target.relative_to(root))
+        if name in _PROBE_WRITES and not db.execute(
+            "SELECT 1 FROM delegation_events WHERE task_id=? AND status='probe_read' AND detail=?",
+            (row["task_id"], key),
+        ).fetchone():
+            return None
+        return [row["task_id"], key]
+
+    def record_probe_io(self, cid, scope, name):
+        with self.store.tx() as db:
+            if scope.probe_context and scope.probe_context == self.probe_context(db, cid, scope, name):
+                task_id, key = scope.probe_context
+                self._event(db, task_id, "probe_read" if name in _PROBE_READS else "probe_write", key)
+
+    def probe_evidence(self, task_id: str, cid: str, relative_path: str) -> dict:
+        """Return ordered checkpoints for the last claim, not a verdict on the answer."""
+        evidence = dict(claimed=False, read=False, write=False, reported=False)
+        relative = Path(relative_path)
+        if relative.anchor or not relative.parts or ".." in relative.parts or not cid:
+            return evidence
+        with self.store.tx() as db:
+            row = db.execute(
+                "SELECT task_id,project,expected_cid,claim_hash,status FROM delegation_tasks "
+                "WHERE task_id=? AND instance=? AND expected_cid=? AND claimed_by=? AND claim_hash IS NOT NULL",
+                (task_id, self.instance, cid, cid),
+            ).fetchone()
+            if not row:
+                return evidence
+            evidence["claimed"] = True
+            key = self._probe_key(row, relative)
+            events = db.execute(
+                "SELECT status FROM delegation_events WHERE task_id=? "
+                "AND (status='reported' OR (status IN ('probe_read','probe_write') AND detail=?)) ORDER BY seq",
+                (task_id, key),
+            )
+            for event in events:
+                if event["status"] == "probe_read":
+                    evidence["read"] = True
+                elif event["status"] == "probe_write":
+                    evidence["write"] = evidence["read"]
+                else:
+                    evidence["reported"] = evidence["read"] and row["status"] in REPORT_STATUSES
+                    break
+        return evidence
+
     # ----------------------------------------------------------------- writes
     def enqueue(
         self,
@@ -185,6 +313,8 @@ class DelegationBus:
         acceptance: list[str] | None = None,
         acceptance_timeout_sec: int = 180,
         max_acceptance_attempts: int = 3,
+        task_id: str | None = None,
+        expected_cid: str | None = None,
     ) -> dict:
         prompt = prompt.strip()
         if not prompt:
@@ -193,8 +323,15 @@ class DelegationBus:
             raise DelegationError("prompt_too_large", f"The delegated task prompt exceeds {TASK_PROMPT_LIMIT} bytes.")
         acceptance = [str(item) for item in (acceptance or []) if str(item).strip()]
         timestamp = _now()
-        task_id = new_task_id()
+        if task_id is None:
+            task_id = new_task_id()
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise DelegationError("invalid_task_id", "A non-empty task ID is required.")
+        if expected_cid is not None and (not isinstance(expected_cid, str) or not expected_cid.strip()):
+            raise DelegationError("invalid_cid", "A non-empty connection ID is required.")
         with self.store.tx() as db:
+            if self._row(db, task_id) is not None:
+                raise DelegationError("duplicate_task", "The delegated task ID is already in use.")
             active = db.execute(
                 "SELECT task_id,status FROM delegation_tasks WHERE instance=? AND project=? "
                 "AND status IN ('queued','claimed','running') ORDER BY created_at LIMIT 1",
@@ -215,8 +352,8 @@ class DelegationBus:
             db.execute(
                 """INSERT INTO delegation_tasks(
                     task_id,instance,project,title,prompt,acceptance,acceptance_timeout_sec,
-                    max_acceptance_attempts,status,created_at,updated_at,expires_at,revision
-                ) VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?,1)""",
+                    max_acceptance_attempts,status,created_at,updated_at,expires_at,revision,expected_cid
+                ) VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?,1,?)""",
                 (
                     task_id,
                     self.instance,
@@ -229,10 +366,21 @@ class DelegationBus:
                     timestamp,
                     timestamp,
                     timestamp + max(60.0, float(ttl)),
+                    expected_cid,
                 ),
             )
             self._event(db, task_id, "queued", project)
             return self._task(self._row(db, task_id))
+
+    def _for_caller(self, db, task_id, project, bound_cid):
+        row = self._row(db, task_id)
+        if row is None or row["instance"] != self.instance:
+            raise DelegationError("unknown_task", f"Unknown delegated task {task_id!r}.")
+        if row["expected_cid"] is not None and row["expected_cid"] != bound_cid:
+            raise DelegationError("identity_mismatch", "The task belongs to another connection.")
+        if project is not None and row["project"] != project:
+            raise DelegationError("project_mismatch", "The task belongs to a different project.")
+        return row
 
     def claim(
         self,
@@ -243,23 +391,18 @@ class DelegationBus:
         lease_seconds: float = 900,
         bound_cid: str | None = None,
     ) -> dict:
-        timestamp = _now()
         with self.store.tx() as db:
-            row = None
+            timestamp = _now()
             if task_id:
-                row = db.execute(
-                    "SELECT * FROM delegation_tasks WHERE task_id=? AND instance=?",
-                    (task_id, self.instance),
-                ).fetchone()
-                if row is None:
-                    raise DelegationError("unknown_task", f"Unknown delegated task {task_id!r}.")
-                if project and row["project"] != project:
-                    raise DelegationError("project_mismatch", "The task belongs to a different project.")
+                row = self._for_caller(db, task_id, project, bound_cid)
+                if row["expected_cid"] and row["status"] == "queued" and row["expires_at"] <= timestamp:
+                    raise DelegationError("task_expired", "The delegated task expired before claim.")
             else:
                 query = (
-                    "SELECT * FROM delegation_tasks WHERE instance=? AND status='queued'"
+                    "SELECT * FROM delegation_tasks WHERE instance=? AND status='queued' "
+                    "AND (expected_cid IS NULL OR (expected_cid=? AND expires_at>?))"
                 )
-                params: list[Any] = [self.instance]
+                params: list[Any] = [self.instance, bound_cid, timestamp]
                 if project:
                     query += " AND project=?"
                     params.append(project)
@@ -286,10 +429,12 @@ class DelegationBus:
                 task["has_task"] = True
                 return task
             token = secrets.token_urlsafe(24)
+            claimed_by = bound_cid or claimed_by
+            claim_hash = hashlib.sha256(token.encode()).hexdigest() if row["expected_cid"] else None
             db.execute(
                 "UPDATE delegation_tasks SET status='claimed', lease_token=?, lease_expires_at=?, "
-                "claimed_by=?, updated_at=?, revision=revision+1 WHERE task_id=?",
-                (token, timestamp + max(30.0, float(lease_seconds)), claimed_by, timestamp, row["task_id"]),
+                "claimed_by=?, claim_hash=?, updated_at=?, revision=revision+1 WHERE task_id=?",
+                (token, timestamp + max(30.0, float(lease_seconds)), claimed_by, claim_hash, timestamp, row["task_id"]),
             )
             self._event(db, row["task_id"], "claimed", claimed_by)
             task = self._task(self._row(db, row["task_id"]), lease_token=token)
@@ -310,31 +455,36 @@ class DelegationBus:
         blockers: list[str] | None = None,
         questions: list[str] | None = None,
         risk_points: list[str] | None = None,
+        bound_cid: str | None = None,
+        project: str | None = None,
     ) -> dict:
         if status not in REPORT_STATUSES:
-            raise DelegationError("invalid_status", f"Unsupported report status {status!r}.")
-        timestamp = _now()
+            raise DelegationError("invalid_status", "Unsupported report status.")
         with self.store.tx() as db:
-            row = db.execute(
-                "SELECT * FROM delegation_tasks WHERE task_id=? AND instance=?",
-                (task_id, self.instance),
-            ).fetchone()
-            if row is None:
-                raise DelegationError("unknown_task", f"Unknown delegated task {task_id!r}.")
+            timestamp = _now()
+            row = self._for_caller(db, task_id, project, bound_cid)
             if row["status"] in TERMINAL:
+                if row["expected_cid"] and (
+                    not row["result"] or not lease_token
+                    or row["claim_hash"] != hashlib.sha256(lease_token.encode()).hexdigest()
+                ):
+                    raise DelegationError("invalid_lease", "The lease does not match a recorded report.")
                 if row["status"] == status:
                     return {"recorded": True, "task_id": task_id, "status": status, "idempotent": True}
                 raise DelegationError(
                     "terminal_conflict",
                     f"The task is already {row['status']!r}, not {status!r}.",
                 )
-            if row["lease_token"] != lease_token:
+            if not lease_token or row["lease_token"] != lease_token or row["status"] not in {"claimed", "running"}:
                 raise DelegationError("invalid_lease", "The lease token does not match the claimed task.")
             if (row["lease_expires_at"] or 0) <= timestamp:
                 raise DelegationError("lease_expired", "The task lease expired; claim the task again.")
+            if self._last_phase(db, task_id) == "acceptance_started":
+                raise DelegationError("acceptance_in_progress", "Acceptance is already running for this task.")
             task = self._task(row)
             acceptance = task["acceptance"]
             if status == "completed" and acceptance:
+                self._event(db, task_id, "acceptance_started")
                 db.execute(
                     "UPDATE delegation_tasks SET lease_expires_at=?, updated_at=? WHERE task_id=?",
                     (
@@ -359,9 +509,7 @@ class DelegationBus:
                     acceptance_passed=None,
                     acceptance_history=None,
                 )
-        # Acceptance commands can take minutes; run them outside the SQLite write lock.
-        acceptance_result = self._run_acceptance(task)
-        with self.store.tx() as db:
+        with self._acceptance_transaction(task, lease_token) as (db, acceptance_result):
             row = db.execute(
                 "SELECT * FROM delegation_tasks WHERE task_id=? AND instance=?",
                 (task_id, self.instance),
@@ -370,6 +518,8 @@ class DelegationBus:
                 raise DelegationError("task_changed", "The delegated task changed while acceptance was running.")
             if row["lease_token"] != lease_token:
                 raise DelegationError("invalid_lease", "The lease token changed while acceptance was running.")
+            if (row["lease_expires_at"] or 0) <= _now():
+                raise DelegationError("lease_expired", "The task lease expired during acceptance.")
             attempts = row["acceptance_attempts"] + 1
             if acceptance_result["passed"]:
                 return self._finalize(
@@ -519,7 +669,12 @@ class DelegationBus:
         else:
             params = [status, encoded, _now(), row["task_id"]]
         db.execute(sql, params)
-        self._event(db, row["task_id"], status, payload["summary"][:500])
+        if row["expected_cid"]:
+            # The answer belongs only in the owner result, never in the event feed.
+            self._event(db, row["task_id"], "reported")
+            self._event(db, row["task_id"], status)
+        else:
+            self._event(db, row["task_id"], status, payload["summary"][:500])
         return {
             "recorded": True,
             "task_id": row["task_id"],
@@ -527,6 +682,22 @@ class DelegationBus:
             "acceptance_passed": acceptance_passed,
             "acceptance_attempts": acceptance_attempts,
         }
+
+    @contextmanager
+    def _acceptance_transaction(self, task, lease_token):
+        # Commands run outside the write lock. A failed run or rollback must release only its own lease's gate.
+        try:
+            result = self._run_acceptance(task)
+            with self.store.tx() as db:
+                yield db, result
+        except BaseException:
+            task_id = task["task_id"]
+            with self.store.tx() as db:
+                row = self._row(db, task_id)
+                if (row and row["instance"] == self.instance and row["lease_token"] == lease_token
+                        and row["status"] in {"claimed", "running"}):
+                    self._event(db, task_id, "acceptance_interrupted")
+            raise
 
     def _run_acceptance(self, task: dict) -> dict:
         history = []
@@ -593,26 +764,18 @@ class DelegationBus:
 
 def add_delegation_tools(mcp, bus: DelegationBus, projects) -> None:
     """Register the two MCP tools a Gemini web chat uses to pull and report a task."""
-    from .permission_scope import bound_project
+    mcp.delegation_bus = bus
+    if bus.projects is None:
+        bus.projects = projects
 
     @mcp.tool(
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
     )
     def get_pending_task(task_id: str | None = None, project: str | None = None) -> dict:
         """Claim a delegated Gemini Connect task. Pass the task_id from the delegation prompt."""
-        bound = bound_project.get()
-        if bound and project and project != bound:
-            raise DelegationError("project_mismatch", "This connector is bound to a different project.")
-        # A bound connector never falls back to the global default or cross-project queue.
-        effective_project = bound or project
-        if effective_project and effective_project not in projects.config["projects"]:
-            raise DelegationError("unknown_project", f"Unknown registered project {effective_project!r}.")
-        claimed = bus.claim(
-            task_id=task_id,
-            project=effective_project,
-            claimed_by=bound or "gemini-web",
-            bound_cid=bound,
-        )
+        # Only the engine knows the authenticated identity and the authorized project.
+        cid, scope, _ = mcp.permissions.current_call()
+        claimed = bus.claim(task_id=task_id, project=scope.project, bound_cid=cid)
         if not claimed.get("has_task"):
             return claimed
         return {
@@ -649,16 +812,16 @@ def add_delegation_tools(mcp, bus: DelegationBus, projects) -> None:
         risk_points: list[str] | None = None,
     ) -> dict:
         """Report a delegated task result. status is completed, failed, or needs_input."""
-        bound = bound_project.get()
-        if bound and project != bound:
-            raise DelegationError("project_mismatch", "This connector is bound to a different project.")
-        if project not in projects.config["projects"]:
-            raise DelegationError("unknown_project", f"Unknown registered project {project!r}.")
+        cid, scope, _ = mcp.permissions.current_call()
+        if project != scope.project:
+            raise DelegationError("project_mismatch", "The report project does not match the grant.")
         return bus.report(
             task_id,
             lease_token,
             status,
             summary,
+            bound_cid=cid,
+            project=scope.project,
             changed_files=changed_files,
             commands=commands,
             tests=tests,

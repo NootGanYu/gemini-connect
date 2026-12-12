@@ -124,6 +124,8 @@ class Store(NoteRouting):
     def reset_plugin_grants(self, db, links):
         for cid in links:
             for row in db.execute("SELECT * FROM policies WHERE cid=?", (cid,)).fetchall():
+                if row["revision"] == 0 and project_for_connection_id(cid):
+                    continue  # 插件变更不是用户确认，不能把继承记录升级为版本 1。
                 policy = json.loads(row["data"])
                 if policy.get("plugins"):
                     policy["plugins"] = {}
@@ -132,6 +134,11 @@ class Store(NoteRouting):
                         (json.dumps(policy), cid, row["project"]),
                     )
                     self.stale_approvals(db, cid, row["project"])
+
+    @staticmethod
+    def readonly(path):
+        # 不构造 Store：构造函数会初始化表并执行迁移。
+        return closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2))
 
     def catalog(self, instance):
         with self.tx() as db:
@@ -145,6 +152,10 @@ class Store(NoteRouting):
             db.execute("DELETE FROM current_links WHERE instance=?", (instance,))
             db.executemany("INSERT OR REPLACE INTO connections VALUES (?,?)", links.items())
             db.executemany("INSERT INTO current_links VALUES (?,?)", ((instance, cid) for cid in links))
+            connectors = [{"project": project, "connectionId": cid} for cid in links
+                          if (project := project_for_connection_id(cid))]
+            db.execute("UPDATE catalogs SET data=json_set(data,'$.connectors',json(?)) WHERE instance=?",
+                       (json.dumps(connectors), instance))
 
     def migrate_legacy_secret_policies(
         self,
@@ -213,11 +224,27 @@ class Store(NoteRouting):
         return migrated
 
     @staticmethod
-    def policy(db, cid, project):
+    def policy_record(db, cid, project):
         row = db.execute(
             "SELECT revision,data FROM policies WHERE cid=? AND project=?", (cid, project)
         ).fetchone()
-        return (row[0], json.loads(row[1])) if row else (0, {})
+        if not row:
+            return None, {}
+        return row[0], Store._effective_policy(cid, *row)
+
+    @staticmethod
+    def _effective_policy(cid, revision, data):
+        if revision == 0 and project_for_connection_id(cid):
+            # 旧版自动复制的专属策略未经确认。保留原记录，但不执行（含默认 ask 的命令）。
+            return dict.fromkeys(KEYS | {"command"}, "deny") | {
+                "connectionId": cid, "tasks": {}, "plugins": {}, "commandAllowPrefixes": [],
+            }
+        return json.loads(data)
+
+    @staticmethod
+    def policy(db, cid, project):
+        revision, policy = Store.policy_record(db, cid, project)
+        return revision or 0, policy
 
     def save(self, project, policy, revision, projects, plugins, *, commands=False):
         if not isinstance(project, str) or project not in projects or not isinstance(policy, dict):
@@ -270,30 +297,6 @@ class Store(NoteRouting):
             )
             self.stale_approvals(db, cid, project)
         return {"projectId": project, "policy": policy, "revision": revision + 1}
-
-    def copy_policy_if_missing(self, src_cid, dst_cid, project):
-        """Seed a project-scoped connection with an existing legacy policy.
-
-        Runs once per project connector; later owner edits are never overwritten.
-        """
-        with self.tx() as db:
-            exists = db.execute(
-                "SELECT 1 FROM policies WHERE cid=? AND project=?", (dst_cid, project)
-            ).fetchone()
-            if exists:
-                return False
-            row = db.execute(
-                "SELECT data FROM policies WHERE cid=? AND project=?", (src_cid, project)
-            ).fetchone()
-            if not row:
-                return False
-            policy = json.loads(row[0])
-            policy["connectionId"] = dst_cid
-            db.execute(
-                "INSERT OR REPLACE INTO policies VALUES (?,?,?,?)",
-                (dst_cid, project, 0, json.dumps(policy)),
-            )
-            return True
 
     def stale_approvals(self, db, cid, project, keep=None):
         for row in db.execute(
@@ -626,7 +629,7 @@ class Store(NoteRouting):
                 "policies": [
                     {
                         "projectId": r["project"],
-                        "policy": json.loads(r["data"]),
+                        "policy": self._effective_policy(r["cid"], r["revision"], r["data"]),
                         "revision": r["revision"],
                     }
                     for r in db.execute(

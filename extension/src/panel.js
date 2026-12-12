@@ -18,6 +18,9 @@ import {
   renderConnectPanel,
   renderProxyWizardModal,
   renderWorkspacesPanel,
+  localPolicyConnection,
+  workspaceConnections,
+  pendingProjectConnector,
 } from "./renderers.js";
 
 export const TABS = Object.freeze(["connect", "workspaces", "activity"]);
@@ -172,6 +175,8 @@ export function createConsoleController({
 
     // Workspaces & permissions
     selectedConnectionId: "",
+    policyProjectId: "",
+    connectionOverride: "",
     selectedProjectId: "",
     addWorkspaceOpen: false,
     addWorkspacePath: "",
@@ -334,18 +339,34 @@ export function createConsoleController({
     if (!dash) return;
     const installedPlugins = Array.isArray(dash.plugins) ? dash.plugins : [];
 
-    if (dash.connections.length === 0) {
-      state.selectedConnectionId = dash.enforcement === "active" ? "" : "preview";
-    } else if (!dash.connections.some((c) => c.id === state.selectedConnectionId)) {
-      const preferred =
-        dash.connections.find((c) => c.id === "remote-secret") ||
-        dash.connections.find((c) => c.id === "local-cli") ||
-        dash.connections[0];
-      state.selectedConnectionId = preferred.id;
+    const project = dash.projects.find((p) => p.id === state.selectedProjectId) ??
+      dash.projects.find((p) => p.isDefault) ?? dash.projects[0];
+    const projectId = project?.id ?? "";
+    const choices = project ? workspaceConnections(dash, projectId) : [];
+    const local = project && localPolicyConnection(dash);
+    const available = local ? [...choices, local] : choices;
+    const sameProject = state.policyProjectId === projectId;
+    const manual = sameProject && available.find((c) => c.id === state.connectionOverride);
+    if (!manual) state.connectionOverride = "";
+    const editing = sameProject && !forceResetDraft && (state.policyDirty || state.riskConfirm || state.policySaveState === "saving");
+    const retained = editing && available.find((c) => c.id === state.selectedConnectionId);
+    const localOnly = local && !dash.remoteEnabled && !choices.length &&
+      !dash.connectors?.some(c => c.project === projectId);
+    const automatic = localOnly ? local : pendingProjectConnector(dash, projectId, choices) ? null : choices[0];
+    const connectionId = (manual || retained || automatic)?.id ??
+      (project && dash.enforcement !== "active" ? "preview" : "");
+    if (forceResetDraft) state.draftInvalidated = false;
+    if (!sameProject || state.selectedConnectionId !== connectionId) {
+      state.draftInvalidated = Boolean(editing && state.policyDirty && !retained);
+      forceResetDraft = true;
+      state.riskConfirm = null;
+      state.policySaveState = "idle";
+      state.policySaveMessage = "";
+      state.policySaveCode = null;
     }
-
-    if (dash.projects.length === 0) {
-      state.selectedProjectId = "";
+    state.policyProjectId = state.selectedProjectId = projectId;
+    state.selectedConnectionId = connectionId;
+    if (!connectionId) {
       state.policyDraft = null;
       state.policyBaseline = null;
       state.policyRevision = 0;
@@ -353,12 +374,6 @@ export function createConsoleController({
       return;
     }
 
-    if (!dash.projects.some((p) => p.id === state.selectedProjectId)) {
-      const defProj = dash.projects.find((p) => p.isDefault) ?? dash.projects[0];
-      state.selectedProjectId = defProj.id;
-    }
-
-    const project = dash.projects.find((p) => p.id === state.selectedProjectId);
     const matched = dash.policies.find(
       (entry) =>
         entry.projectId === state.selectedProjectId &&
@@ -1295,12 +1310,18 @@ export function createConsoleController({
       }
     },
 
+    onSelectPolicyChannel(channel) {
+      const local = localPolicyConnection(state.dashboard);
+      if (!local || !["local", "remote"].includes(channel)) return;
+      state.connectionOverride = channel === "local" ? local.id : "";
+      syncPolicySelection(true);
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+    },
+
     onSelectConnection(connectionId) {
-      state.selectedConnectionId = connectionId;
-      state.riskConfirm = null;
-      state.policySaveState = "idle";
-      state.policySaveMessage = "";
-      state.policySaveCode = null;
+      const choices = workspaceConnections(state.dashboard, state.selectedProjectId);
+      if (!choices.some((c) => c.id === connectionId)) return;
+      state.connectionOverride = connectionId;
       syncPolicySelection(true);
       renderWorkspacesPanel($("panel-workspaces"), state, handlers);
     },
@@ -1339,6 +1360,7 @@ export function createConsoleController({
     async onApplyPreset(presetId) {
       const dash = state.dashboard;
       if (!dash || !state.selectedProjectId || !state.selectedConnectionId) return;
+      const { selectedProjectId, selectedConnectionId } = state;
       if (dash.enforcement !== "active") {
         showToast(t("panel.previewAutoAll"));
         renderWorkspacesPanel($("panel-workspaces"), state, handlers);
@@ -1350,11 +1372,12 @@ export function createConsoleController({
       renderWorkspacesPanel($("panel-workspaces"), state, handlers);
       try {
         const saved = await backend.applyPermissionPreset(
-          state.selectedProjectId,
-          state.selectedConnectionId,
-          presetId,
-          state.policyRevision
+          selectedProjectId, selectedConnectionId, presetId, state.policyRevision
         );
+        if (state.selectedProjectId !== selectedProjectId || state.selectedConnectionId !== selectedConnectionId) {
+          await refreshAll(false, true);
+          return;
+        }
         state.policyRevision = saved?.revision ?? state.policyRevision + 1;
         if (saved?.policy) {
           state.policyBaseline = JSON.stringify(saved.policy);
@@ -1363,8 +1386,9 @@ export function createConsoleController({
         }
         state.policySaveState = "saved";
         showToast(t("workspaces.presetApplied", { preset: t(`workspaces.preset.${presetId}.label`) }));
-        await refreshAll(true, true);
+        await refreshAll(false, true);
       } catch (error) {
+        if (state.selectedProjectId !== selectedProjectId || state.selectedConnectionId !== selectedConnectionId) return;
         state.policySaveState = "error";
         state.policySaveCode = error?.code ?? null;
         state.policySaveMessage =
@@ -1436,26 +1460,28 @@ export function createConsoleController({
     },
 
     async onSavePolicy() {
-      if (!state.policyDraft || !state.selectedProjectId) return;
+      const { selectedProjectId, selectedConnectionId } = state;
+      if (!selectedProjectId || !selectedConnectionId || state.policyDraft?.connectionId !== selectedConnectionId) return;
       state.policySaveState = "saving";
       state.policySaveMessage = "";
       state.policySaveCode = null;
       renderWorkspacesPanel($("panel-workspaces"), state, handlers);
 
       try {
-        const saved = await backend.saveProjectPolicy(
-          state.selectedProjectId,
-          state.policyDraft,
-          state.policyRevision
-        );
+        const saved = await backend.saveProjectPolicy(selectedProjectId, state.policyDraft, state.policyRevision);
+        if (state.selectedProjectId !== selectedProjectId || state.selectedConnectionId !== selectedConnectionId) {
+          await refreshAll(false, true);
+          return;
+        }
         state.policyRevision = saved?.revision ?? state.policyRevision + 1;
         const savedPolicy = saved?.policy ?? state.policyDraft;
         state.policyBaseline = JSON.stringify(savedPolicy);
         state.policyDraft = JSON.parse(state.policyBaseline);
         state.policyDirty = false;
         state.policySaveState = "saved";
-        await refreshAll(true, true);
+        await refreshAll(false, true);
       } catch (error) {
+        if (state.selectedProjectId !== selectedProjectId || state.selectedConnectionId !== selectedConnectionId) return;
         state.policySaveState = "error";
         state.policySaveCode = error?.code ?? null;
         if (error?.code === "revision_conflict") {

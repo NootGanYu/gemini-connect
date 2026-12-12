@@ -73,6 +73,7 @@ def _launcher_text(python: Path) -> str:
             key.startswith("GEMINI_CONNECT_") and key not in (BUNDLE_ENV, DISABLE_ENV)
         ):
             lines.append(f"export {key}={shlex.quote(value)}")
+    lines.append('if [ "$#" -eq 0 ]; then set -- desktop; fi')
     lines.append(f'exec {shlex.quote(str(python))} -m gemini_connect.cli "$@"')
     return "\n".join(lines) + "\n"
 

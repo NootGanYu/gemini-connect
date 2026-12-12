@@ -71,13 +71,15 @@ def ensure_secret_url_token(directory, *, rotate: bool = False, custom_token: st
 
 
 class OwnerAuth:
-    def __init__(self, database, issuer, scope_hint, *, extra_connections=None, refresh_links=True):
+    def __init__(self, database, issuer, scope_hint, *, extra_connections=None, refresh_links=True,
+                 secret_bindings=None):
         self.database = database
         self.issuer = issuer
         self.resource = issuer + "/mcp"
         self.scope_hint = scope_hint
         self.ticket_binding = None
         self.extra_connections = dict(extra_connections or {})
+        self.secret_bindings = secret_bindings
         # secret-url 模式下 OAuth 客户端已无法连接，不应把遗留的 refresh token
         # 继续列为活动连接，否则客户端会优先选中它、生成对不上的会话票据。
         self.refresh_links = refresh_links
@@ -262,6 +264,10 @@ class OwnerAuth:
 
     def connections(self):
         result = dict(self.extra_connections)
+        if self.secret_bindings:
+            for binding in self.secret_bindings():
+                result[binding.cid] = (project_secret_connection_label(binding.project) if binding.project
+                                       else REMOTE_SECRET_CONNECTION_LABEL)
         if not self.refresh_links:
             return result
         with self.tx() as db:

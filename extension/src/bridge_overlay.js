@@ -1,6 +1,6 @@
 // Gemini Connect 页内嵌入式控制台（极简减法版 · Shadow DOM 隔离）
-// 1. 输入框下方：极简单行条（品牌与状态点 + 项目/模式 + 仅出现时才显示的待确认徽章 + 记录 / 设置）
-// 2. 输入框上方审批卡：标题与路径 + 默认收起的「查看改动」+「允许一次 / 后端提供的长期放行选项 / 拒绝」
+// 1. 页面顶部居中：极简单行条（品牌与状态点 + 项目/模式 + 仅出现时才显示的待确认徽章 + 记录 / 设置）
+// 2. 灵动岛下方审批卡：标题与路径 + 默认收起的「查看改动」+「允许一次 / 后端提供的长期放行选项 / 拒绝」
 // 3. 设置卡片：每次打开默认只显示摘要（「审批 / 完全放开」+「自动跳过网页自带确认卡」开关 + 折叠的「更多设置」）；
 //    开启「完全放开」或「自动跳过网页自带确认卡」均弹出统一的勾选确认框，打钩后才可点确认。
 
@@ -17,6 +17,8 @@ import {
 } from "./i18n.js";
 import {
   describePolicySummary,
+  workspaceConnections,
+  pendingProjectConnector,
   el,
   formatAction,
   formatInstallCommand,
@@ -2158,7 +2160,7 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
   flex: none;
 }
 
-/* 顶部灵动岛形态（首页停泊）：同节点单结构，紧凑态与展开态通过外框宽 + 内部抽屉区双向对称过渡 */
+/* 顶部灵动岛形态：同节点单结构，紧凑态与展开态通过外框宽 + 内部抽屉区双向对称过渡 */
 .gc-bar[data-island="true"] {
   --island-border: rgba(255, 255, 255, 0.26);
   justify-content: flex-start;
@@ -2241,16 +2243,6 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
   max-width: 164px;
 }
 
-/* 返程飞回顶部灵动岛前半程：平滑淡出右侧扩展抽屉，随后自然切回居中紧凑小药丸 */
-.gc-bar[data-shuttle-returning="true"] .gc-island-extra,
-.gc-bar[data-shuttle-returning="true"] .gc-bar-right,
-.gc-bar[data-shuttle-returning="true"] .gc-island-sep,
-.gc-bar[data-shuttle-returning="true"] .gc-dot {
-  opacity: 0;
-  transform: translateX(-8px);
-  transition: opacity 150ms ease, transform 200ms ease;
-  pointer-events: none;
-}
 
 .gc-bar-left {
   display: flex;
@@ -3266,13 +3258,6 @@ function isVisibleRect(rect, minW = 24, minH = 16) {
   );
 }
 
-function buttonCleanText(node) {
-  if (!node) return "";
-  const raw = (node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
-  if (raw) return raw;
-  return (node.getAttribute?.("aria-label") || "").trim();
-}
-
 function findComposerPill(rootDoc) {
   const explicit = rootDoc.querySelector("[data-gemini-connect-composer]");
   if (explicit) return { pill: explicit, explicit: true };
@@ -3318,51 +3303,6 @@ function findComposerPill(rootDoc) {
   return null;
 }
 
-function findModesInfo(rootDoc, pillRect) {
-  const explicit = rootDoc.querySelector("[data-gemini-connect-modes]");
-  if (explicit) {
-    const btns = [...explicit.querySelectorAll("button")].filter((b) => !b.hasAttribute("data-gc-bridge-mode-btn"));
-    const refBtn = btns.find((b) => /^(task|任务)$/i.test(buttonCleanText(b))) || btns[btns.length - 1] || null;
-    return { container: explicit, insertAfter: refBtn, refBtn };
-  }
-
-  const candidates = [...rootDoc.querySelectorAll('button, [role="tab"], [role="button"], [role="radio"]')];
-  const chatBtns = [];
-  const taskBtns = [];
-  for (const b of candidates) {
-    if (b.hasAttribute("data-gc-bridge-mode-btn")) continue;
-    const rect = b.getBoundingClientRect();
-    if (!isVisibleRect(rect, 24, 18)) continue;
-    if (pillRect && (rect.top < pillRect.bottom - 16 || rect.top > pillRect.bottom + 180)) continue;
-    const text = buttonCleanText(b);
-    const aria = (b.getAttribute("aria-label") || "").trim();
-    if (/^(chat|对话)$/i.test(text) || /^(chat|对话)$/i.test(aria)) chatBtns.push({ el: b, rect });
-    else if (/^(task|任务)$/i.test(text) || /^(task|任务)$/i.test(aria)) taskBtns.push({ el: b, rect });
-  }
-
-  for (const c of chatBtns) {
-    for (const t of taskBtns) {
-      if (Math.abs(c.rect.top - t.rect.top) > 28) continue;
-      if (Math.abs(c.rect.left - t.rect.left) > 320) continue;
-      // 向上查找包含两者的最小公共祖先（兼容 Angular 给每个按钮包 wrapper 的场景）
-      const ancestors = [];
-      let p = c.el.parentElement;
-      for (let i = 0; i < 4 && p && p !== rootDoc.body; i++) {
-        ancestors.push(p);
-        p = p.parentElement;
-      }
-      let cur = t.el;
-      while (cur && cur !== rootDoc.body) {
-        if (ancestors.includes(cur.parentElement)) {
-          return { container: cur.parentElement, insertAfter: cur, refBtn: t.el };
-        }
-        cur = cur.parentElement;
-      }
-    }
-  }
-  return null;
-}
-
 function detectPageTheme(doc) {
   const bg = getComputedStyle(doc.body || doc.documentElement).backgroundColor || "";
   const m = bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
@@ -3370,8 +3310,6 @@ function detectPageTheme(doc) {
   const lum = 0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3]);
   return lum > 160 ? "light" : "dark";
 }
-
-const SHUTTLE_Z = 2147483000;
 
 function computeSafeZIndex(doc) {
   const overlay = doc.querySelector(".cdk-overlay-container");
@@ -3384,67 +3322,8 @@ function computeSafeZIndex(doc) {
   return 992;
 }
 
-const DOCK_HANDOFF_KEY = "gemini_connect_dock_handoff_v1";
-
-function saveDockHandoff(rect, isHome) {
-  if (!rect || !Number.isFinite(rect.top) || !Number.isFinite(rect.width) || rect.width < 110) return;
-  try {
-    sessionStorage.setItem(
-      DOCK_HANDOFF_KEY,
-      JSON.stringify({
-        left: Math.round(rect.left),
-        top: Math.round(rect.top),
-        width: Math.round(rect.width),
-        isHome: Boolean(isHome),
-        ts: Date.now(),
-      })
-    );
-  } catch {}
-}
-
-function consumeDockHandoff(currentIsHome) {
-  try {
-    const raw = sessionStorage.getItem(DOCK_HANDOFF_KEY);
-    if (!raw) return null;
-    sessionStorage.removeItem(DOCK_HANDOFF_KEY);
-    const saved = JSON.parse(raw);
-    if (!saved || typeof saved !== "object") return null;
-    if (Date.now() - Number(saved.ts || 0) > 2500) return null;
-    if (Boolean(saved.isHome) === Boolean(currentIsHome)) return null;
-    if (!Number.isFinite(saved.left) || !Number.isFinite(saved.top) || !Number.isFinite(saved.width)) return null;
-    if (saved.width < 110) return null;
-    return { left: saved.left, top: saved.top, width: saved.width, isHome: Boolean(saved.isHome) };
-  } catch {
-    return null;
-  }
-}
-
 function isHomeUrlPath(pathname = location.pathname || "/") {
   return /^\/(?:u\/\d+\/)?(?:app\/?)?$/.test(pathname);
-}
-
-function hasVisibleChatTurn(doc) {
-  const turns = doc.querySelectorAll("user-query, model-response");
-  if (!turns || turns.length === 0) return false;
-  for (const node of turns) {
-    if (!node.isConnected) continue;
-    const cs = typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
-    if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0")) continue;
-    if (typeof node.getBoundingClientRect === "function") {
-      const r = node.getBoundingClientRect();
-      if (r && (r.width > 0 || r.height > 0)) return true;
-      if (!cs) return true;
-      continue;
-    }
-    return true;
-  }
-  return false;
-}
-
-function isHomePage(doc, modes) {
-  if (!isHomeUrlPath(location.pathname || "/")) return false;
-  if (modes) return true;
-  return !hasVisibleChatTurn(doc);
 }
 
 function estimateMainCenterX(doc, vw) {
@@ -3457,51 +3336,6 @@ function estimateMainCenterX(doc, vw) {
     }
   }
   return vw / 2;
-}
-
-function findChatScroller(doc) {
-  for (const sel of [
-    'infinite-scroller[data-test-id="chat-history-container"]',
-    "infinite-scroller.chat-history",
-    "chat-window-content infinite-scroller",
-  ]) {
-    const found = doc.querySelector(sel);
-    if (found && found.clientHeight >= 160) return found;
-  }
-  const root = doc.querySelector("chat-window, main") || doc.body;
-  let best = null;
-  let bestArea = 0;
-  for (const node of root.querySelectorAll("infinite-scroller, [class*='chat-history'], [class*='scroll']")) {
-    const r = node.getBoundingClientRect();
-    if (r.width < 320 || r.height < 180) continue;
-    const oy = getComputedStyle(node).overflowY;
-    if (oy !== "auto" && oy !== "scroll") continue;
-    const area = r.width * r.height;
-    if (area > bestArea) {
-      bestArea = area;
-      best = node;
-    }
-  }
-  return best;
-}
-
-function findHomeHeadingEl(doc, pillRect) {
-  if (!pillRect) return null;
-  const headings = doc.querySelectorAll('h1, [role="heading"]');
-  let best = null;
-  let bestTop = Infinity;
-  for (const h of headings) {
-    const r = h.getBoundingClientRect();
-    if (!isVisibleRect(r, 80, 20)) continue;
-    // 欢迎标题位于输入胶囊上方 8~240px 内，且水平与输入胶囊重叠
-    if (r.bottom > pillRect.top + 8 || r.top < Math.max(40, pillRect.top - 240)) continue;
-    if (r.right < pillRect.left || r.left > pillRect.right) continue;
-    if (r.top < bestTop) {
-      bestTop = r.top;
-      best = h;
-    }
-  }
-  return best;
 }
 
 export const BUILTIN_GEMINI_APPS = new Set([
@@ -4805,6 +4639,9 @@ export function mountGeminiConnectOverlay({
     removingProjectId: null,
 
     selectedConnectionId: "",
+    policyProjectId: "",
+    remoteOverride: "",
+    selectionEpoch: 0,
     selectedProjectId: "",
     policyDraft: null,
     policyBaseline: null,
@@ -4866,35 +4703,43 @@ export function mountGeminiConnectOverlay({
     });
   }
   let unsubSkipStorage = null;
-  if (typeof transport.getSkipWebConsent === "function") {
-    Promise.resolve(transport.getSkipWebConsent())
-      .then((enabled) => {
-        if (destroyed) return;
-        const nextVal = Boolean(enabled);
-        if (nextVal !== state.skipWebConsent) {
-          state.skipWebConsent = nextVal;
-          if (nextVal) state.handledFingerprints.clear();
-          renderTop();
-          scanWebConsent();
-        }
-      })
-      .catch(() => {});
-  } else if (transport.mode !== "extension") {
-    try {
-      state.skipWebConsent = localStorage.getItem("gemini_connect_skip_web_consent_v2") === "1";
-    } catch {}
-  }
-  if (typeof transport.onSkipWebConsentChange === "function") {
-    unsubSkipStorage = transport.onSkipWebConsentChange((nextVal) => {
-      if (destroyed) return;
-      const enabled = Boolean(nextVal);
-      if (enabled === state.skipWebConsent) return;
-      state.skipWebConsent = enabled;
+  let consentScope = "";
+  let consentVersion = 0;
+
+  function syncConsentScope() {
+    const scope = state.selectedConnectionId && state.selectedProjectId
+      ? JSON.stringify([state.dashboard?.service?.origin || "", state.selectedProjectId, state.selectedConnectionId])
+      : "";
+    if (consentScope === scope) return;
+    consentScope = scope;
+    const version = ++consentVersion;
+    unsubSkipStorage?.();
+    unsubSkipStorage = null;
+    state.skipWebConsent = false;
+    state.handledFingerprints.clear();
+    if (!scope) return;
+    const apply = enabled => {
+      if (destroyed || consentScope !== scope || state.skipWebConsent === Boolean(enabled)) return;
+      state.skipWebConsent = Boolean(enabled);
       if (enabled) state.handledFingerprints.clear();
       renderTop();
       renderBottom();
       scanWebConsent();
-    });
+    };
+    if (typeof transport.onSkipWebConsentChange === "function") {
+      unsubSkipStorage = transport.onSkipWebConsentChange(value => {
+        if (consentScope !== scope) return;
+        ++consentVersion;
+        apply(value);
+      }, scope);
+    }
+    if (typeof transport.getSkipWebConsent === "function") {
+      Promise.resolve(transport.getSkipWebConsent(scope))
+        .then(value => { if (version === consentVersion) apply(value); })
+        .catch(() => {});
+    } else if (transport.mode !== "extension") {
+      try { apply(localStorage.getItem("gemini_connect_skip_web_consent_v3:" + scope) === "1"); } catch {}
+    }
   }
 
   let fileCardsPrefResolved = typeof transport.getFileCardsEnabled !== "function";
@@ -4981,7 +4826,9 @@ export function mountGeminiConnectOverlay({
       }
       return;
     }
-    let forProject = projectConnectorName(projectId);
+    const registered = state.selectedConnectionId === `remote-secret:${projectId}`
+      ? state.dashboard?.connectors?.find(c => c.project === projectId) : null;
+    let forProject = normalizeConnectorName(registered?.name) || projectConnectorName(projectId);
     // 老用户迁移：完全没有项目映射时，把旧全局连接器名一次性归到当前项目。
     if (!forProject && state.globalConnectorName && Object.keys(state.connectorMap || {}).length === 0) {
       forProject = state.globalConnectorName;
@@ -5106,7 +4953,6 @@ export function mountGeminiConnectOverlay({
       '[data-gc-hijacked="1"]{display:none !important;}' +
       '[data-gc-file-cards-hidden="1"]{display:none !important;}' +
       '[data-gc-hijacked="clicking"]{position:fixed !important;left:-9999px !important;top:-9999px !important;opacity:0 !important;pointer-events:none !important;}' +
-      '[data-gc-chat-scroller="1"]::after{content:"";display:block;width:100%;height:var(--gc-chat-clearance,0px);flex:0 0 auto;pointer-events:none;}' +
       '[data-gc-activating-mention="1"] .cdk-overlay-container,[data-gc-activating-mention="1"] .cdk-overlay-pane,[data-gc-activating-mention="1"] [role="menu"],[data-gc-activating-mention="1"] [role="listbox"]{opacity:0 !important;pointer-events:none !important;transition:none !important;animation:none !important;}' +
       '.gc-path-reveal-btn{display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;width:19px;height:19px;margin:0 2px 0 4px;padding:0;border-radius:5px;border:1px solid color-mix(in srgb,currentColor 18%,transparent);background:color-mix(in srgb,currentColor 7%,transparent);color:inherit;opacity:.68;cursor:pointer;line-height:1;transition:opacity .15s ease,background-color .15s ease,border-color .15s ease,color .15s ease,transform .12s ease;}' +
       '.gc-path-reveal-btn:hover{opacity:1;color:#3367e8;border-color:rgba(51,103,232,.48);background:rgba(51,103,232,.14);}' +
@@ -5273,8 +5119,8 @@ export function mountGeminiConnectOverlay({
     const val = Boolean(nextExpanded);
     if (state.islandExpanded === val) return;
     state.islandExpanded = val;
-    const islandMode = !cachedFound?.explicit && lastIsHomeMode;
-    if (islandMode && !shuttleState.active && !hasUrgentIslandActivityNow()) {
+    const islandMode = !cachedFound?.explicit;
+    if (islandMode && !hasUrgentIslandActivityNow()) {
       if (applyIslandCompactInPlace(!val)) {
         syncAnchors(false);
         return;
@@ -5285,10 +5131,10 @@ export function mountGeminiConnectOverlay({
 
   const onIslandMouseEnter = () => {
     islandHovered = true;
-    if (destroyed || !lastIsHomeMode || cachedFound?.explicit || shuttleState.active) return;
+    if (destroyed || cachedFound?.explicit) return;
     clearTimeout(islandHoverTimer);
     islandHoverTimer = setTimeout(() => {
-      if (destroyed || !lastIsHomeMode || state.islandExpanded) return;
+      if (destroyed || state.islandExpanded) return;
       setIslandExpanded(true);
     }, 80);
   };
@@ -5545,13 +5391,15 @@ export function mountGeminiConnectOverlay({
   }
 
   function setSkipWebConsent(enabled) {
+    if (!consentScope) return;
+    ++consentVersion;
     state.skipWebConsent = Boolean(enabled);
     if (state.skipWebConsent) state.handledFingerprints.clear();
     if (typeof transport.setSkipWebConsent === "function") {
-      Promise.resolve(transport.setSkipWebConsent(state.skipWebConsent)).catch(() => {});
+      Promise.resolve(transport.setSkipWebConsent(state.skipWebConsent, consentScope)).catch(() => {});
     } else if (transport.mode !== "extension") {
       try {
-        localStorage.setItem("gemini_connect_skip_web_consent_v2", state.skipWebConsent ? "1" : "0");
+        localStorage.setItem("gemini_connect_skip_web_consent_v3:" + consentScope, state.skipWebConsent ? "1" : "0");
       } catch {}
     }
     scanWebConsent();
@@ -5591,7 +5439,7 @@ export function mountGeminiConnectOverlay({
     state.removingProjectConfirmId = null;
     state.connectorPicker = null;
     const shouldSmoothCollapse = Boolean(
-      lastIsHomeMode && !islandHovered && !state.islandExpanded && !cachedFound?.explicit && !shuttleState.active
+      !islandHovered && !state.islandExpanded && !cachedFound?.explicit
     );
     if (shouldSmoothCollapse) {
       state.islandExpanded = true;
@@ -6066,50 +5914,18 @@ export function mountGeminiConnectOverlay({
   }
 
   let observedPill = null;
-  let paddedContainer = null;
-  let paddedOrigBottom = "";
-  let topPadContainer = null;
-  let topPadOrig = "";
-  let topPadBasePx = 0;
-  let cachedScroller = null;
-  let lastChatClearance = 0;
-  let lastIsHomeMode = isHomePage(document, null);
   let lastPathname = location.pathname || "/";
   let lastStableRect = null;
-  const shuttleState = {
-    active: false,
-    targetIsHome: lastIsHomeMode,
-    rafId: 0,
-    cx: 0,
-    y: 0,
-    w: 0,
-    startY: 0,
-    vcx: 0,
-    vy: 0,
-    vwVel: 0,
-    dirY: 1,
-    minSafeW: 220,
-    passedTarget: false,
-    compactSwitched: false,
-    lastTs: 0,
-    elapsedMs: 0,
-    holdFrames: 0,
-  };
   let hasInitialAnchor = false;
-  let handoffChecked = false;
   let bottomBaseStyled = false;
-  let lastSavedHandoffSig = "";
   let trackRaf = 0;
   let trackUntil = 0;
   let routeWatchTimer = null;
 
   // 节点与样式缓存：避免动画期间每帧全页 querySelectorAll 与 getComputedStyle 导致主线程掉帧
   let cachedFound = null;
-  let cachedModes = null;
-  let cachedHeadingEl = null;
   let cachedBaseZ = 992;
   let lastDomScanAt = 0;
-  let lastModesScanAt = 0;
   let lastMetaScanAt = 0;
   let lastSilentSig = "";
 
@@ -6119,123 +5935,6 @@ export function mountGeminiConnectOverlay({
           syncAnchors(false);
         })
       : null;
-
-  const topResizeObserver =
-    typeof ResizeObserver === "function"
-      ? new ResizeObserver(() => {
-          syncChatBottomClearance();
-        })
-      : null;
-  topResizeObserver?.observe(topHost);
-
-  function restorePaddedContainer() {
-    if (!paddedContainer) return;
-    paddedContainer.style.paddingBottom = paddedOrigBottom;
-    paddedContainer.removeAttribute("data-gc-padded");
-    paddedContainer = null;
-    paddedOrigBottom = "";
-  }
-
-  function restoreChatClearance() {
-    if (topPadContainer) {
-      topPadContainer.style.paddingTop = topPadOrig;
-      topPadContainer = null;
-      topPadOrig = "";
-      topPadBasePx = 0;
-    }
-    if (cachedScroller) {
-      cachedScroller.removeAttribute("data-gc-chat-scroller");
-      cachedScroller.style.removeProperty("--gc-chat-clearance");
-    }
-    lastChatClearance = 0;
-  }
-
-  function syncChatBottomClearance() {
-    // 仅会话页（非本地预览页、非首页）需要给聊天滚动区腾出卡片高度留白，避免最新回答藏在卡片后面
-    if (cachedFound?.explicit || lastIsHomeMode || !cachedFound?.pill?.isConnected) {
-      if (lastChatClearance !== 0 || topPadContainer) restoreChatClearance();
-      return;
-    }
-
-    const topRect = topHost.getBoundingClientRect();
-    const topH = Math.ceil(topRect.height);
-    const desired = topH > 4 ? topH + 22 : 0;
-
-    if (!cachedScroller || !cachedScroller.isConnected) {
-      cachedScroller = findChatScroller(document);
-    }
-    const scroller = cachedScroller;
-
-    if (desired === 0) {
-      if (lastChatClearance !== 0 || topPadContainer) restoreChatClearance();
-      return;
-    }
-
-    if (
-      desired === lastChatClearance &&
-      (topPadContainer?.isConnected || scroller?.getAttribute("data-gc-chat-scroller") === "1")
-    ) {
-      return;
-    }
-
-    const prevClearance = lastChatClearance;
-    const wasNearBottom = Boolean(
-      scroller &&
-        scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= Math.max(150, prevClearance + 48)
-    );
-
-    const pill = cachedFound.pill;
-    const inputWrap = pill.closest("input-container") || pill.closest(".input-area-container");
-    let usedPaddingTop = false;
-
-    // 方案 1：优先给流内底部输入容器加 padding-top，直接把聊天滚动区物理底边抬到审批卡上方
-    if (inputWrap && inputWrap.isConnected) {
-      const pos = getComputedStyle(inputWrap).position;
-      if (pos !== "absolute" && pos !== "fixed") {
-        const pillTopBefore = pill.getBoundingClientRect().top;
-        if (topPadContainer !== inputWrap) {
-          if (topPadContainer) topPadContainer.style.paddingTop = topPadOrig;
-          topPadContainer = inputWrap;
-          topPadOrig = inputWrap.style.paddingTop || "";
-          topPadBasePx = parseFloat(getComputedStyle(inputWrap).paddingTop) || 0;
-        }
-        inputWrap.style.paddingTop = `${Math.round(topPadBasePx + desired)}px`;
-
-        const pillTopAfter = pill.getBoundingClientRect().top;
-        const scrollerBottomAfter = scroller ? scroller.getBoundingClientRect().bottom : 0;
-        const topHostTop = topHost.getBoundingClientRect().top;
-        const pushedPill = Math.abs(pillTopAfter - pillTopBefore) > 6;
-        const stillOverlaps = Boolean(scroller && scrollerBottomAfter > topHostTop + 14);
-
-        if (!pushedPill && !stillOverlaps) {
-          usedPaddingTop = true;
-          if (scroller) {
-            scroller.removeAttribute("data-gc-chat-scroller");
-            scroller.style.removeProperty("--gc-chat-clearance");
-          }
-        } else {
-          // 若页面改为绝对定位叠层或挤动输入框，立刻还原并切到方案 2
-          inputWrap.style.paddingTop = topPadOrig;
-          topPadContainer = null;
-          topPadOrig = "";
-          topPadBasePx = 0;
-        }
-      }
-    }
-
-    // 方案 2（通用兜底）：通过聊天滚动容器 ::after 末尾占位撑开滚动底部，绝不漏挡最新回答
-    if (!usedPaddingTop && scroller) {
-      scroller.setAttribute("data-gc-chat-scroller", "1");
-      scroller.style.setProperty("--gc-chat-clearance", `${desired}px`);
-    }
-
-    lastChatClearance = desired;
-
-    // 若用户原本正在看最底部最新回答，卡片弹出或变高时自动顺滑把回答顶出卡片上方
-    if (scroller && wasNearBottom && desired > prevClearance) {
-      scroller.scrollTop += desired - prevClearance;
-    }
-  }
 
   // 清理旧版本在首页「对话 / 任务」旁挂载的独立 Bridge 按钮，保持首页原有居中对称排版
   for (const staleBtn of document.querySelectorAll("[data-gc-bridge-mode-btn]")) {
@@ -6254,44 +5953,27 @@ export function mountGeminiConnectOverlay({
     );
   }
 
-  function persistDockState(rect, isHome, force = false) {
-    if (!rect || cachedFound?.explicit) return;
-    const sig = `${Math.round(rect.left)}:${Math.round(rect.top)}:${Math.round(rect.width)}:${isHome ? 1 : 0}`;
-    if (!force && sig === lastSavedHandoffSig) return;
-    lastSavedHandoffSig = sig;
-    saveDockHandoff(rect, isHome);
-  }
-
-  function applyBottomRestStyle({
-    left,
-    top,
-    width,
-    zIndex,
-    opacity = 1,
-    pointerEvents = "auto",
-    withTransition = false,
-  }) {
+  function positionIsland(left, width, zIndex) {
     if (!bottomBaseStyled) {
       bottomHost.style.cssText =
         "position:fixed;left:0;top:0;margin:0;box-sizing:border-box;transform-origin:50% 50%;will-change:transform,width;";
       bottomBaseStyled = true;
     }
     const shrinking = Boolean(lastStableRect && width < lastStableRect.width - 4);
-    const nextTransition = withTransition
+    const nextTransition = hasInitialAnchor
       ? shrinking
         ? "transform 320ms cubic-bezier(0.22,1,0.36,1), width 320ms cubic-bezier(0.22,1,0.36,1), opacity 180ms ease"
         : "transform 360ms cubic-bezier(0.32,1.24,0.62,1), width 360ms cubic-bezier(0.32,1.24,0.62,1), opacity 180ms ease"
       : "none";
-    const nextTransform = `translate3d(${left}px,${top}px,0)`;
+    const nextTransform = `translate3d(${left}px,14px,0)`;
     const nextWidth = `${width}px`;
     const nextZ = String(zIndex);
-    const nextOpacity = String(opacity);
     if (bottomHost.style.transition !== nextTransition) bottomHost.style.transition = nextTransition;
     if (bottomHost.style.transform !== nextTransform) bottomHost.style.transform = nextTransform;
     if (bottomHost.style.width !== nextWidth) bottomHost.style.width = nextWidth;
     if (bottomHost.style.zIndex !== nextZ) bottomHost.style.zIndex = nextZ;
-    if (bottomHost.style.opacity !== nextOpacity) bottomHost.style.opacity = nextOpacity;
-    if (bottomHost.style.pointerEvents !== pointerEvents) bottomHost.style.pointerEvents = pointerEvents;
+    if (bottomHost.style.opacity !== "1") bottomHost.style.opacity = "1";
+    if (bottomHost.style.pointerEvents !== "auto") bottomHost.style.pointerEvents = "auto";
   }
 
   function measureIslandWidth(maxWidth, forceCompact = false) {
@@ -6302,7 +5984,7 @@ export function mountGeminiConnectOverlay({
     const extraEl = bar?.querySelector(".gc-island-extra");
     let natural = isCompact ? 142 : 344;
     if (brandEl && extraEl) {
-      // 首页顶部灵动岛统一单结构：严格按品牌宽与右侧抽屉宽精准计算，紧凑态左右 14px+1px 完全对称
+      // 顶部灵动岛统一单结构：严格按品牌宽与右侧抽屉宽精准计算，紧凑态左右 14px+1px 完全对称
       const bw = brandEl.scrollWidth || brandEl.getBoundingClientRect().width;
       const ew = extraEl.scrollWidth || extraEl.getBoundingClientRect().width;
       if (bw > 20) {
@@ -6325,284 +6007,6 @@ export function mountGeminiConnectOverlay({
     }
     const minW = isCompact ? Math.min(126, maxWidth) : Math.min(200, maxWidth);
     return Math.round(Math.min(Math.max(natural, minW), maxWidth));
-  }
-
-  function cancelShuttle() {
-    if (shuttleState.rafId) {
-      cancelAnimationFrame(shuttleState.rafId);
-      shuttleState.rafId = 0;
-    }
-    shuttleState.active = false;
-  }
-
-  function snapshotBottomRect() {
-    const r = bottomHost.getBoundingClientRect();
-    if (r.width >= 120 && r.height >= 20 && r.bottom > -20 && r.top < window.innerHeight + 20) {
-      return { left: r.left, top: r.top, width: r.width };
-    }
-    return lastStableRect ? { ...lastStableRect } : null;
-  }
-
-  function resolveLiveTarget(targetIsHome) {
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    let found = cachedFound;
-    const pillRectNow = found?.pill?.isConnected ? found.pill.getBoundingClientRect() : null;
-    if (
-      !found?.pill?.isConnected ||
-      !isVisibleRect(pillRectNow, 120, 24) ||
-      (!targetIsHome && pillRectNow.bottom < vh * 0.78)
-    ) {
-      const fresh = findComposerPill(document);
-      if (fresh) {
-        found = fresh;
-        cachedFound = fresh;
-      }
-    }
-
-    if (targetIsHome) {
-      if (paddedContainer) restorePaddedContainer();
-      let centerX = estimateMainCenterX(document, vw);
-      let maxW = Math.min(680, vw - 28);
-      if (found?.pill) {
-        const pr = found.pill.getBoundingClientRect();
-        if (isVisibleRect(pr, 120, 24)) {
-          maxW = Math.round(Math.min(Math.max(pr.width, 300), vw - 24));
-          const pLeft = Math.round(Math.max(12, Math.min(pr.left, vw - maxW - 12)));
-          centerX = pLeft + maxW / 2;
-        }
-      }
-      const wantCompact = !state.islandExpanded && !hasUrgentIslandActivityNow();
-      const barWidth = measureIslandWidth(maxW, wantCompact);
-      const barLeft = Math.round(Math.max(12, Math.min(centerX - barWidth / 2, vw - barWidth - 12)));
-      return { cx: barLeft + barWidth / 2, top: 14, width: barWidth, pillSettled: true };
-    }
-
-    if (found?.pill) {
-      const pill = found.pill;
-      let pillRect = pill.getBoundingClientRect();
-      if (isVisibleRect(pillRect, 120, 24)) {
-        const atBottom = pillRect.bottom >= vh * 0.78;
-        if (atBottom) {
-          const inputWrap = pill.closest("input-container") || pill.closest(".input-area-container");
-          if (inputWrap && vh - pillRect.bottom < 46) {
-            if (paddedContainer !== inputWrap || inputWrap.style.paddingBottom !== "48px") {
-              if (paddedContainer !== inputWrap) {
-                restorePaddedContainer();
-                paddedContainer = inputWrap;
-                paddedOrigBottom = inputWrap.style.paddingBottom || "";
-                inputWrap.setAttribute("data-gc-padded", "1");
-              }
-              inputWrap.style.paddingBottom = "48px";
-              pillRect = pill.getBoundingClientRect();
-            }
-          }
-        }
-        const pillWidth = Math.round(Math.min(Math.max(pillRect.width, 300), vw - 24));
-        const pillLeft = Math.round(Math.max(12, Math.min(pillRect.left, vw - pillWidth - 12)));
-        // 输入框未彻底落底前先直奔视口底边，绝不把屏幕中段/输入框上方误当终点；落底后精确锁在输入框下沿 +6px
-        const bottomTop = atBottom
-          ? Math.round(Math.min(pillRect.bottom + 6, vh - 42))
-          : Math.round(Math.max(60, vh - 44));
-        return {
-          cx: pillLeft + pillWidth / 2,
-          top: bottomTop,
-          width: pillWidth,
-          pillSettled: atBottom,
-        };
-      }
-    }
-
-    const centerX = estimateMainCenterX(document, vw);
-    const barWidth = Math.round(Math.min(720, vw - 28));
-    const barLeft = Math.round(Math.max(12, Math.min(centerX - barWidth / 2, vw - barWidth - 12)));
-    return {
-      cx: barLeft + barWidth / 2,
-      top: Math.round(Math.max(60, vh - 44)),
-      width: barWidth,
-      pillSettled: false,
-    };
-  }
-
-  function startIslandShuttle(targetIsHome) {
-    const fromRect = shuttleState.active
-      ? { left: shuttleState.cx - shuttleState.w / 2, top: shuttleState.y, width: shuttleState.w }
-      : lastStableRect || snapshotBottomRect();
-
-    const wasActive = shuttleState.active;
-    if (shuttleState.rafId) {
-      cancelAnimationFrame(shuttleState.rafId);
-      shuttleState.rafId = 0;
-    }
-    if (!fromRect) {
-      shuttleState.active = false;
-      return;
-    }
-
-    clearTimeout(islandHoverTimer);
-    if (targetIsHome) state.islandExpanded = false;
-
-    const barEl = bottomRoot.querySelector(".gc-bar");
-    if (barEl) {
-      // 保留起始形态 1 帧避免闪跳，起飞后切为目标形态随飞行平滑变色
-      barEl.setAttribute("data-island", String(!targetIsHome));
-    }
-
-    shuttleState.active = true;
-    shuttleState.targetIsHome = targetIsHome;
-    shuttleState.cx = fromRect.left + fromRect.width / 2;
-    shuttleState.y = fromRect.top;
-    shuttleState.w = fromRect.width;
-    shuttleState.startY = fromRect.top;
-    shuttleState.compactSwitched = false;
-    if (!wasActive) {
-      shuttleState.vcx = 0;
-      shuttleState.vy = 0;
-      shuttleState.vwVel = 0;
-    }
-    shuttleState.dirY = targetIsHome ? -1 : 1;
-    shuttleState.passedTarget = false;
-    shuttleState.lastTs = 0;
-    shuttleState.elapsedMs = 0;
-    // 新会话 -> 旧会话跨过 1 帧让已缓存旧会话先完成大批量排版，保证飞行全程可见且不被主线程尖峰吞掉
-    shuttleState.holdFrames = wasActive ? 0 : 1;
-
-    // 切为逐帧实时弹簧控制（关闭 CSS transition 避免打架），飞行全程维持最顶层绝不被任何页面图层遮挡
-    bottomBaseStyled = false;
-    const startLeft = Math.round(shuttleState.cx - shuttleState.w / 2);
-    const startTop = Math.round(shuttleState.y);
-    const startWidth = Math.round(shuttleState.w);
-    bottomHost.style.cssText =
-      `position:fixed;left:0;top:0;margin:0;box-sizing:border-box;opacity:1;` +
-      `transform-origin:50% 50%;will-change:transform,width;transition:none;z-index:${SHUTTLE_Z};`;
-    bottomHost.style.width = `${startWidth}px`;
-    bottomHost.style.transform = `translate3d(${startLeft}px,${startTop}px,0)`;
-
-    // 去程保持畅快的展开过冲弹性；返程使用略高阻尼平滑收束，避免宽度收窄撞死限幅截平
-    const kPos = targetIsHome ? 225 : 240;
-    const cPos = targetIsHome ? 21.0 : 20.0;
-    const kW = targetIsHome ? 210 : 220;
-    const cW = targetIsHome ? 24.5 : 16.5;
-
-    const step = (ts) => {
-      shuttleState.rafId = 0;
-      if (!shuttleState.active) return;
-
-      if (shuttleState.holdFrames > 0) {
-        shuttleState.holdFrames -= 1;
-        shuttleState.lastTs = ts;
-        shuttleState.rafId = requestAnimationFrame(step);
-        return;
-      }
-
-      const target = resolveLiveTarget(shuttleState.targetIsHome);
-      const curBar = bottomRoot.querySelector(".gc-bar");
-      if (!shuttleState.targetIsHome) {
-        if (curBar && curBar.getAttribute("data-island") !== "false") {
-          renderBottom(true);
-        }
-      } else {
-        // 返程前半程先切深色灵动岛材质并柔和淡出右侧按钮；飞过中段宽度缩窄时再切为对称紧凑小药丸
-        if (curBar && curBar.getAttribute("data-island") !== "true") {
-          renderBottom(true);
-        } else if (!shuttleState.compactSwitched) {
-          const spanY = Math.max(1, Math.abs(shuttleState.startY - target.top));
-          const progY = Math.max(0, Math.min(1, Math.abs(shuttleState.startY - shuttleState.y) / spanY));
-          if (progY >= 0.56 || shuttleState.w <= Math.max(target.width + 130, 270) || shuttleState.elapsedMs >= 160) {
-            shuttleState.compactSwitched = true;
-            curBar?.removeAttribute("data-shuttle-returning");
-            if (!applyIslandCompactInPlace(true)) {
-              renderBottom(true);
-            }
-          }
-        }
-      }
-
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      const rawDt = shuttleState.lastTs ? (ts - shuttleState.lastTs) / 1000 : 1 / 60;
-      shuttleState.lastTs = ts;
-      // dt 限幅 <= 25ms：即使遇到已缓存会话 300ms 排版卡顿也不会跳过动画，且 60Hz/144Hz 手感完全一致
-      const dt = Math.max(0.002, Math.min(0.025, rawDt));
-      shuttleState.elapsedMs += dt * 1000;
-
-      const minSafeW = shuttleState.targetIsHome
-        ? Math.max(118, Math.min(fromRect.width, target.width) - 10)
-        : Math.max(124, Math.min(fromRect.width, target.width) - 4);
-
-      // 2 子步半隐式欧拉弹簧积分
-      const h = dt / 2;
-      for (let s = 0; s < 2; s++) {
-        shuttleState.vy += (kPos * (target.top - shuttleState.y) - cPos * shuttleState.vy) * h;
-        shuttleState.y += shuttleState.vy * h;
-
-        shuttleState.vcx += (kPos * (target.cx - shuttleState.cx) - cPos * shuttleState.vcx) * h;
-        shuttleState.cx += shuttleState.vcx * h;
-
-        shuttleState.vwVel += (kW * (target.width - shuttleState.w) - cW * shuttleState.vwVel) * h;
-        shuttleState.w += shuttleState.vwVel * h;
-      }
-
-      // 仅对“越过终点后的过冲”做软垫限幅：上飞不超顶边，下潜停在输入框下方软弹绝不撞进输入框
-      if (shuttleState.dirY > 0) {
-        const capY = Math.min(vh - 34, target.top + 11);
-        if (shuttleState.y > capY) {
-          shuttleState.y = capY;
-          if (shuttleState.vy > 0) shuttleState.vy *= -0.05;
-        }
-        if (shuttleState.y >= target.top) shuttleState.passedTarget = true;
-      } else {
-        const capY = Math.max(4, target.top - 10);
-        if (shuttleState.y < capY) {
-          shuttleState.y = capY;
-          if (shuttleState.vy < 0) shuttleState.vy *= -0.05;
-        }
-        if (shuttleState.y <= target.top) shuttleState.passedTarget = true;
-      }
-
-      const renderW = Math.max(minSafeW, Math.min(vw - 16, shuttleState.w));
-      const renderX = Math.max(8, Math.min(vw - renderW - 8, shuttleState.cx - renderW / 2));
-      const renderY = Math.max(4, Math.min(vh - 34, shuttleState.y));
-
-      // 苹果灵动岛果冻形变：高速飞行纵向拉伸 + 撞停过冲横向轻压 + 回正
-      const speedRatio = Math.min(1, Math.abs(shuttleState.vy) / 3000);
-      const signedOver = shuttleState.passedTarget
-        ? Math.max(-1, Math.min(1, ((shuttleState.y - target.top) * shuttleState.dirY) / 10))
-        : 0;
-      const sx = 1 - 0.052 * speedRatio + 0.058 * signedOver;
-      const sy = 1 + 0.095 * speedRatio - 0.095 * signedOver;
-
-      bottomHost.style.width = `${renderW.toFixed(1)}px`;
-      bottomHost.style.transform = `translate3d(${renderX.toFixed(1)}px,${renderY.toFixed(1)}px,0) scale(${sx.toFixed(4)},${sy.toFixed(4)})`;
-
-      const settled =
-        target.pillSettled &&
-        Math.abs(target.top - shuttleState.y) < 0.4 &&
-        Math.abs(target.cx - shuttleState.cx) < 0.5 &&
-        Math.abs(target.width - shuttleState.w) < 0.6 &&
-        Math.abs(shuttleState.vy) < 4.5 &&
-        Math.abs(shuttleState.vcx) < 4.5 &&
-        Math.abs(shuttleState.vwVel) < 4.5;
-
-      if (settled || shuttleState.elapsedMs > 1500) {
-        shuttleState.active = false;
-        shuttleState.compactSwitched = true;
-        renderBottom(true);
-        const finalTarget = resolveLiveTarget(shuttleState.targetIsHome);
-        const finalLeft = Math.round(
-          Math.max(12, Math.min(finalTarget.cx - finalTarget.width / 2, vw - finalTarget.width - 12))
-        );
-        lastStableRect = { left: finalLeft, top: finalTarget.top, width: finalTarget.width };
-        persistDockState(lastStableRect, shuttleState.targetIsHome, true);
-        // 落地后立刻降回安全层级（仍低于原生 @/+ 弹窗层）并锁定精确位置
-        syncAnchors(false);
-        return;
-      }
-
-      shuttleState.rafId = requestAnimationFrame(step);
-    };
-
-    shuttleState.rafId = requestAnimationFrame(step);
   }
 
   function syncAnchors(forceRescan = false) {
@@ -6652,17 +6056,16 @@ export function mountGeminiConnectOverlay({
 
     // 优先复用已缓存的输入胶囊节点；路由切换或节点卸载时立刻重扫
     const pillStale = !cachedFound?.pill || !cachedFound.pill.isConnected;
-    const needDomScan = pathChanged || pillStale || (forceRescan && now - lastDomScanAt > 350);
+    const needDomScan = pathChanged || !lastDomScanAt || (pillStale && now - lastDomScanAt > 150) ||
+      (forceRescan && now - lastDomScanAt > 350);
     if (needDomScan) {
       lastDomScanAt = now;
       cachedFound = findComposerPill(document);
     }
-    let found = cachedFound;
+    const found = cachedFound;
 
     // 1) 本地预览页：保持原有流内插入
     if (found?.explicit && found.pill.parentElement) {
-      cancelShuttle();
-      restorePaddedContainer();
       bottomBaseStyled = false;
       const composer = found.pill;
       if (topHost.parentElement !== composer.parentElement || topHost.nextSibling !== composer) {
@@ -6674,252 +6077,43 @@ export function mountGeminiConnectOverlay({
         composer.parentElement.insertBefore(bottomHost, composer.nextSibling);
       }
       topRoot.style.removeProperty("--gc-top-max-h");
-      if (needDomScan || !cachedModes?.container?.isConnected) {
-        cachedModes = findModesInfo(document, null);
-      }
       return;
     }
 
-    // 2) 真实 Gemini 网页：挂载到 document.body，静止时严控 z-index 低于原生弹窗，穿梭时临时置顶并用弹性弹簧飞行
+    // The composer is only a horizontal alignment hint. Chat, list, startup
+    // and in-page navigation all share the same top anchor and drawer.
     if (topHost.parentElement !== document.body) document.body.append(topHost);
     if (bottomHost.parentElement !== document.body) document.body.append(bottomHost);
-    const baseZ = cachedBaseZ;
-    const topZ = baseZ + 4;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-
-    // 若旧输入胶囊短暂隐藏或已卸载，立刻重扫；若暂无可见胶囊，不提前 return，直接落入无 pill 分支避免漏掉返程路由翻转
-    let pillRect = null;
-    if (found?.pill) {
-      pillRect = found.pill.getBoundingClientRect();
-      if (!isVisibleRect(pillRect, 120, 24)) {
-        const fresh = findComposerPill(document);
-        if (fresh?.pill && fresh.pill !== found.pill) {
-          cachedFound = fresh;
-          found = fresh;
-          pillRect = fresh.pill.getBoundingClientRect();
-        } else if (!fresh?.pill) {
-          cachedFound = null;
-          found = null;
-          pillRect = null;
-        } else {
-          return;
-        }
-      }
+    let rect = found?.pill?.getBoundingClientRect();
+    if (rect && !isVisibleRect(rect, 120, 24)) {
+      cachedFound = findComposerPill(document);
+      rect = cachedFound?.pill?.getBoundingClientRect();
     }
-
-    if (found?.pill && pillRect) {
-      const pill = found.pill;
-      if (pillResizeObserver && observedPill !== pill) {
-        if (observedPill) pillResizeObserver.unobserve(observedPill);
-        pillResizeObserver.observe(pill);
-        observedPill = pill;
-      }
-
-      const modeRefNode = cachedModes?.refBtn || cachedModes?.container;
-      const modesInvalid =
-        cachedModes &&
-        (!cachedModes.container?.isConnected ||
-          (cachedModes.refBtn && !cachedModes.refBtn.isConnected) ||
-          !isVisibleRect(modeRefNode.getBoundingClientRect(), 20, 16));
-      const homePathNow = isHomeUrlPath(curPath);
-      const needModesRescan =
-        needDomScan || modesInvalid || (homePathNow && !cachedModes && now - lastModesScanAt > 90);
-      if (needModesRescan) {
-        lastModesScanAt = now;
-        cachedModes = findModesInfo(document, pillRect);
-        cachedHeadingEl = cachedModes ? findHomeHeadingEl(document, pillRect) : null;
-      }
-      const modes = cachedModes;
-      const isHomeMode = isHomePage(document, modes);
-      const modeFlipped = hasInitialAnchor && isHomeMode !== lastIsHomeMode;
-      lastIsHomeMode = isHomeMode;
-
-      // 会话页（非首页）且输入框贴近视口底边时，给输入外框补足底部呼吸间距
-      if (!isHomeMode) {
-        const inputWrap = pill.closest("input-container") || pill.closest(".input-area-container");
-        if (inputWrap && vh - pillRect.bottom < 46) {
-          if (paddedContainer !== inputWrap || inputWrap.style.paddingBottom !== "48px") {
-            if (paddedContainer !== inputWrap) {
-              restorePaddedContainer();
-              paddedContainer = inputWrap;
-              paddedOrigBottom = inputWrap.style.paddingBottom || "";
-              inputWrap.setAttribute("data-gc-padded", "1");
-            }
-            inputWrap.style.paddingBottom = "48px";
-            pillRect = pill.getBoundingClientRect();
-          }
-        }
-      } else if (paddedContainer) {
-        restorePaddedContainer();
-        pillRect = pill.getBoundingClientRect();
-      }
-
-      const pillWidth = Math.round(Math.min(Math.max(pillRect.width, 300), vw - 24));
-      const pillLeft = Math.round(Math.max(12, Math.min(pillRect.left, vw - pillWidth - 12)));
-      const centerX = pillLeft + pillWidth / 2;
-
-      let barWidth;
-      let barLeft;
-      let bottomTop;
-      let nextTopCss;
-      let maxDrawerH;
-
-      if (isHomeMode) {
-        // 首页灵动岛态：紧凑胶囊停泊在主内容区顶部正中（top: 14px），抽屉紧贴灵动岛正下方展开
-        const drawerTop = 60;
-        const drawerWidth = Math.round(Math.min(Math.max(pillWidth, 520), vw - 28));
-        const drawerLeft = Math.round(Math.max(12, Math.min(centerX - drawerWidth / 2, vw - drawerWidth - 12)));
-        maxDrawerH = Math.max(200, Math.min(480, Math.floor(vh - drawerTop - 22)));
-        nextTopCss =
-          `position:fixed;left:${drawerLeft}px;top:${drawerTop}px;width:${drawerWidth}px;` +
-          `z-index:${topZ};margin:0;box-sizing:border-box;pointer-events:none;`;
-      } else {
-        // 会话工作台态：审批卡与抽屉贴在输入框正上方
-        const topBottom = Math.round(Math.min(Math.max(58, vh - pillRect.top + 10), Math.max(58, vh - 190)));
-        maxDrawerH = Math.max(160, Math.min(480, Math.floor(vh - topBottom - 16)));
-        nextTopCss =
-          `position:fixed;left:${pillLeft}px;bottom:${topBottom}px;width:${pillWidth}px;` +
-          `z-index:${topZ};margin:0;box-sizing:border-box;pointer-events:none;`;
-      }
-
-      if (topHost.style.cssText !== nextTopCss) topHost.style.cssText = nextTopCss;
-      if (topRoot.style.getPropertyValue("--gc-top-max-h") !== `${maxDrawerH}px`) {
-        topRoot.style.setProperty("--gc-top-max-h", `${maxDrawerH}px`);
-      }
-
-      // 跨文档跳转/整页重载接力：若刚从另一形态跳转回来，首次挂载即续播平滑穿梭动画
-      if (!handoffChecked && !hasInitialAnchor) {
-        handoffChecked = true;
-        const handoff = consumeDockHandoff(isHomeMode);
-        if (handoff) {
-          lastStableRect = { left: handoff.left, top: handoff.top, width: handoff.width };
-          hasInitialAnchor = true;
-          startIslandShuttle(isHomeMode);
-          syncChatBottomClearance();
-          return;
-        }
-      }
-
-      if (modeFlipped) {
-        startIslandShuttle(isHomeMode);
-      } else if (!shuttleState.active) {
-        const barEl = bottomRoot.querySelector(".gc-bar");
-        if (barEl && barEl.getAttribute("data-island") !== String(isHomeMode)) {
-          renderBottom(true);
-        }
-        if (isHomeMode) {
-          barWidth = measureIslandWidth(pillWidth);
-          barLeft = Math.round(Math.max(12, Math.min(centerX - barWidth / 2, vw - barWidth - 12)));
-          bottomTop = 14;
-        } else {
-          barWidth = pillWidth;
-          barLeft = pillLeft;
-          const atBottom = pillRect.bottom >= vh * 0.78;
-          bottomTop = atBottom
-            ? Math.round(Math.min(pillRect.bottom + 6, vh - 42))
-            : Math.round(Math.max(60, vh - 44));
-        }
-        applyBottomRestStyle({
-          left: barLeft,
-          top: bottomTop,
-          width: barWidth,
-          zIndex: baseZ,
-          opacity: 1,
-          pointerEvents: "auto",
-          withTransition: hasInitialAnchor,
-        });
-        lastStableRect = { left: barLeft, top: bottomTop, width: barWidth };
-        persistDockState(lastStableRect, isHomeMode);
-      }
-
-      if (!hasInitialAnchor) {
-        requestAnimationFrame(() => {
-          hasInitialAnchor = true;
-        });
-      }
-      syncChatBottomClearance();
-    } else {
-      restorePaddedContainer();
-      restoreChatClearance();
-      const homeUrl = isHomePage(document, null);
-      const modeFlipped = hasInitialAnchor && homeUrl !== lastIsHomeMode;
-      lastIsHomeMode = homeUrl;
-      const centerX = estimateMainCenterX(document, vw);
-
-      if (homeUrl) {
-        const drawerWidth = Math.round(Math.min(680, vw - 28));
-        const drawerLeft = Math.round(Math.max(12, Math.min(centerX - drawerWidth / 2, vw - drawerWidth - 12)));
-        topHost.style.cssText =
-          `position:fixed;left:${drawerLeft}px;top:60px;width:${drawerWidth}px;z-index:${topZ};pointer-events:none;`;
-        topRoot.style.setProperty("--gc-top-max-h", `${Math.max(200, Math.min(480, vh - 82))}px`);
-      } else {
-        const barWidth = Math.round(Math.min(720, vw - 28));
-        const barLeft = Math.round(Math.max(12, Math.min(centerX - barWidth / 2, vw - barWidth - 12)));
-        topHost.style.cssText =
-          `position:fixed;left:${barLeft}px;bottom:58px;width:${barWidth}px;z-index:${topZ};pointer-events:none;`;
-        topRoot.style.setProperty("--gc-top-max-h", "468px");
-      }
-
-      if (!handoffChecked && !hasInitialAnchor && homeUrl) {
-        handoffChecked = true;
-        const handoff = consumeDockHandoff(true);
-        if (handoff) {
-          lastStableRect = { left: handoff.left, top: handoff.top, width: handoff.width };
-          hasInitialAnchor = true;
-          startIslandShuttle(true);
-          return;
-        }
-      }
-
-      if (modeFlipped) {
-        startIslandShuttle(homeUrl);
-      } else if (!shuttleState.active) {
-        const barEl = bottomRoot.querySelector(".gc-bar");
-        if (barEl && barEl.getAttribute("data-island") !== String(homeUrl)) {
-          renderBottom(true);
-        }
-        if (homeUrl) {
-          // 首页刚刷新且输入胶囊尚未挂载时：直接一步就位顶部灵动岛，彻底消除闪底再跳上
-          const barWidth = measureIslandWidth(Math.min(680, vw - 28));
-          const barLeft = Math.round(Math.max(12, Math.min(centerX - barWidth / 2, vw - barWidth - 12)));
-          applyBottomRestStyle({
-            left: barLeft,
-            top: 14,
-            width: barWidth,
-            zIndex: baseZ,
-            opacity: 1,
-            pointerEvents: "auto",
-            withTransition: hasInitialAnchor,
-          });
-          lastStableRect = { left: barLeft, top: 14, width: barWidth };
-          persistDockState(lastStableRect, true);
-          if (!hasInitialAnchor) {
-            requestAnimationFrame(() => {
-              hasInitialAnchor = true;
-            });
-          }
-        } else {
-          // 旧对话页刷新初始几十毫秒：先隐身等输入框落位，避免首帧底部乱闪
-          const barWidth = Math.round(Math.min(720, vw - 28));
-          const barLeft = Math.round(Math.max(12, Math.min(centerX - barWidth / 2, vw - barWidth - 12)));
-          const bottomTop = Math.round(Math.max(60, vh - 46));
-          applyBottomRestStyle({
-            left: barLeft,
-            top: bottomTop,
-            width: barWidth,
-            zIndex: baseZ,
-            opacity: hasInitialAnchor ? 1 : 0,
-            pointerEvents: hasInitialAnchor ? "auto" : "none",
-            withTransition: hasInitialAnchor,
-          });
-          if (hasInitialAnchor) {
-            lastStableRect = { left: barLeft, top: bottomTop, width: barWidth };
-            persistDockState(lastStableRect, false);
-          }
-        }
-      }
+    const pill = cachedFound?.pill ?? null;
+    if (pillResizeObserver && observedPill !== pill) {
+      if (observedPill) pillResizeObserver.unobserve(observedPill);
+      if (pill) pillResizeObserver.observe(pill);
+      observedPill = pill;
     }
+    const visible = rect && isVisibleRect(rect, 120, 24);
+    const centerX = visible ? rect.left + rect.width / 2 : estimateMainCenterX(document, vw);
+    const maxWidth = Math.max(1, vw - 28);
+    const centered = width => Math.round(Math.max(12, Math.min(centerX - width / 2, vw - width - 12)));
+    const drawerWidth = Math.round(Math.min(visible ? Math.max(520, rect.width) : 680, maxWidth));
+    const drawerCss = `position:fixed;left:${centered(drawerWidth)}px;top:60px;width:${drawerWidth}px;` +
+      `z-index:${cachedBaseZ + 4};margin:0;box-sizing:border-box;pointer-events:none;`;
+    if (topHost.style.cssText !== drawerCss) topHost.style.cssText = drawerCss;
+    const maxDrawerH = `${Math.max(120, Math.min(480, Math.floor(vh - 82)))}px`;
+    if (topRoot.style.getPropertyValue("--gc-top-max-h") !== maxDrawerH) {
+      topRoot.style.setProperty("--gc-top-max-h", maxDrawerH);
+    }
+    const width = measureIslandWidth(drawerWidth, !state.islandExpanded && !hasUrgentIslandActivityNow());
+    const left = centered(width);
+    positionIsland(left, width, cachedBaseZ);
+    lastStableRect = { left, top: 14, width };
+    hasInitialAnchor = true;
   }
 
   function scheduleTrack(durationMs = 320, rescanFirst = false) {
@@ -6944,8 +6138,11 @@ export function mountGeminiConnectOverlay({
   }
 
   function getRemoteConnections(dash) {
-    const list = Array.isArray(dash?.connections) ? dash.connections : [];
-    return list.filter((c) => c && c.id && c.id !== "local-cli");
+    if (!dash) return [];
+    const id = state.selectedProjectId;
+    const choices = workspaceConnections(dash, id);
+    if (pendingProjectConnector(dash, id, choices)) return [];
+    return choices;
   }
 
   function needsRemotePairing(dash) {
@@ -6963,28 +6160,34 @@ export function mountGeminiConnectOverlay({
   function syncPolicySelection(forceReset = false) {
     const dash = state.dashboard;
     if (!dash) return;
-    const remoteConns = getRemoteConnections(dash);
-    if (remoteConns.length === 0) {
-      state.selectedConnectionId = dash.enforcement === "active" ? "" : "preview";
-    } else if (!remoteConns.some((c) => c.id === state.selectedConnectionId)) {
-      const preferred = remoteConns.find((c) => c.id === "remote-secret") ?? remoteConns[0];
-      state.selectedConnectionId = preferred.id;
+    const project = dash.projects.find(p => p.id === state.selectedProjectId) ??
+      dash.projects.find(p => p.isDefault) ?? dash.projects[0];
+    state.selectedProjectId = project?.id ?? "";
+    const choices = project ? getRemoteConnections(dash) : [];
+    const sameProject = state.policyProjectId === state.selectedProjectId;
+    const explicit = sameProject && choices.find(c => c.id === state.remoteOverride);
+    if (!explicit) state.remoteOverride = "";
+    const identity = (explicit || choices[0])?.id ??
+      (project && dash.enforcement !== "active" ? "preview" : "");
+    if (!sameProject || identity !== state.selectedConnectionId) {
+      ++state.selectionEpoch;
+      state.riskConfirm = null;
+      state.policySaveState = "idle";
+      state.policySaveMessage = "";
+      state.policySaveCode = null;
+      forceReset = true;
     }
-    if (dash.projects.length === 0) {
-      state.selectedProjectId = "";
+    state.selectedConnectionId = identity;
+    state.policyProjectId = state.selectedProjectId;
+    applyProjectConnectorName();
+    syncConsentScope();
+    if (!project || !identity) {
       state.policyDraft = null;
       state.policyBaseline = null;
       state.policyRevision = 0;
       state.policyDirty = false;
       return;
     }
-    if (!dash.projects.some((p) => p.id === state.selectedProjectId)) {
-      const def = dash.projects.find((p) => p.isDefault) ?? dash.projects[0];
-      state.selectedProjectId = def.id;
-    }
-    // 项目切换后，连接器名称/草稿跟随该项目的映射（无映射则回退默认名）。
-    applyProjectConnectorName();
-    const project = dash.projects.find((p) => p.id === state.selectedProjectId);
     const installedPlugins = Array.isArray(dash.plugins) ? dash.plugins : [];
     const matched = dash.policies.find(
       (entry) =>
@@ -7102,27 +6305,39 @@ export function mountGeminiConnectOverlay({
     }
   }
 
-  async function savePolicyObject(policyObj, successLabel) {
-    if (!policyObj || !state.selectedProjectId) return false;
+  async function savePolicyObject(policyObj, preset = false) {
+    const { selectedProjectId: project, selectedConnectionId: identity, selectionEpoch: epoch } = state;
+    if (!project || !identity || policyObj?.connectionId !== identity ||
+        state.policyProjectId !== project || state.policySaveState === "saving" ||
+        !getRemoteConnections(state.dashboard).some(c => c.id === identity)) return false;
+    const stillSelected = () => !destroyed && epoch === state.selectionEpoch &&
+      project === state.selectedProjectId && identity === state.selectedConnectionId;
     state.policySaveState = "saving";
     state.policySaveMessage = "";
     state.policySaveCode = null;
     renderAll();
     try {
-      const saved = await transport.saveProjectPolicy(
-        state.selectedProjectId,
-        policyObj,
-        state.policyRevision
-      );
+      const saved = await transport.saveProjectPolicy(project, policyObj, state.policyRevision);
+      if (!stillSelected()) return false;
+      if ((saved?.projectId && saved.projectId !== project) ||
+          (saved?.policy?.connectionId && saved.policy.connectionId !== identity)) {
+        throw new Error(tr("overlay.errPolicyConflict"));
+      }
       state.policyRevision = saved?.revision ?? state.policyRevision + 1;
       state.policyBaseline = JSON.stringify(saved?.policy ?? policyObj);
       state.policyDraft = JSON.parse(state.policyBaseline);
       state.policyDirty = false;
       state.policySaveState = "saved";
       await refreshAll(true, true);
+      if (!stillSelected()) return false;
       state.policySaveState = "saved";
       return true;
     } catch (error) {
+      if (!stillSelected()) return false;
+      if (preset) {
+        state.policyDraft = JSON.parse(state.policyBaseline);
+        state.policyDirty = false;
+      }
       state.policySaveState = "error";
       state.policySaveCode = error?.code ?? null;
       state.policySaveMessage =
@@ -7150,7 +6365,7 @@ export function mountGeminiConnectOverlay({
       renderAll();
       return;
     }
-    const ok = await savePolicyObject(nextPolicy, tr("overlay.toastSwitchedApprove"));
+    const ok = await savePolicyObject(nextPolicy, true);
     if (ok) {
       setSkipWebConsent(false);
       renderAll();
@@ -7183,7 +6398,7 @@ export function mountGeminiConnectOverlay({
         renderAll();
         return;
       }
-      const ok = await savePolicyObject(nextPolicy);
+      const ok = await savePolicyObject(nextPolicy, true);
       if (ok) {
         // 完全放开保存成功后同步开启自动跳过网页自带小卡片
         setSkipWebConsent(true);
@@ -8136,6 +7351,9 @@ export function mountGeminiConnectOverlay({
         } else {
           body.append(el("div", { class: "gc-empty", text: tr("overlay.noProjectHint", { path: sampleProjectPath() }) }));
         }
+      } else if (!notInstalled && !state.selectedConnectionId && !needsPair &&
+                 dash.authMode === "secret-url" && dash.connectors?.some(c => c.project === state.selectedProjectId)) {
+        body.append(el("div", { class: "gc-empty", text: tr("overlay.projectConnectorPending") }));
       } else if (!notInstalled && (needsPair || getRemoteConnections(dash).length === 0)) {
         body.append(renderSetupGuideContent());
       } else if (state.riskConfirm) {
@@ -8313,7 +7531,7 @@ export function mountGeminiConnectOverlay({
               connSel.append(opt);
             }
             connSel.addEventListener("change", () => {
-              state.selectedConnectionId = connSel.value;
+              state.remoteOverride = connSel.value;
               syncPolicySelection(true);
               renderAll();
             });
@@ -9148,7 +8366,6 @@ export function mountGeminiConnectOverlay({
         } else if (!curList && nextList) {
           curWrap.append(nextList);
         }
-        syncChatBottomClearance();
         return;
       }
     }
@@ -9165,7 +8382,6 @@ export function mountGeminiConnectOverlay({
         }
       }
     }
-    syncChatBottomClearance();
   }
 
   function formatLiveCallLabel(action, summary = "") {
@@ -9409,8 +8625,7 @@ export function mountGeminiConnectOverlay({
             : "calling"
         : svcState;
 
-    const islandMode = !cachedFound?.explicit && lastIsHomeMode;
-    const visualIsland = shuttleState.active && shuttleState.holdFrames > 0 ? !shuttleState.targetIsHome : islandMode;
+    const islandMode = !cachedFound?.explicit;
     const hasUrgentIslandActivity = Boolean(
       (mcpSignal.active && !mcpSignal.passiveGlow) ||
         active.length > 0 ||
@@ -9418,17 +8633,7 @@ export function mountGeminiConnectOverlay({
         state.drawerTab ||
         state.connectorPicker
     );
-    const isShuttleReturning = Boolean(
-      shuttleState.active &&
-        shuttleState.targetIsHome &&
-        shuttleState.holdFrames === 0 &&
-        !shuttleState.compactSwitched &&
-        !state.islandExpanded &&
-        !hasUrgentIslandActivity
-    );
-    const islandCompact = Boolean(
-      visualIsland && !isShuttleReturning && !state.islandExpanded && !hasUrgentIslandActivity
-    );
+    const islandCompact = Boolean(islandMode && !state.islandExpanded && !hasUrgentIslandActivity);
     const dotAbsorbing = Boolean(state.dotAbsorbUntil && performance.now() < state.dotAbsorbUntil);
     const statusDotEl = el("span", {
       class: "gc-dot",
@@ -9729,7 +8934,7 @@ export function mountGeminiConnectOverlay({
     }
 
     let barNode;
-    if (visualIsland) {
+    if (islandMode) {
       const brandTitle =
         svcState === "offline"
           ? tr("overlay.islandHintOffline")
@@ -9761,7 +8966,6 @@ export function mountGeminiConnectOverlay({
           "aria-expanded": String(!islandCompact),
           "data-island": "true",
           "data-island-compact": String(islandCompact),
-          "data-shuttle-returning": isShuttleReturning ? "true" : null,
         },
         [brandPill, islandExtra]
       );
@@ -9915,7 +9119,7 @@ export function mountGeminiConnectOverlay({
     );
 
     bottomRoot.replaceChildren(shell, particleLayer);
-    if (!skipSync && islandMode && !shuttleState.active) {
+    if (!skipSync && islandMode) {
       syncAnchors(false);
     }
   }
@@ -9927,7 +9131,17 @@ export function mountGeminiConnectOverlay({
   }
 
   function scanWebConsent() {
-    const cards = scanGeminiConsentCards(document, topHost).filter((c) => !bottomHost.contains(c.cardEl));
+    // Delegated chats have a separate, task-bound approval driver. Leave its
+    // native card visible instead of competing to hide or click the same node.
+    const incoming = scanGeminiConsentCards(document, topHost).filter((c) => !bottomHost.contains(c.cardEl));
+    const delegated = incoming.length && [...document.querySelectorAll("user-query, [data-message-author-role='user']")]
+      .some(turn => {
+        const text = turn.textContent || "";
+        return text.includes("You are a delegated Gemini Connect subagent.") &&
+          text.includes("get_pending_task") && text.includes("report_task_done") &&
+          /task_id="gc_\d{8}_\d{6}_[0-9a-f]{6}"/.test(text);
+      });
+    const cards = delegated ? [] : incoming;
 
     // 仅处理属于当前已配置 Bridge 连接的网页确认卡，以及严格指向本机 Bridge origin 的中转命令卡；其他云端应用与陌生命令保留原生确认
     const allowedConsentSources = [effectiveConnectorName()];
@@ -9943,7 +9157,7 @@ export function mountGeminiConnectOverlay({
       if (state.handledCardEls.has(card.cardEl) || (hostEl && state.handledCardEls.has(hostEl))) continue;
       const lastHandledAt = state.handledFingerprints.get(card.fingerprint) ?? 0;
       const recentlyHandled = now - lastHandledAt < COOLDOWN_MS;
-      if (state.skipWebConsent && !recentlyHandled) {
+      if (state.skipWebConsent && state.dashboard?.service?.state === "ready" && !recentlyHandled) {
         const targetBtn = pickAutoWebConsentButton(card.buttons);
         if (targetBtn) {
           state.handledCardEls.add(card.cardEl);
@@ -10483,7 +9697,9 @@ export function mountGeminiConnectOverlay({
         wsAdd: Boolean(state.dashboard?.capabilities?.workspaceAdd),
         pathReveal: Boolean(state.dashboard?.capabilities?.pathReveal),
         rev: state.policyRevision,
-        conns: state.dashboard?.connections?.length ?? 0,
+        identity: state.selectedConnectionId,
+        connector: effectiveConnectorName(),
+        conns: getRemoteConnections(state.dashboard).map(c => c.id),
         activeCalls: (state.dashboard?.activeCalls ?? []).map((c) => [c?.id || c?.action || c?.tool, c?.sessionPath]),
         lastTool: state.dashboard?.lastToolCall
           ? [state.dashboard.lastToolCall.id, state.dashboard.lastToolCall.status, state.dashboard.lastToolCall.sessionPath]
@@ -10520,7 +9736,7 @@ export function mountGeminiConnectOverlay({
       if (!inOverlay) {
         commitPendingDraftActivation();
       }
-      // 发送首条消息启动会话时，跟随输入框下滑动画贴身过渡
+      // 发送首条消息启动会话时，跟踪主内容区宽度变化
       scheduleTrack(620, true);
     }
     if (event.altKey || event.ctrlKey || event.metaKey) return;
@@ -10560,16 +9776,7 @@ export function mountGeminiConnectOverlay({
     scheduleTrack(640, true);
     if (!document.hidden) startHeartbeat({ immediate: true });
   };
-  const persistCurrentDockState = () => {
-    const rect = shuttleState.active
-      ? { left: shuttleState.cx - shuttleState.w / 2, top: shuttleState.y, width: shuttleState.w }
-      : lastStableRect || snapshotBottomRect();
-    persistDockState(rect, lastIsHomeMode, true);
-  };
-  const onPageHide = () => {
-    stopHeartbeat();
-    persistCurrentDockState();
-  };
+  const onPageHide = () => stopHeartbeat();
   const onTransitionEnd = () => syncAnchors(false);
   const onPageClick = (event) => {
     const target = event.target;
@@ -10588,8 +9795,6 @@ export function mountGeminiConnectOverlay({
         commitPendingDraftActivation();
       }
     }
-    // 提前刷新停泊坐标接力（防止点击 <a> 发起新对话触发跨文档重载时丢掉起飞位置）
-    persistCurrentDockState();
     if (state.allowMenuItemId || state.projectMenuOpen) {
       state.allowMenuItemId = null;
       state.projectMenuOpen = false;
@@ -10717,7 +9922,7 @@ export function mountGeminiConnectOverlay({
       }
     }
     if (!external) return;
-    // 路由切换（新对话 <-> 旧对话）0ms 立即启动穿梭跟踪，不被流式打字防抖推迟
+    // 路由切换（新对话 <-> 旧对话）0ms 立即启动位置跟踪，不被流式打字防抖推迟
     if ((location.pathname || "/") !== lastPathname) {
       scheduleTrack(560, true);
     }
@@ -10811,11 +10016,7 @@ export function mountGeminiConnectOverlay({
     document.removeEventListener("visibilitychange", onVisibilityChange);
     observer.disconnect();
     pillResizeObserver?.disconnect();
-    topResizeObserver?.disconnect();
     if (trackRaf) cancelAnimationFrame(trackRaf);
-    cancelShuttle();
-    restorePaddedContainer();
-    restoreChatClearance();
     for (const elNode of document.querySelectorAll("[data-gc-hijacked]")) {
       elNode.removeAttribute("data-gc-hijacked");
     }

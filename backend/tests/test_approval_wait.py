@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from gemini_connect.cli import main as cli_main
 from gemini_connect.control_store import Store
 from gemini_connect.i18n import save_ui_lang_pref
+from gemini_connect.owner_auth import REMOTE_SECRET_CONNECTION_ID
 from gemini_connect.permission_engine import Permissions, resolve_approval_wait_seconds
 from gemini_connect.service import build_app
 
@@ -86,7 +87,8 @@ class ApprovalWaitTests(unittest.IsolatedAsyncioTestCase):
                 )
                 perms = captured[0]
                 perms.projects.guard = lambda v: Path(v).resolve()
-                cid = next(iter(perms.auth.connections()))
+                cid = REMOTE_SECRET_CONNECTION_ID
+                self.assertIn(cid, perms.auth.connections())
                 with perms.store.tx() as db:
                     db.execute(
                         "INSERT OR REPLACE INTO policies VALUES (?,?,?,?)",

@@ -175,6 +175,8 @@ class Scope:
     window_identity: tuple[int, int, int, str] | None = None
     impact_key: str | None = field(default=None, compare=False)
     impact_args: dict = field(default_factory=dict, compare=False)
+    # Audit correlation only; never part of policy resolution or approval equivalence.
+    probe_context: list[str] | None = field(default=None, compare=False, repr=False)
 
     def localized_impact(self, *, lang=None, directory=None):
         if self.impact_key is None:

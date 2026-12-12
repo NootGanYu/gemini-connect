@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import plistlib
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,6 +33,19 @@ class MacosAppTests(unittest.TestCase):
             self.assertEqual(payload["CFBundleIdentifier"], "com.geminiconnect.desktop")
             self.assertEqual(payload["CFBundleExecutable"], macos_app.LAUNCHER_NAME)
             self.assertTrue(payload["NSHighResolutionCapable"])
+
+    @unittest.skipUnless(Path("/bin/bash").is_file(), "需要 macOS 启动脚本解释器")
+    def test_launcher_defaults_to_desktop_and_forwards_explicit_args(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            probe = Path(tmp) / "mock python"
+            probe.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+            probe.chmod(0o755)
+            app = macos_app.ensure_app(Path(tmp) / "Gemini Connect.app", python=probe, icon_source=None)
+            launcher = app / "Contents" / "MacOS" / macos_app.LAUNCHER_NAME
+            for args in ([], ["desktop", "--no-tray"], ["app", "--no-autostart"]):
+                with self.subTest(args=args):
+                    output = subprocess.check_output([launcher, *args], text=True, timeout=5)
+                    self.assertEqual(output.splitlines(), ["-m", "gemini_connect.cli", *(args or ["desktop"])])
 
     def test_ensure_app_keeps_unchanged_files(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):

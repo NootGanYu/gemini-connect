@@ -894,10 +894,20 @@ def terminate(_signal, _frame):
     raise KeyboardInterrupt
 
 
+class _DelegateJSONParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, json.dumps(dict(ok=False, exit_code=2, reason='invalid_arguments', detail=message)) + '\n')
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="gemini-connect")
+    params = sys.argv[1:] if argv is None else argv
+    json_delegate = params and params[0] == 'delegate' and '--json' in params
+    parser_type = _DelegateJSONParser if json_delegate else argparse.ArgumentParser
+    parser = parser_type(prog="gemini-connect")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
+    from . import codex_host
+    codex_host.arguments(commands.add_parser("codex", help="Codex 桌面后台派发与同会话通知"))
     commands.add_parser("init", help="Initialize local state")
     add = commands.add_parser("add", help="Register a trusted project directory")
     add.add_argument("path", type=Path)
@@ -1017,6 +1027,21 @@ def main(argv=None):
     desktop.add_argument("--no-tray", action="store_true", help="Close directly instead of minimizing to system tray")
     desktop.add_argument("--start-hidden", action="store_true", help="Start minimized in system tray")
 
+    check = commands.add_parser("readiness", help="只读核对工作区与宿主的接入证据")
+    workspace = commands.add_parser("workspace-init", help="初始化并验收指定工作区的 Gemini Web 接入")
+    workspace.add_argument("action", choices=("prepare", "verify", "recover", "consume", "abandon", "cleanup"))
+    workspace.add_argument("--task-id")
+    workspace.add_argument("--background-id")
+    workspace.add_argument("--output", type=Path, help="宿主通知指定的回执文件")
+    for cmd in (check, workspace):
+        cmd.add_argument("--workspace", type=Path, required=True)
+        cmd.add_argument("--project")
+        cmd.add_argument("--host", required=True, help="当前宿主环境标识（不是后台任务 ID）")
+        cmd.add_argument("--require", choices=("read", "write"), default="read")
+        cmd.add_argument("--browser", choices=("ego", "cdp"), default="ego")
+        cmd.add_argument("--cdp-port", type=int, default=9222)
+        cmd.add_argument("--json", action="store_true", help="默认输出 JSON")
+
     delegate = commands.add_parser(
         "delegate",
         help="Delegate a task to a new Gemini web chat through the Gemini Connect MCP task bus",
@@ -1025,9 +1050,24 @@ def main(argv=None):
     prompt_group.add_argument("--prompt", help="Delegated task prompt")
     prompt_group.add_argument("--prompt-file", type=Path, help="Read the delegated task prompt from a UTF-8 file")
     prompt_group.add_argument("--finish", metavar="TASK_ID", help="结束已验收的 Ego 委派空间")
+    prompt_group.add_argument("--receipt", choices=("prepare", "bind", "status", "notify", "recover", "review", "ack", "finish"),
+                              help="操作本机工作区 Ego 回执，不派发任务")
+    delegate.add_argument("--session-id", help="宿主会话标签（非凭证）")
+    delegate.add_argument("--request-id", help="已准备的本机请求 ID")
+    delegate.add_argument("--return-after-report", action="store_true",
+                          help="仅在用户明确授权后使用。原任务成功上报后接回本次移交的 Ego 空间，不代替用户审批。")
+    delegate.add_argument("--plan-ref", help="prepare 使用的非敏感计划标识")
+    delegate.add_argument("--parent-request-id", help="prepare 返工时引用的父请求")
+    delegate.add_argument("--background-id", help="bind 或 notify 使用的宿主后台任务 ID")
+    delegate.add_argument("--output", type=Path, help="notify 读取的 <后台任务 ID>.output")
+    delegate.add_argument("--exit-code", type=int, help="notify 核对的后台退出码")
+    delegate.add_argument("--decision", choices=("accept", "rework", "takeover"), help="review 的审核结论")
     delegate.add_argument("--browser", choices=("cdp", "ego"), default="cdp", help="浏览器驱动；Ego 默认新建独立对话")
     delegate.add_argument("--continue", dest="continue_task", metavar="TASK_ID", help="仅在指定 Ego 任务的原对话中返工")
     delegate.add_argument("--project", default=None, help="Registered project name (defaults to the default project)")
+    delegate.add_argument("--workspace", type=Path, help="按第一阶段契约复核工作区并绑定专属领取身份")
+    delegate.add_argument("--host", help="与 readiness 一致的宿主环境")
+    delegate.add_argument("--require", choices=("read", "write"), default="read")
     delegate.add_argument("--title", default="", help="Short task title for the task bus")
     delegate.add_argument("--wait", action="store_true", help="Wait for completion (default)")
     delegate.add_argument("--no-wait", action="store_true", help="Only enqueue the task and return")
@@ -1137,6 +1177,20 @@ def main(argv=None):
     args = parser.parse_args(argv)
     directory = state_dir()
     os.umask(0o077)
+    if args.command == "codex":
+        result = codex_host.execute(directory, args)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if not result.get("ok"):
+            parser.exit(2)
+        return
+    if args.command in ("readiness", "workspace-init"):
+        from .workspace_init import execute
+
+        result = execute(directory, args)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if args.command == "workspace-init" and not result["ok"]:
+            parser.exit(2)
+        return
     read_only = args.command in ("doctor", "status", "capabilities") or (
         args.command == "onboard"
         and (getattr(args, "onboard_action", None) == "plan" or bool(getattr(args, "dry_run", False)))

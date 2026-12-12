@@ -25,4 +25,4 @@ include = ["gemini_connect", "gemini_connect.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-gemini_connect = ["delegate_ego.js"]
+gemini_connect = ["delegate_ego.js", "connector_ego.js"]

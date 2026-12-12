@@ -20,7 +20,7 @@ from gemini_connect import config as gc_config
 from gemini_connect import connector_store
 from gemini_connect import native_host
 from gemini_connect.control_store import Store
-from gemini_connect.delegation import DelegationBus
+from gemini_connect.delegation import DelegationBus, DelegationError
 from gemini_connect.i18n import save_ui_lang_pref
 from gemini_connect.project_registry import Projects
 from gemini_connect.owner_auth import (
@@ -1521,8 +1521,14 @@ class BoundDelegationTests(unittest.TestCase):
 
     def _tools(self):
         from gemini_connect.delegation import add_delegation_tools
+        from gemini_connect.permission_scope import Scope
 
         registry = {}
+        self.mcp.permissions.current_call.return_value = (
+            connector_store.project_connection_id("demo"),
+            Scope("demo", ("read",), [self.projects["demo"]["root"]], "delegation"),
+            1,
+        )
         self.mcp.tool.return_value = lambda fn: registry.__setitem__(fn.__name__, fn) or fn
         add_delegation_tools(self.mcp, self.bus, self.registry)
         return registry
@@ -1534,7 +1540,7 @@ class BoundDelegationTests(unittest.TestCase):
         task = self.bus.enqueue("app", "do app work")
         token = bound_project.set("demo")
         try:
-            with self.assertRaises(Exception) as ctx:
+            with self.assertRaises(DelegationError) as ctx:
                 tools["get_pending_task"](task_id=task["task_id"], project="app")
             self.assertIn("different project", str(ctx.exception))
             # 省略 project 时只领取绑定项目：app 任务不可见。
@@ -1555,7 +1561,7 @@ class BoundDelegationTests(unittest.TestCase):
             self.assertTrue(claimed["has_task"])
             self.assertEqual(claimed["task_id"], demo_task["task_id"])
             self.assertEqual(claimed["project"], "demo")
-            with self.assertRaises(Exception):
+            with self.assertRaisesRegex(DelegationError, "does not match the grant"):
                 tools["report_task_done"](
                     task_id=app_task["task_id"],
                     project="app",

@@ -39,13 +39,7 @@ from .owner_auth import (
 )
 from .permission_engine import Permissions, ProtectedMCP, request_channel, secret_url_subject
 from .permission_scope import bound_project
-from .connector_store import (
-    project_connection_id,
-    project_token,
-    read_secret_config,
-    token_bindings,
-)
-from .owner_auth import project_secret_connection_label
+from .connector_store import RemoteToken, token_bindings
 from .plugins import PluginContext
 from .power_tools import add_power_tools
 from .project_edit import add_edit_tools
@@ -155,16 +149,6 @@ def _extract_bearer_token(headers: dict[bytes, bytes]) -> str | None:
     return token or None
 
 
-def _load_remote_bindings(state: Path):
-    """Hot-reload token bindings when secret_url.json changes (no daemon restart)."""
-    path = state / SECRET_URL_FILENAME
-    try:
-        stamp = path.stat().st_mtime_ns
-    except OSError:
-        stamp = None
-    return stamp, [(b.token, b.cid, b.project) for b in token_bindings(state)]
-
-
 class _DualChannelAuthMiddleware:
     """Pure ASGI middleware separating local (/mcp/local) and remote (/mcp/<secret> or /mcp) channels."""
 
@@ -177,7 +161,6 @@ class _DualChannelAuthMiddleware:
         auth_mode: str,
         secret: str | None = None,
         remote_connection_id: str | None = None,
-        remote_bindings: tuple | list = (),
         bindings_loader=None,
     ):
         self.app = app
@@ -185,33 +168,18 @@ class _DualChannelAuthMiddleware:
         self._remote_enabled = remote_enabled
         self._auth_mode = auth_mode
         self._secret = secret
-        self._remote_connection_id = remote_connection_id
-        # 项目级连接器：[(token, cid, project)]，按 token 常量时间匹配。
-        self._bindings = tuple(remote_bindings)
         self._bindings_loader = bindings_loader
-        self._bindings_stamp = None
+        self._remote_connection_id = remote_connection_id if bindings_loader is None else None
 
     async def _send_plain(self, scope, receive, send, body: str, status_code: int, headers: dict[str, str] | None = None):
         hdrs = {"Cache-Control": "no-store", **(headers or {})}
         response = PlainTextResponse(body, status_code=status_code, headers=hdrs)
         await response(scope, receive, send)
 
-    def _current_bindings(self):
-        if self._bindings_loader is None:
-            return self._bindings
-        try:
-            stamp, items = self._bindings_loader()
-        except (OSError, ValueError):
-            return self._bindings
-        if stamp != self._bindings_stamp:
-            self._bindings = tuple(items)
-            self._bindings_stamp = stamp
-        return self._bindings
-
     def _match_binding(self, token: str):
-        for binding in self._current_bindings():
-            if hmac.compare_digest(token.encode("utf-8"), binding[0].encode("utf-8")):
-                return binding
+        for binding in self._bindings_loader() if self._bindings_loader else ():
+            if hmac.compare_digest(token.encode("utf-8"), binding.token.encode("utf-8")):
+                return binding.token, binding.cid, binding.project
         return None
 
     async def __call__(self, scope, receive, send):
@@ -348,31 +316,32 @@ def build_app(
     root = None if sys.platform == "win32" else Path("/")
     projects = Projects(state / "projects.json", root, state)
     active_secret = None
-    remote_cid = None
     remote_mcp_path = ""
     remote_instructions = server_instructions(include_file_cards=True)
     local_instructions = server_instructions(include_file_cards=False)
 
-    if effective_remote and effective_auth_mode == "secret-url":
-        active_secret = secret_token or ensure_secret_url_token(state)
-        remote_cid = REMOTE_SECRET_CONNECTION_ID
-        remote_mcp_path = f"/mcp/{active_secret}"
     bindings = []
     if effective_remote and effective_auth_mode == "secret-url":
-        bindings = token_bindings(state)
-        extra_connections = {
-            remote_cid: REMOTE_SECRET_CONNECTION_LABEL,
-            LOCAL_CONNECTION_ID: LOCAL_CONNECTION_LABEL,
-        }
-        for binding in bindings:
-            if binding.project:
-                extra_connections[binding.cid] = project_secret_connection_label(binding.project)
+        active_secret = secret_token or ensure_secret_url_token(state)
+        remote_mcp_path = f"/mcp/{active_secret}"
+        standalone = not (state / SECRET_URL_FILENAME).exists()
+
+        def secret_bindings():
+            # 鉴权和身份同步使用同一实时来源。挂载路径不能让已撤销的令牌回退为通用身份。
+            current = token_bindings(state)
+            if standalone and not any(b.token == active_secret for b in current):
+                current.append(RemoteToken(active_secret, REMOTE_SECRET_CONNECTION_ID, None,
+                                           REMOTE_SECRET_CONNECTION_LABEL))
+            return current
+
+        bindings = secret_bindings()
         auth = OwnerAuth(
             state / "owner.sqlite3",
             effective_origin,
             "registered project permissions",
-            extra_connections=extra_connections,
+            extra_connections={LOCAL_CONNECTION_ID: LOCAL_CONNECTION_LABEL},
             refresh_links=False,
+            secret_bindings=secret_bindings,
         )
         mcp = ProtectedMCP(
             "Gemini Connect",
@@ -493,12 +462,7 @@ def build_app(
             preferred_cid=legacy_secret_connection_id(active_secret),
             oauth_cids=auth.oauth_subjects(),
         )
-        # 项目连接器首次出现时继承 legacy 连接在该项目上的既有策略。
-        for binding in bindings:
-            if binding.project:
-                permissions.store.copy_policy_if_missing(
-                    REMOTE_SECRET_CONNECTION_ID, binding.cid, binding.project
-                )
+
     def _web_file_cards_mode() -> str:
         if web_file_cards is not None:
             return web_file_cards
@@ -571,9 +535,7 @@ def build_app(
         remote_enabled=effective_remote,
         auth_mode=effective_auth_mode,
         secret=active_secret,
-        remote_connection_id=remote_cid,
-        remote_bindings=[(b.token, b.cid, b.project) for b in bindings] if effective_remote and effective_auth_mode == "secret-url" else [],
-        bindings_loader=(lambda: _load_remote_bindings(state)) if effective_remote and effective_auth_mode == "secret-url" else None,
+        bindings_loader=auth.secret_bindings,
     )
     permissions.attach(app)
     original_lifespan = app.router.lifespan_context
@@ -585,6 +547,8 @@ def build_app(
         state / "projects.json",
         write_json,
         file_cards=permissions.file_cards,
+        permissions=permissions,
+        remote_config={"remoteEnabled": effective_remote, "authMode": effective_auth_mode, "port": port},
     )
 
     async def cleanup():

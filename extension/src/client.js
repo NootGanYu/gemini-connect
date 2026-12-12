@@ -59,6 +59,8 @@ export function normalizeDashboard(raw) {
     plugins: Array.isArray(raw?.plugins) ? raw.plugins : [],
     enforcement: raw?.enforcement === "active" ? "active" : "not_installed",
     connections: Array.isArray(raw?.connections) ? raw.connections : [],
+    sharedSecretAvailable: raw?.sharedSecretAvailable,
+    secretConnectionIds: Array.isArray(raw?.secretConnectionIds) ? raw.secretConnectionIds : null,
     policies: Array.isArray(raw?.policies) ? raw.policies : [],
     pendingCount: Number.isFinite(raw?.pendingCount) ? raw.pendingCount : 0,
     activeCalls: Array.isArray(raw?.activeCalls) ? raw.activeCalls : [],

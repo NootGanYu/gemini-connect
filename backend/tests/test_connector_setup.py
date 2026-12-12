@@ -179,11 +179,25 @@ class ConnectorSetupTests(unittest.TestCase):
             self.assertEqual(rows[0]["project"], "app")
             self.assertNotIn(token, json.dumps(rows))
             self.assertIn("****", rows[0]["urlRedacted"])
+            self.assertTrue(dash["data"]["sharedSecretAvailable"])
+            self.assertCountEqual(dash["data"]["secretConnectionIds"], ["remote-secret", "remote-secret:app"])
+            setup.setup_project_connector(self.state, "demo", open_page=False)
+            bound = native_host.dispatch({"v": 1, "op": "dashboard.get"}, directory=self.state)
+            self.assertFalse(bound["data"]["sharedSecretAvailable"])
 
             full = native_host.dispatch(
                 {"v": 1, "op": "connector.url", "projectId": "app"}, directory=self.state
             )
-        self.assertTrue(full["ok"], full)
+            self.assertTrue(full["ok"], full)
+            setup.remove_connector(self.state, "app")
+            removed = native_host.dispatch({"v": 1, "op": "dashboard.get"}, directory=self.state)
+            self.assertEqual(removed["data"]["secretConnectionIds"], ["remote-secret:demo"])
+            for payload in (
+                {"op": "policy.applyPreset", "connectionId": "remote-secret:app", "preset": "readonly"},
+                {"op": "policy.save", "policy": {"connectionId": "remote-secret:app"}},
+            ):
+                stale = native_host.dispatch({"v": 1, "projectId": "app", "revision": 0, **payload}, directory=self.state)
+                self.assertEqual(stale["error"]["code"], "unknown_connection")
         self.assertIn(token, full["data"]["url"])
 
 

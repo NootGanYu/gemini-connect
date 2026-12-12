@@ -39,9 +39,8 @@
     return reply.data;
   }
 
-  // v0.1.4 一次性切至 v2 存储键，确保升级后所有用户（含旧版已开启用户）默认关闭自动跳过并重新知晓风险；
-  // 用户再次手动开启后将持久保存至 v2 键，后续重启浏览器/服务均不会再次重置。
-  const SKIP_KEY = "gemini_connect_skip_web_consent_v2";
+  // Never migrate an unscoped consent bit into every project.
+  const skipKey = scope => "gemini_connect_skip_web_consent_v3:" + scope;
   const CONNECTOR_NAME_KEY = "gemini_connect_connector_name";
   const CONNECTOR_MAP_KEY = "gemini_connect_connector_map_v1";
   const DISMISSED_UPDATE_KEY = "gemini_connect_dismissed_update_v1";
@@ -144,9 +143,9 @@
     getFileCardsEnabled: () => storageGetRaw(FILE_CARDS_ENABLED_KEY, true).then((v) => v !== false),
     setFileCardsEnabled: (value) => storageSetRaw(FILE_CARDS_ENABLED_KEY, Boolean(value)),
     onFileCardsEnabledChange: (listener) => storageOnChangeRaw(FILE_CARDS_ENABLED_KEY, (v) => listener(v !== false)),
-    getSkipWebConsent: () => storageGetRaw(SKIP_KEY, false).then(Boolean),
-    setSkipWebConsent: (value) => storageSetRaw(SKIP_KEY, Boolean(value)),
-    onSkipWebConsentChange: (listener) => storageOnChangeRaw(SKIP_KEY, (v) => listener(Boolean(v))),
+    getSkipWebConsent: (scope) => storageGetRaw(skipKey(scope), false).then(Boolean),
+    setSkipWebConsent: (value, scope) => storageSetRaw(skipKey(scope), Boolean(value)),
+    onSkipWebConsentChange: (listener, scope) => storageOnChangeRaw(skipKey(scope), (v) => listener(Boolean(v))),
     getConnectorName: () => storageGetRaw(CONNECTOR_NAME_KEY, "").then((v) => String(v ?? "").trim()),
     setConnectorName: (value) => storageSetRaw(CONNECTOR_NAME_KEY, String(value ?? "").trim()),
     onConnectorNameChange: (listener) => storageOnChangeRaw(CONNECTOR_NAME_KEY, (v) => listener(String(v ?? "").trim())),

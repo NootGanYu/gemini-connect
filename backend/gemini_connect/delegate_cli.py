@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -102,6 +103,28 @@ def _result_payload(task: dict, *, chat_url: str = "", duration_ms: int | None =
     return payload
 
 
+def send_trigger(page, task_id, project, *, ego):
+    trigger = _trigger_prompt(task_id, project)
+    if ego:
+        page.send(task_id, trigger)
+    else:
+        page.send_prompt(trigger, mention_app=True)
+
+
+def _enqueue_options(args):
+    return dict(title=args.title or "", ttl=max(600.0, float(args.timeout) + 300.0),
+                acceptance=list(args.acceptance or []), acceptance_timeout_sec=int(args.acceptance_timeout or 180),
+                max_acceptance_attempts=int(args.max_acceptance_attempts or 3))
+
+
+def _check_legacy_session(store, task_id):
+    # 旧入口只续接/关闭旧任务，不能用 task_id 绕开回执的审核与返工上限。
+    with store.tx() as db:
+        if (db.execute("SELECT 1 FROM sqlite_master WHERE name='delegation_receipts'").fetchone()
+                and db.execute('SELECT 1 FROM delegation_receipts WHERE task_id=?', (task_id,)).fetchone()):
+            raise DelegationError('receipt_required', '此任务请使用原宿主会话的回执操作。')
+
+
 def run_delegate(directory: Path, args) -> int:
     as_json = bool(getattr(args, "json", False))
     started = time.monotonic()
@@ -110,11 +133,27 @@ def run_delegate(directory: Path, args) -> int:
     if not projects_path.is_file():
         return _error(EXIT_LOCAL_ERROR, "state_not_initialized", "Run `gemini-connect init` first.", as_json)
     ego = args.browser == "ego"
+    from .delegate_receipt_cli import receipt_mode, run_receipt
+
+    try:
+        use_receipt = receipt_mode(args)
+    except DelegationError as exc:
+        return _error(EXIT_LOCAL_ERROR, exc.reason, str(exc), as_json)
     if args.continue_task is not None or args.finish is not None:
         if (not ego or args.fresh_tab or args.new_chat or args.no_wait or args.no_browser
                 or args.force or (args.continue_task is not None and args.finish is not None)
                 or not (args.continue_task or args.finish)):
             return _error(EXIT_LOCAL_ERROR, "invalid_session_options", "续接或结束任务需使用 --browser ego，不能强制替换、另开会话或仅入队。", as_json)
+    expected_cid = None
+    if not use_receipt and (getattr(args, 'workspace', None) or getattr(args, 'host', None)):
+        from .workspace_init import readiness
+
+        if not (args.workspace and args.host and args.project) or args.app_name or args.force:
+            return _error(EXIT_LOCAL_ERROR, 'invalid_workspace_options', '需要工作区、宿主及项目，禁止替换绑定。', as_json)
+        check = readiness(directory, args)
+        if not check['ok']:
+            return _error(EXIT_NEEDS_HUMAN, 'workspace_not_ready', ', '.join(check['blockers']), as_json)
+        expected_cid = check['cid']
     ego_page = None
     try:
         prompt = _load_prompt(args)
@@ -124,8 +163,12 @@ def run_delegate(directory: Path, args) -> int:
         bus = DelegationBus(store, directory, projects)
         from .connector_store import connector_name
         app_name = args.app_name or connector_name(directory, project)
+        if use_receipt:
+            return run_receipt(directory, args, bus, checkout, app_name, prompt, started)
         if ego and not (args.no_wait or args.no_browser):
             from .delegate_ego import EgoPage
+            if args.continue_task or args.finish:
+                _check_legacy_session(store, args.continue_task or args.finish)
             ego_page = EgoPage(directory, project, app_name, args.ui_mode, args.continue_task or args.finish)
             if args.finish:
                 ego_page.finish()
@@ -134,18 +177,15 @@ def run_delegate(directory: Path, args) -> int:
         task = bus.enqueue(
             project,
             prompt,
-            title=args.title or "",
             force=bool(args.force),
-            ttl=max(600.0, float(args.timeout) + 300.0),
-            acceptance=list(args.acceptance or []),
-            acceptance_timeout_sec=int(args.acceptance_timeout or 180),
-            max_acceptance_attempts=int(args.max_acceptance_attempts or 3),
+            expected_cid=expected_cid,
+            **_enqueue_options(args),
         )
     except HumanBlock as exc:
         return _error(EXIT_NEEDS_HUMAN, exc.reason, str(exc), as_json)
     except DelegationError as exc:
         return _error(EXIT_LOCAL_ERROR, exc.reason, str(exc), as_json)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, sqlite3.Error) as exc:
         return _error(EXIT_LOCAL_ERROR, "local_error", str(exc), as_json)
 
     if args.no_wait or args.no_browser:
@@ -184,10 +224,8 @@ def run_delegate(directory: Path, args) -> int:
     page = None
     client = None
     try:
-        trigger = _trigger_prompt(task["task_id"], project)
         if ego_page:
             page = ego_page
-            page.send(task["task_id"], trigger)
         else:
             from .delegate_browser import CdpClient
             from .delegate_sessions import SessionStore, make_record, plan_session
@@ -204,7 +242,7 @@ def run_delegate(directory: Path, args) -> int:
                     target_id=page.target_id, ws_url=page.ws_url, cdp_port=args.cdp_port,
                     connector_name=app_name, chat_url=page.chat_url(),
                 ))
-            page.send_prompt(trigger, mention_app=True)
+        send_trigger(page, task["task_id"], project, ego=bool(ego_page))
         chat_url = page.chat_url()
 
         deadline = time.monotonic() + max(30.0, float(args.timeout))

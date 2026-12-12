@@ -442,6 +442,38 @@ function isLocalChannelId(connectionId) {
   return connectionId === "local-cli";
 }
 
+// Local approval is configured explicitly in the console. Never offer a local
+// identity to the Gemini Web overlay or to the remote identity picker.
+export function localPolicyConnection(dash) {
+  const channel = dash?.localChannel;
+  if (channel?.approvalMode !== "desktop_approval" || channel.enabled === false ||
+      (channel.connectionId && !isLocalChannelId(channel.connectionId))) return null;
+  return dash.connections?.find(c => isLocalChannelId(c.id)) ?? null;
+}
+
+export function workspaceConnections(dash, projectId) {
+  const scopedId = `remote-secret:${projectId}`;
+  const connections = dash.connections ?? [];
+  if (dash.authMode !== "oauth") {
+    const available = [scopedId, "remote-secret"]
+      .filter((id) => dash.secretConnectionIds?.includes(id) ??
+        (id === scopedId || dash.sharedSecretAvailable !== false))
+      .map((id) => connections.find((c) => c.id === id))
+      .filter(Boolean);
+    if (available.length || dash.secretConnectionIds || connections.some((c) => c.id === "remote-secret")) {
+      return available;
+    }
+  }
+  return connections.filter((c) => c.id && !isLocalChannelId(c.id) &&
+    c.id !== "remote-secret" && !c.id.startsWith("remote-secret:"));
+}
+
+export function pendingProjectConnector(dash, projectId, choices) {
+  return choices.length === 1 && choices[0].id === "remote-secret" &&
+    (dash.secretConnectionIds?.includes(`remote-secret:${projectId}`) ||
+      dash.connectors?.some((c) => c.project === projectId));
+}
+
 function formatConnectionDisplay(conn) {
   if (!conn) return "";
   if (conn.id === "local-cli") return t("workspaces.connLocalLabel");
@@ -1160,7 +1192,6 @@ export function renderWorkspacesPanel(container, state, handlers) {
 
   const stack = el("div", { class: "ws-stack" });
   const projects = Array.isArray(dash.projects) ? dash.projects : [];
-  const connections = Array.isArray(dash.connections) ? dash.connections : [];
   const plugins = Array.isArray(dash.plugins) ? dash.plugins : [];
   const notInstalled = dash.enforcement !== "active";
 
@@ -1274,15 +1305,19 @@ export function renderWorkspacesPanel(container, state, handlers) {
     return;
   }
 
-  const activeConnId = state.selectedConnectionId || connections[0]?.id || "";
   const selectedProject = projects.find((p) => p.id === state.selectedProjectId) ?? projects[0];
+  const connections = workspaceConnections(dash, selectedProject.id);
+  const local = localPolicyConnection(dash);
+  const editingLocal = Boolean(local && state.selectedConnectionId === local.id);
   const commandsEnabled = Boolean(dash.capabilities?.command);
 
   const wsList = el("div", { class: "ws-list", "data-section": "workspace-list" });
   for (const project of projects) {
     const selected = project.id === selectedProject.id;
-    const polEntry = (dash.policies ?? []).find(
-      (entry) => entry.projectId === project.id && entry.policy?.connectionId === activeConnId
+    const cid = editingLocal ? local.id :
+      selected ? state.selectedConnectionId : workspaceConnections(dash, project.id)[0]?.id;
+    const polEntry = cid && (dash.policies ?? []).find(
+      (entry) => entry.projectId === project.id && entry.policy?.connectionId === cid
     );
     const inferred = polEntry?.preset || inferPermissionPreset(polEntry?.policy, project, plugins, commandsEnabled);
     const presetLabel =
@@ -1354,8 +1389,27 @@ export function renderWorkspacesPanel(container, state, handlers) {
   }
   stack.append(wsList);
 
-  // 2. 连接身份切换器（本机 MCP 通道 vs 远程接入）
-  if (connections.length > 0) {
+  if (local) {
+    const options = [{ value: "local", label: t("workspaces.connLocalLabel") }];
+    if (connections.length || !editingLocal || dash.remoteEnabled) {
+      options.unshift({ value: "remote", label: t("workspaces.connSectionTitle") });
+    }
+    stack.append(renderSegmented({
+      ariaLabel: t("workspaces.policyChannel"), dataControl: "policy-channel",
+      options, value: editingLocal ? "local" : "remote",
+      disabled: state.policySaveState === "saving",
+      onSelect: handlers.onSelectPolicyChannel,
+    }));
+  }
+
+  if (state.draftInvalidated) {
+    stack.append(el("div", { class: "policy-notice", "data-tone": "warn", "data-notice": "draft-invalidated", text: t("workspaces.draftInvalidated") }));
+  }
+  const pending = !editingLocal && pendingProjectConnector(dash, selectedProject.id, connections);
+  if (pending) {
+    stack.append(el("div", { class: "policy-notice", "data-notice": "pending-connector", text: t("workspaces.pendingConnector") }));
+  }
+  if (!editingLocal && (connections.length > 1 || pending)) {
     const connBar = el("div", {
       class: "conn-switcher",
       role: "radiogroup",
@@ -1363,22 +1417,14 @@ export function renderWorkspacesPanel(container, state, handlers) {
       "data-control": "connection-switcher",
     });
     for (const conn of connections) {
-      const checked = conn.id === activeConnId;
-      const isLocal = isLocalChannelId(conn.id);
       const pill = el("button", {
         type: "button",
         class: "conn-pill",
         role: "radio",
-        "aria-checked": String(checked),
+        "aria-checked": String(conn.id === state.selectedConnectionId),
         "data-connection-id": conn.id,
-      }, [
-        el("span", {
-          class: "source-badge",
-          "data-channel-source": isLocal ? "local" : "remote",
-          text: isLocal ? t("workspaces.connChannelLocal") : t("workspaces.connChannelRemote"),
-        }),
-        el("span", { text: formatConnectionDisplay(conn) }),
-      ]);
+        text: formatConnectionDisplay(conn),
+      });
       pill.addEventListener("click", () => handlers.onSelectConnection?.(conn.id));
       connBar.append(pill);
     }
@@ -1390,18 +1436,10 @@ export function renderWorkspacesPanel(container, state, handlers) {
     );
   }
 
-  // 若当前选中 local-cli 且审批策略为 delegate_cli，展示清晰提示
-  const localApprovalMode =
-    state.desktopInfo?.localChannel?.approvalMode || dash.localChannel?.approvalMode || "delegate_cli";
-  if (activeConnId === "local-cli" && localApprovalMode === "delegate_cli") {
-    stack.append(
-      el("div", {
-        class: "policy-notice",
-        "data-tone": "info",
-        "data-notice": "delegate-cli",
-        text: t("workspaces.delegateCliNotice"),
-      })
-    );
+  if (!notInstalled && !editingLocal && !connections.length) {
+    stack.append(el("div", { class: "policy-notice", "data-notice": "no-remote", text: t("workspaces.noRemote") }));
+    container.append(stack);
+    return;
   }
 
   // 3. 高风险完全信任确认弹窗
@@ -1694,7 +1732,8 @@ export function renderWorkspacesPanel(container, state, handlers) {
         statusEl.textContent = t("perm.statusSaved", { rev: state.policyRevision });
       } else {
         statusEl.textContent =
-          state.policyRevision === 0
+          state.policyRevision === 0 && !dash.policies?.some((entry) =>
+            entry.projectId === selectedProject.id && entry.policy?.connectionId === state.selectedConnectionId)
             ? t("perm.statusDefaultDeny")
             : t("perm.statusActiveRev", { rev: state.policyRevision });
       }

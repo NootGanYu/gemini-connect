@@ -61,8 +61,10 @@ def native_workspace_request(catalog, message, *, directory=None):
     endpoint = catalog.get("workspaceEndpoint")
     if not endpoint:
         raise WorkspaceError("unavailable", t("workspace.update_helper", directory=directory))
-    message["key"] = endpoint["key"]
+    message = dict(message, key=endpoint["key"])
     with socket.create_connection(("127.0.0.1", endpoint["port"]), timeout=8) as sock:
+        if message.get("op") == "init.authorize":
+            sock.settimeout(120)  # 本机确认有独立的 90 秒时限。
         sock.sendall(json.dumps(message, ensure_ascii=False).encode() + b"\n")
         with sock.makefile("rb") as stream:
             try:
@@ -76,7 +78,9 @@ def native_workspace_request(catalog, message, *, directory=None):
 
 class WorkspaceAdmin:
     def __init__(self, projects, store, instance, registry, write_json, *, overlay=None, on_default=None, account_access=None,
-                 file_cards=None):
+                 file_cards=None, permissions=None, remote_config=None):
+        self.remote_config = remote_config
+        self.permissions = permissions
         self.projects = projects
         self.store = store
         self.directory = Path(store.path).parent
@@ -134,6 +138,10 @@ class WorkspaceAdmin:
                     fields, required_key = set(), None
                 elif action == "projects.remove":
                     fields, required_key = {"projectId"}, "projectId"
+                elif action in ("init.inspect", "init.authorize"):
+                    fields, required_key = {"path", "projectId", "required"}, "path"
+                    if request.get("required") not in ("read", "write"):
+                        raise WorkspaceError("invalid_request", t("workspace.invalid_request", directory=self.directory))
                 elif action == "projects.add":
                     fields, required_key = {"path", "name", "makeDefault"}, "path"
                 else:
@@ -143,7 +151,12 @@ class WorkspaceAdmin:
                 async with self.lock:
                     if not self.running:
                         raise WorkspaceError("unavailable", t("workspace.shutting_down", directory=self.directory))
-                    if action == "path.reveal":
+                    if action in ("init.inspect", "init.authorize"):
+                        from .workspace_access import inspect_workspace
+
+                        plan = await asyncio.to_thread(inspect_workspace, self, request)
+                        data = plan.result
+                    elif action == "path.reveal":
                         data = await asyncio.to_thread(self.resolve_reveal, request)
                     elif action == "fileCards.resolve":
                         data = await asyncio.to_thread(self.resolve_file_card, request)
@@ -154,6 +167,18 @@ class WorkspaceAdmin:
                     else:
                         data = await asyncio.to_thread(self.add, request["path"], request.get("name", ""),
                                                        request.get("makeDefault", False))
+                if action == "init.authorize" and data["blockers"] == ["authorization_required"]:
+                    # 等待用户时不占用管理锁；真正写入前加锁重算整份计划。
+                    from .workspace_access import apply_confirmed, confirm
+
+                    decision = await asyncio.to_thread(confirm, plan)
+                    if decision != "approved":
+                        data["blockers"].append(decision)
+                    else:
+                        async with self.lock:
+                            if not self.running or reader.at_eof():
+                                return
+                            data = await asyncio.to_thread(apply_confirmed, self, request, plan)
                 result = {"data": data}
             except (WorkspaceError, RevealError) as exc:
                 result = {"error": {"code": exc.code, "message": str(exc)}}
@@ -212,30 +237,41 @@ class WorkspaceAdmin:
                 on_tx(db)
         self.projects.config = updated
 
-    def add(self, path, name="", make_default=False):
-        if type(make_default) is not bool:
-            raise WorkspaceError("invalid_request", t("workspace.default_boolean", directory=self.directory))
+    def resolve_workspace(self, path, name="", *, strict=False):
         if not isinstance(name, str) or (name and not NAME.fullmatch(name)):
             raise WorkspaceError("invalid_name", t("workspace.id_format", directory=self.directory))
         root = workspace_root(path, self.projects.guard, self.projects.protected, directory=self.directory)
+        entries = self.projects.config["projects"]
+        existing = next((k for k, v in entries.items() if Path(v["root"]) == root), None)
+        if existing and not strict:
+            return root, existing, {root}
+        name = name or existing or re.sub(r"[^a-zA-Z0-9_-]+", "-", root.name).strip("-")[:64]
+        name = name or "project-" + hashlib.sha256(str(root).encode()).hexdigest()[:8]
+        if (not NAME.fullmatch(name) or (existing and name != existing)
+                or (not existing and (len(entries) >= 64 or name in entries))):
+            raise WorkspaceError("project_conflict", t("workspace.id_conflict", directory=self.directory))
+
+        def checkouts(directory):
+            trees = self.projects.checkouts(directory) if (directory / ".git").exists() else ()
+            return {directory, *trees}
+
+        roots = checkouts(root)
+        for key, entry in entries.items():
+            if key == existing:
+                continue
+            old_roots = checkouts(Path(entry["root"]).resolve())
+            if any(a.is_relative_to(b) or b.is_relative_to(a) for a in roots for b in old_roots):
+                raise WorkspaceError("project_conflict", t("workspace.overlap", directory=self.directory))
+        return root, name, roots
+
+    def add(self, path, name="", make_default=False):
+        if type(make_default) is not bool:
+            raise WorkspaceError("invalid_request", t("workspace.default_boolean", directory=self.directory))
+        root, name, _ = self.resolve_workspace(path, name)
         current = self.projects.config
         entries = dict(current["projects"])
-        existing = next((k for k,v in entries.items() if Path(v["root"]) == root), None)
-        if existing:
-            name = existing
-        else:
-            name = name or re.sub(r"[^a-zA-Z0-9_-]+", "-", root.name).strip("-")[:64]
-            name = name or "project-" + hashlib.sha256(str(root).encode()).hexdigest()[:8]
-            if len(entries) >= 64 or name in entries:
-                raise WorkspaceError("project_conflict", t("workspace.id_conflict", directory=self.directory))
-            def checkouts(directory):
-                trees = self.projects.checkouts(directory) if (directory / ".git").exists() else ()
-                return {directory, *trees}
-            new_roots = checkouts(root)
-            for entry in entries.values():
-                old_roots = checkouts(Path(entry["root"]))
-                if any(a.is_relative_to(b) or b.is_relative_to(a) for a in new_roots for b in old_roots):
-                    raise WorkspaceError("project_conflict", t("workspace.overlap", directory=self.directory))
+        existing = name in entries
+        if not existing:
             entries[name] = {"root": str(root), "instructions": [], "tasks": {}}
         default = name if make_default or current["default"] is None else current["default"]
 
@@ -269,6 +305,8 @@ class WorkspaceAdmin:
         from .delegate_sessions import SessionStore
 
         remove_project_binding(self.directory, project_id)
+        if self.permissions:
+            self.permissions.sync_links()
         remove_connector(self.directory, project_id)
         SessionStore(self.directory).remove(project_id)
         return {"removedId": project_id, "defaultProjectId": default, "projectsCount": len(entries)}
