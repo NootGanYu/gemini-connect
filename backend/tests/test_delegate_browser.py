@@ -76,13 +76,22 @@ class GeminiPageTabReuseTests(unittest.TestCase):
     def test_open_or_resume_reuses_existing_target_without_new_tab(self):
         target = {"id": "T1", "type": "page", "url": "https://gemini.google.com/app/abc",
                   "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/T1"}
-        client = FakeCdpClient(targets=[target], probe={"input_ready": True, "input_empty": True, "ready": "complete", "task_button": True, "task_active": True})
+        client = FakeCdpClient(targets=[target], probe={"url": target["url"], "input_ready": True, "input_empty": True, "ready": "complete", "task_button": True, "task_active": True})
         page = self._page(client, ui_mode="chat")
         page.open_or_resume(target)
         self.assertEqual(page.target_id, "T1")
         self.assertEqual(page.ws_url, target["webSocketDebuggerUrl"])
         self.assertNotIn(("new_tab", "https://gemini.google.com/app"), client.calls)
         self.assertNotIn(("navigate", "https://gemini.google.com/app"), client.calls)
+
+    def test_existing_chat_does_not_need_task_switch(self):
+        url = 'https://gemini.google.com/app/abc'
+        client = FakeCdpClient(probe={'url': url, 'ready': 'complete', 'input_ready': True})
+        page = self._page(client)
+        page.open_or_resume({'id': 'T1', 'url': url, 'webSocketDebuggerUrl': 'ws://localhost/T1'})
+        self.assertEqual(len(client.evaluations), 1)
+        with self.assertRaisesRegex(HumanBlock, 'chat_mismatch'):
+            page.wait_ready(expected_chat=url + 'x')
 
     def test_open_or_resume_creates_when_no_target(self):
         client = FakeCdpClient(probe={"input_ready": True, "input_empty": True, "ready": "complete", "task_button": True, "task_active": True})

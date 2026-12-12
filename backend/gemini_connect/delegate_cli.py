@@ -108,12 +108,28 @@ def run_delegate(directory: Path, args) -> int:
     projects_path = directory / "projects.json"
     if not projects_path.is_file():
         return _error(EXIT_LOCAL_ERROR, "state_not_initialized", "Run `gemini-connect init` first.", as_json)
+    ego = args.browser == "ego"
+    if args.continue_task is not None or args.finish is not None:
+        if (not ego or args.fresh_tab or args.new_chat or args.no_wait or args.no_browser
+                or args.force or (args.continue_task is not None and args.finish is not None)
+                or not (args.continue_task or args.finish)):
+            return _error(EXIT_LOCAL_ERROR, "invalid_session_options", "续接或结束任务需使用 --browser ego，不能强制替换、另开会话或仅入队。", as_json)
+    ego_page = None
     try:
         prompt = _load_prompt(args)
         projects = Projects(projects_path, None if os.name == "nt" else Path("/"), directory)
         project, _spec, checkout = projects.select(args.project)
         store = Store(directory / "control.sqlite3", note_instance="delegate-cli")
         bus = DelegationBus(store, directory, projects)
+        from .connector_store import connector_name
+        app_name = args.app_name or connector_name(directory, project)
+        if ego and not (args.no_wait or args.no_browser):
+            from .delegate_ego import EgoPage
+            ego_page = EgoPage(directory, project, app_name, args.ui_mode, args.continue_task or args.finish)
+            if args.finish:
+                ego_page.finish()
+                _print({"ok": True, "finished": args.finish}, as_json)
+                return EXIT_COMPLETED
         task = bus.enqueue(
             project,
             prompt,
@@ -124,15 +140,15 @@ def run_delegate(directory: Path, args) -> int:
             acceptance_timeout_sec=int(args.acceptance_timeout or 180),
             max_acceptance_attempts=int(args.max_acceptance_attempts or 3),
         )
+    except HumanBlock as exc:
+        return _error(EXIT_NEEDS_HUMAN, exc.reason, str(exc), as_json)
     except DelegationError as exc:
         return _error(EXIT_LOCAL_ERROR, exc.reason, str(exc), as_json)
     except (ValueError, OSError) as exc:
         return _error(EXIT_LOCAL_ERROR, "local_error", str(exc), as_json)
 
     if args.no_wait or args.no_browser:
-        from .connector_store import connector_name
-
-        queued_name = args.app_name or connector_name(directory, project)
+        queued_name = app_name
         payload = {
             "ok": True,
             "task_id": task["task_id"],
@@ -167,40 +183,27 @@ def run_delegate(directory: Path, args) -> int:
     page = None
     client = None
     try:
-        from .connector_store import connector_name
-        from .delegate_browser import CdpClient
-        from .delegate_sessions import GEMINI_HOME, SessionStore, make_record, plan_session
+        trigger = _trigger_prompt(task["task_id"], project)
+        if ego_page:
+            page = ego_page
+            page.send(task["task_id"], trigger)
+        else:
+            from .delegate_browser import CdpClient
+            from .delegate_sessions import SessionStore, make_record, plan_session
 
-        app_name = args.app_name or connector_name(directory, project)
-        client = CdpClient(args.cdp_port, timeout=10.0)
-        page = GeminiPage(client, app_name=app_name, ui_mode=args.ui_mode)
-        sessions = SessionStore(directory)
-        record = None if getattr(args, "fresh_tab", False) else sessions.get(project)
-        targets = client.list_targets() if record is not None else []
-        plan = plan_session(
-            record,
-            targets,
-            fresh_tab=bool(getattr(args, "fresh_tab", False)),
-        )
-        page.open_or_resume(plan.target, navigate=plan.action == "navigate")
-        if getattr(args, "new_chat", False) and plan.action != "create":
-            # 保留标签但开新会话：回到 /app 首页，避免上下文继续累积。
-            client.navigate(GEMINI_HOME)
-            time.sleep(1.5)
-            page.wait_ready()
-        # 先落盘标签指针：即使后续发送失败/需要人工，下一次仍复用同一标签。
-        if page.target_id and page.ws_url:
-            sessions.put(
-                project,
-                make_record(
-                    target_id=page.target_id,
-                    ws_url=page.ws_url,
-                    cdp_port=args.cdp_port,
-                    connector_name=app_name,
-                    chat_url=page.chat_url(),
-                ),
-            )
-        page.send_prompt(_trigger_prompt(task["task_id"], task["project"]), mention_app=True)
+            client = CdpClient(args.cdp_port, timeout=10.0)
+            page = GeminiPage(client, app_name=app_name, ui_mode=args.ui_mode)
+            sessions = SessionStore(directory)
+            record = None if args.fresh_tab else sessions.get(project)
+            targets = client.list_targets() if record is not None else []
+            plan = plan_session(record, targets, fresh_tab=args.fresh_tab)
+            page.open_or_resume(plan.target, navigate=plan.action == "navigate" or args.new_chat)
+            if page.target_id and page.ws_url:
+                sessions.put(project, make_record(
+                    target_id=page.target_id, ws_url=page.ws_url, cdp_port=args.cdp_port,
+                    connector_name=app_name, chat_url=page.chat_url(),
+                ))
+            page.send_prompt(trigger, mention_app=True)
         chat_url = page.chat_url()
 
         deadline = time.monotonic() + max(30.0, float(args.timeout))
@@ -230,7 +233,7 @@ def run_delegate(directory: Path, args) -> int:
                 task = bus.cancel(task["task_id"], status="needs_human", reason=block)
 
         chat_url = page.chat_url() or chat_url
-        if page.target_id and page.ws_url:
+        if client and page.target_id and page.ws_url:
             sessions.touch(project, chat_url=chat_url, connector_name=app_name)
         code = _STATUS_EXIT.get(task.get("status"), EXIT_FAILED)
         payload = _result_payload(
@@ -241,10 +244,11 @@ def run_delegate(directory: Path, args) -> int:
         _print(payload, as_json)
         return code
     except HumanBlock as exc:
-        current = bus.cancel(task["task_id"], status="needs_human", reason=exc.block)
+        status = "rate_limited" if exc.block == "rate_limited" else "needs_human"
+        current = bus.cancel(task["task_id"], status=status, reason=exc.block)
         payload = _result_payload(current, duration_ms=int((time.monotonic() - started) * 1000))
         _print(payload, as_json)
-        return EXIT_NEEDS_HUMAN
+        return _STATUS_EXIT[status]
     except CdpError as exc:
         current = bus.cancel(task["task_id"], status="needs_human", reason=exc.reason)
         payload = _result_payload(current, duration_ms=int((time.monotonic() - started) * 1000))
@@ -256,7 +260,5 @@ def run_delegate(directory: Path, args) -> int:
         bus.cancel(task["task_id"], status="cancelled", reason="owner interrupted")
         raise
     finally:
-        if page is not None:
-            page.close()
         if client is not None:
             client.close()

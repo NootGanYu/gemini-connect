@@ -223,7 +223,8 @@ gemini-connect serve
 
 要求：
 - 本版本在 Gemini Connect MCP App 中暴露 **29 个工具**，包含 `get_pending_task` / `report_task_done`。升级后需在 Gemini Developer Mode 刷新 Custom MCP App。
-- Chrome 136+ 使用独立 profile + 回环 CDP：
+- **`--browser ego`**：使用本机 `ego-browser` CLI 和已登录的 ego lite，每次首次派发新建独立空间。
+- **`--browser cdp`（默认）**：使用已开启回环 CDP 的 Chromium 浏览器。以 Chrome 136+ 的独立 profile 为例：
 
   ```bash
   open -na "Google Chrome" --args \
@@ -231,7 +232,7 @@ gemini-connect serve
     --user-data-dir="$HOME/.gemini-connect-chrome-profile"
   ```
 
-- Gemini 网页已登录并处于 **任务 / Task** 模式；首次委派时在 Allow 卡上为 Write / Run command / Report task done 选「始终允许」。
+- Gemini 网页已登录且 **任务 / Task** 模式可用；遇到审批卡时，人工核对并仅授予本次任务需要的权限。
 
 ```bash
 gemini-connect delegate \
@@ -244,7 +245,9 @@ gemini-connect delegate \
 ```
 
 - `--no-wait` 只入队；`--no-browser` 只入队并打印 trigger prompt，手动在 Gemini 打开。
-- `--acceptance` 在 `completed` 后由服务端真实执行；失败会打回 Gemini 重试。
+- `--acceptance` 在 Gemini 报告完成时由服务端执行 Shell 命令，只使用可信检查。失败时可在同一任务内重试。
+- **Ego 原会话返工**：在上例中加 `--browser ego --wait --json`。需要返工时，将提示词换成具体反馈，加 `--continue PREVIOUS_TASK_ID`。应得到新的 `task_id` 和完全相同的 `chat_url`；无法核对原会话时停止，不另开对话。验收后执行 `gemini-connect delegate --browser ego --project my-project --finish FINAL_TASK_ID --json`，不带提示词。
+- **Claude Code 入口**：在当前主会话手动输入 `/subagent2gemini` 启用，`/subagent2gemini off` 停止后续委派。宿主需在后台运行等待回报的 CLI，并发送完成通知。MCP 回报成功不代表主会话已自动续接。
 - 退出码：`0` completed、`2` failed、`3` needs_input、`4` needs_human、`5` timed_out、`10` service unavailable、`12` CDP unavailable、`15` rate_limited。
 - 任务总线保存在 `control.sqlite3`；CDP 仅回环，不经 daemon 暴露。此通道使用 Gemini 网页额度，不使用 Antigravity。
 
@@ -267,7 +270,7 @@ gemini-connect connector retire-legacy --yes   # 显式吊销旧 legacy URL（�
 - 后端把「token → 项目」绑定写入请求上下文：显式 `project` 冲突、绝对路径越界、跨项目 Git/任务领取都会被拒绝；审批、策略、notes 按项目连接隔离。
 - `connector setup` 会尝试通过 CDP 打开 Gemini 的关联应用入口、预填名称/URL，并尝试点击创建/保存；遇到登录、验证码、OAuth、条款/授权页或未知表单时停在提交前，改由人工完成。使用 `--no-submit` 可只预填、不自动点击。
 - 删除绑定 legacy token 的项目/连接器会立即吊销旧 legacy URL（无需重启），不会把它留成无绑定的全局 URL。
-- `delegate` 默认复用该项目上次的 Gemini 标签（保存在 `<state>/delegate_sessions.json`，0600），任务结束后不关闭标签，方便人工复审与延续上下文；`--fresh-tab` 强制新标签，`--new-chat` 保留标签但新开会话。
+- `delegate --browser cdp` 默认复用该项目上次的 Gemini 标签（保存在 `<state>/delegate_sessions.json`，0600），任务结束后不关闭标签，方便人工复审与延续上下文；`--fresh-tab` 强制新标签，`--new-chat` 保留标签但新开会话。
 - 连接器名称与验证状态保存在 `<state>/connectors.json`（0600，不含 token）；token 仍在 `<state>/secret_url.json`（0600）。这些文件不要提交到项目仓库。
 - 若 `connector verify` 报 `origin_changed`，说明公网域名变化（常见于 Quick Tunnel）；改用 Named Tunnel 或自建反代后更新连接器 URL。
 
