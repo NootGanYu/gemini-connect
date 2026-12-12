@@ -225,7 +225,8 @@ Key guarantees of the built-in templates:
 
 Requirements:
 - This build exposes **29 tools** in the Gemini Connect MCP app, including `get_pending_task` / `report_task_done`. After upgrading, refresh the Custom MCP App in Gemini Developer Mode.
-- A Chromium-based browser exposing loopback CDP. Use whichever browser already hosts your Gemini session:
+- **`--browser ego`**: use the `ego-browser` CLI and a signed-in ego lite session. Each initial task gets its own space. The CDP setup below is for the default driver.
+- **`--browser cdp` (default)**: use a Chromium-based browser exposing loopback CDP:
   - **ego lite** (the usual main browser here): start it with `--remote-debugging-port=9222`; many launchers already do this.
   - **Chrome 136+**: use a dedicated profile, because the default profile no longer allows remote debugging:
 
@@ -237,7 +238,7 @@ Requirements:
 
   Only one browser can own port 9222. If both run, give the other a different port and add `--cdp-port` to `delegate` / `connector setup|verify`. The `Browser` field in `/json/version` is not a reliable brand check (ego lite reports Chrome); use `lsof -nP -iTCP:9222 -sTCP:LISTEN` plus `ps -p <pid> -o command=` when you need the actual app.
 
-- Gemini Web logged in and in **Task** mode. On the first delegated tool group, choose **Always allow** for Write / Run command / Report task done.
+- Sign in to Gemini Web and make sure **Task** mode is available. Review any approval prompts and grant only the permissions needed for the task.
 
 ```bash
 gemini-connect delegate \
@@ -250,7 +251,9 @@ gemini-connect delegate \
 ```
 
 - `--no-wait` enqueues only; `--no-browser` prints the trigger prompt for a manually opened Gemini chat.
-- `--acceptance` runs server-side after `completed`; failures are fed back to Gemini for retries.
+- `--acceptance` runs a shell command on the server when Gemini reports completion. Use only trusted checks. A failed check can trigger a retry within the same task.
+- **Ego review loop:** add `--browser ego --wait --json` to the example above. For revisions, supply feedback instead of the original prompt and add `--continue PREVIOUS_TASK_ID`. Expect a new `task_id` and the same `chat_url`. If the original chat cannot be verified, stop rather than starting over. After review, run `gemini-connect delegate --browser ego --project my-project --finish FINAL_TASK_ID --json` without a prompt.
+- **Claude Code:** manually enable `/subagent2gemini` in the current session (`/subagent2gemini off` stops new delegations). The host must run the waiting CLI in the background and deliver completion notifications. A successful MCP report alone does not prove the host resumed automatically.
 - Exit codes: `0` completed, `2` failed, `3` needs_input, `4` needs_human, `5` timed_out, `10` service unavailable, `12` CDP unavailable, `15` rate_limited.
 - The task bus lives in `control.sqlite3`; CDP is loopback-only and is not exposed through the daemon. This path uses your Gemini Web quota, not Antigravity.
 
@@ -272,7 +275,7 @@ gemini-connect connector retire-legacy --yes   # explicitly revoke the legacy UR
 - The daemon binds `token → project` into the request context. Explicit `project` mismatches, absolute paths outside the bound project, cross-project Git/task claims, and cross-project approvals are rejected. Policies, notes, and activity stay scoped by connection + project.
 - `connector setup` tries to open Gemini's connected-apps entry via CDP, pre-fill the name/URL, and click Create/Save. It stops before submitting on login, CAPTCHA, OAuth, terms/consent, or an unknown form and falls back to manual steps. Use `--no-submit` to pre-fill only.
 - Removing a legacy-bound project/connector revokes the old legacy URL immediately (no restart) instead of leaving it unbound.
-- `delegate` reuses the project's previous Gemini tab (stored in `<state>/delegate_sessions.json`, mode `0600`) and keeps it open after the task for human review and context continuity. `--fresh-tab` forces a new tab; `--new-chat` keeps the tab but starts a fresh conversation.
+- `delegate --browser cdp` reuses the project's previous Gemini tab (stored in `<state>/delegate_sessions.json`, mode `0600`) and keeps it open after the task for human review and context continuity. `--fresh-tab` forces a new tab; `--new-chat` keeps the tab but starts a fresh conversation.
 - Connector metadata lives in `<state>/connectors.json` (mode `0600`, no tokens); tokens stay in `<state>/secret_url.json` (mode `0600`). Do not commit these files to project repositories.
 - `connector verify` reports `origin_changed` when the public origin moved (common with Quick Tunnels); switch to a Named Tunnel or self-hosted proxy and update the connector URL.
 
@@ -443,7 +446,7 @@ gemini-connect onboard apply --no-input --json
 - When a step returns `needs_human` or `needs_input`, stop and show `howTo`. Never bypass login, CAPTCHA, consent, OAuth, or Gemini's Allow cards.
 - Exit codes: `0` done, `3` needs input, `4` needs human, `10` service unavailable, `12` CDP unavailable, `15` rate limited. `doctor` exits `0` by default; add `--strict` to exit `2` when the report contains failures.
 - Tokens and full MCP URLs are never printed by these commands. Use `gemini-connect connector url <project> --copy` when the human needs the complete URL.
-- `delegate` and connector verification need a Chromium CDP endpoint. By default it probes `127.0.0.1:9222` (ego lite or Google Chrome); use `--cdp-port` if the browser uses another port.
+- `delegate --browser cdp` and connector verification need a Chromium CDP endpoint. By default it probes `127.0.0.1:9222` (ego lite or Google Chrome); use `--cdp-port` if the browser uses another port.
 - A stable HTTPS origin (Cloudflare Named Tunnel or self-hosted reverse proxy) is required for the Gemini web connector; Quick Tunnel origins are rejected as unstable.
 - This release exposes configuration through the CLI, not a separate admin MCP server.
 

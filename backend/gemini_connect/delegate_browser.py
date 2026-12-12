@@ -15,6 +15,8 @@ from urllib.parse import urlsplit
 
 from websockets.sync.client import connect
 
+from .delegate_sessions import is_chat_url
+
 
 class CdpError(RuntimeError):
     """CDP transport or Gemini page error with a stable reason code."""
@@ -397,8 +399,9 @@ class GeminiPage:
         if navigate:
             self.client.navigate("https://gemini.google.com/app")
             time.sleep(1.5)
-        probe = self.wait_ready()
-        if self.ui_mode == "task" and not probe.get("task_active"):
+        expected = target.get("url") if not navigate and is_chat_url(target.get("url")) else None
+        probe = self.wait_ready(expected_chat=expected)
+        if self.ui_mode == "task" and not expected and not probe.get("task_active"):
             self.ensure_task_mode()
             probe = self.probe()
         return probe
@@ -412,7 +415,7 @@ class GeminiPage:
         except json.JSONDecodeError as exc:
             raise CdpError("probe_failed", f"Cannot parse page probe: {value[:400]}") from exc
 
-    def wait_ready(self) -> dict:
+    def wait_ready(self, *, expected_chat: str | None = None) -> dict:
         deadline = time.monotonic() + self.ready_timeout
         stable = 0
         last = {}
@@ -431,7 +434,9 @@ class GeminiPage:
             if last.get("rate_limited"):
                 raise HumanBlock("rate_limited", "Gemini web reports a rate limit.")
             if last.get("input_ready") and not last.get("generating"):
-                if self.ui_mode == "task" and not last.get("task_button"):
+                if expected_chat and last.get("url") != expected_chat:
+                    raise HumanBlock("chat_mismatch")
+                if self.ui_mode == "task" and not expected_chat and not last.get("task_button"):
                     stable = 0
                     time.sleep(0.75)
                     continue

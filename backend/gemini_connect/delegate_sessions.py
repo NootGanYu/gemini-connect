@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
+import re
 from pathlib import Path
 import time
 from urllib.parse import urlsplit
@@ -77,6 +78,12 @@ def _valid_ws_url(value: object) -> bool:
         return False
     parsed = urlsplit(value)
     return parsed.scheme == "ws" and parsed.hostname in {"127.0.0.1", "localhost"} and "@" not in parsed.netloc
+
+
+def is_chat_url(url: object) -> bool:
+    return isinstance(url, str) and bool(re.fullmatch(
+        r"https://gemini\.google\.com/(?:u/\d+/)?app/[\w-]+/?(?:[?#].*)?", url
+    ))
 
 
 def is_gemini_url(url: object) -> bool:

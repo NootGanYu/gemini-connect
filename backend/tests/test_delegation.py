@@ -202,6 +202,54 @@ class DelegationCLITests(unittest.TestCase):
             {"default": "demo", "projects": {"demo": {"root": str(self.project), "instructions": [], "tasks": {}}}},
         )
 
+    def test_ego_rate_limit_before_send(self):
+        from unittest.mock import patch
+        from gemini_connect.delegate_browser import HumanBlock
+
+        write_json(self.state / 'runtime.json', {'port': 48199})
+        output = io.StringIO()
+        with patch_env({'GEMINI_CONNECT_STATE_DIR': str(self.state)}), contextlib.redirect_stdout(output), patch(
+            'gemini_connect.delegate_ego._invoke', side_effect=HumanBlock('rate_limited')
+        ), self.assertRaises(SystemExit) as stopped:
+            cli.main(['delegate', '--project', 'demo', '--browser', 'ego', '--json', '--prompt', 'task'])
+        self.assertEqual(stopped.exception.code, 15)
+        self.assertEqual(json.loads(output.getvalue())['status'], 'rate_limited')
+
+    def test_ego_dispatch_continue_and_finish(self):
+        from unittest.mock import patch
+
+        write_json(self.state / 'runtime.json', {'port': 48199})
+        bus = DelegationBus(Store(self.state / 'control.sqlite3'), self.state)
+        record = dict(spaceId=5, name='test', label='p1', chatUrl='https://gemini.google.com/app/abc')
+
+        def invoke(action, session, **inputs):
+            if action == 'finish':
+                self.assertEqual(session['spaceId'], 5)
+                return {'finished': True}
+            self.assertEqual(action, 'send')
+            self.assertNotIn('private content', inputs['prompt'])
+            task = bus.claim(inputs['taskId'], 'demo')
+            self.assertEqual(bool(session), task['prompt'].endswith('retry'))
+            bus.report(inputs['taskId'], task['lease_token'], 'completed', 'ok')
+            return record.copy()
+
+        def run(*args):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                cli.main(['delegate', '--project', 'demo', '--browser', 'ego', '--json', *args])
+            return json.loads(output.getvalue())
+
+        with patch_env({'GEMINI_CONNECT_STATE_DIR': str(self.state)}), patch(
+            'gemini_connect.delegate_ego._invoke', side_effect=invoke
+        ):
+            first = run('--prompt', 'private content')
+            second = run('--continue', first['task_id'], '--prompt', 'private content retry')
+            self.assertNotEqual(first['task_id'], second['task_id'])
+            self.assertEqual(first['chat_url'], second['chat_url'])
+            self.assertEqual(second['summary'], 'ok')
+            self.assertTrue(run('--finish', second['task_id'])['ok'])
+            self.assertEqual(len(bus.list_recent()), 2)
+
     def test_delegate_no_wait_queues_task(self):
         output = io.StringIO()
         with patch_env({"GEMINI_CONNECT_STATE_DIR": str(self.state)}), contextlib.redirect_stdout(output):

@@ -223,7 +223,8 @@ gemini-connect serve
 
 要求：
 - 本版本在 Gemini Connect MCP App 中暴露 **29 个工具**，包含 `get_pending_task` / `report_task_done`。升级后需在 Gemini Developer Mode 刷新 Custom MCP App。
-- 任意 Chromium 浏览器，开启回环 CDP；用已经在承载 Gemini 会话的那个浏览器：
+- **`--browser ego`**：使用本机 `ego-browser` CLI 和已登录的 ego lite，每次首次派发新建独立空间。下方 CDP 配置适用于默认驱动。
+- **`--browser cdp`（默认）**：使用已开启回环 CDP 的 Chromium 浏览器：
   - **ego lite**（本机主力）：按平时方式启动，并带 `--remote-debugging-port=9222`；很多启动脚本已经这样做了。
   - **Chrome 136+**：必须使用独立 profile，默认 profile 已不支持远程调试：
 
@@ -235,7 +236,7 @@ gemini-connect serve
 
   同一时间只有一个浏览器能占用 9222。两个同时运行时，另一个换一个端口，并在 `delegate` / `connector setup|verify` 上加 `--cdp-port`。`/json/version` 的 `Browser` 字段不可靠（ego lite 也显示 Chrome）；需要确认实际应用时，用 `lsof -nP -iTCP:9222 -sTCP:LISTEN` 加 `ps -p <pid> -o command=`。
 
-- Gemini 网页已登录并处于 **任务 / Task** 模式；首次委派时在 Allow 卡上为 Write / Run command / Report task done 选「始终允许」。
+- Gemini 网页已登录且 **任务 / Task** 模式可用；遇到审批卡时，人工核对并仅授予本次任务需要的权限。
 
 ```bash
 gemini-connect delegate \
@@ -248,7 +249,9 @@ gemini-connect delegate \
 ```
 
 - `--no-wait` 只入队；`--no-browser` 只入队并打印 trigger prompt，手动在 Gemini 打开。
-- `--acceptance` 在 `completed` 后由服务端真实执行；失败会打回 Gemini 重试。
+- `--acceptance` 在 Gemini 报告完成时由服务端执行 Shell 命令，只使用可信检查。失败时可在同一任务内重试。
+- **Ego 原会话返工**：在上例中加 `--browser ego --wait --json`。需要返工时，将提示词换成具体反馈，加 `--continue PREVIOUS_TASK_ID`。应得到新的 `task_id` 和完全相同的 `chat_url`；无法核对原会话时停止，不另开对话。验收后执行 `gemini-connect delegate --browser ego --project my-project --finish FINAL_TASK_ID --json`，不带提示词。
+- **Claude Code 入口**：在当前主会话手动输入 `/subagent2gemini` 启用，`/subagent2gemini off` 停止后续委派。宿主需在后台运行等待回报的 CLI，并发送完成通知。MCP 回报成功不代表主会话已自动续接。
 - 退出码：`0` completed、`2` failed、`3` needs_input、`4` needs_human、`5` timed_out、`10` service unavailable、`12` CDP unavailable、`15` rate_limited。
 - 任务总线保存在 `control.sqlite3`；CDP 仅回环，不经 daemon 暴露。此通道使用 Gemini 网页额度，不使用 Antigravity。
 
@@ -271,7 +274,7 @@ gemini-connect connector retire-legacy --yes   # 显式吊销旧 legacy URL（�
 - 后端把「token → 项目」绑定写入请求上下文：显式 `project` 冲突、绝对路径越界、跨项目 Git/任务领取都会被拒绝；审批、策略、notes 按项目连接隔离。
 - `connector setup` 会尝试通过 CDP 打开 Gemini 的关联应用入口、预填名称/URL，并尝试点击创建/保存；遇到登录、验证码、OAuth、条款/授权页或未知表单时停在提交前，改由人工完成。使用 `--no-submit` 可只预填、不自动点击。
 - 删除绑定 legacy token 的项目/连接器会立即吊销旧 legacy URL（无需重启），不会把它留成无绑定的全局 URL。
-- `delegate` 默认复用该项目上次的 Gemini 标签（保存在 `<state>/delegate_sessions.json`，0600），任务结束后不关闭标签，方便人工复审与延续上下文；`--fresh-tab` 强制新标签，`--new-chat` 保留标签但新开会话。
+- `delegate --browser cdp` 默认复用该项目上次的 Gemini 标签（保存在 `<state>/delegate_sessions.json`，0600），任务结束后不关闭标签，方便人工复审与延续上下文；`--fresh-tab` 强制新标签，`--new-chat` 保留标签但新开会话。
 - 连接器名称与验证状态保存在 `<state>/connectors.json`（0600，不含 token）；token 仍在 `<state>/secret_url.json`（0600）。这些文件不要提交到项目仓库。
 - 若 `connector verify` 报 `origin_changed`，说明公网域名变化（常见于 Quick Tunnel）；改用 Named Tunnel 或自建反代后更新连接器 URL。
 
@@ -440,7 +443,7 @@ gemini-connect onboard apply --no-input --json
 - 步骤返回 `needs_human` 或 `needs_input` 时停止并展示 `howTo`；不要绕过登录、验证码、条款、OAuth 或 Gemini 的 Allow 卡。
 - 退出码：`0` 完成、`3` 需要输入、`4` 需要人工、`10` 服务不可用、`12` CDP 不可用、`15` 限流。`doctor` 默认退出 `0`，加 `--strict` 时存在失败项退出 `2`。
 - 这些命令不会输出 token 或完整 MCP URL；需要完整 URL 时由人执行 `gemini-connect connector url <项目> --copy`。
-- `delegate` 与连接器验证需要一个可用的 Chromium CDP 端点，默认探测 `127.0.0.1:9222`（ego lite 或 Google Chrome）；端口不同时用 `--cdp-port` 指定。
+- `delegate --browser cdp` 与连接器验证需要一个可用的 Chromium CDP 端点，默认探测 `127.0.0.1:9222`（ego lite 或 Google Chrome）；端口不同时用 `--cdp-port` 指定。
 - Gemini 网页连接器需要稳定的 HTTPS origin（Cloudflare Named Tunnel 或自建反向代理）；Quick Tunnel 会因域名不稳定被拒绝。
 - 本版本通过 CLI 暴露配置能力，不额外提供 admin MCP 服务。
 

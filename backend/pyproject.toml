@@ -23,3 +23,6 @@ gemini-connect-native-host = "gemini_connect.native_host:main"
 where = ["."]
 include = ["gemini_connect", "gemini_connect.*"]
 namespaces = false
+
+[tool.setuptools.package-data]
+gemini_connect = ["delegate_ego.js"]

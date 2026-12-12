@@ -7,7 +7,8 @@
 - **远程通道（Remote Channel）**：经由公网隧道或自建反向代理暴露给 Gemini 网页端或 Gemini 桌面端的可选接入通道，支持 `secret-url`（默认）与 `oauth`（可选高级安全）两种认证模式。
 - **连接身份（Connection / `cid`）**：权限策略与审计归属的客户端隔离单元。本机通道与远程通道彼此隔离；远程 `secret-url` 在轮换密钥时保持逻辑连接身份稳定，不丢失既有工作区权限。项目级连接器使用 `remote-secret:<project>` 形式，并把请求强制绑定到该项目。
 - **项目连接器（Project Connector）**：每个本地工作区在 Gemini 中对应的独立 Custom MCP App。其 URL 携带项目专属 token，后端把 URL 解析为项目绑定，使该连接只能操作对应工作区。由 `gemini-connect connector setup` 创建与维护，元数据保存在 `<state>/connectors.json`。
-- **项目常驻标签（Project Tab）**：每个项目在浏览器中复用的 Gemini 标签/会话。`delegate` 按项目记录其 CDP target，任务结束后保留标签供人工复审；`--fresh-tab` 强制新标签，`--new-chat` 保留标签但新开会话。指针保存在 `<state>/delegate_sessions.json`。
+- **项目常驻标签（Project Tab）**：每个项目在浏览器中复用的 Gemini 标签/会话。`delegate --browser cdp`（默认驱动）按项目记录其 CDP target，任务结束后保留标签供人工复审；`--fresh-tab` 强制新标签，`--new-chat` 保留标签但新开会话。指针保存在 `<state>/delegate_sessions.json`。
+- **Ego 委派空间（Ego Task Space）**：由 Ego 驱动为一次委派及其返工保留的独立浏览器空间。`--continue` 用上一轮任务 ID 找回原对话，创建新任务而不更换对话；`--finish` 在验收后结束空间。
 - **工作区（Workspace）**：用户显式添加并授权的本机项目根目录边界；所有文件读写、搜索、定位与命令执行均不得越过该边界。
 - **权限策略（Permission Policy）**：按「连接身份 × 工作区 × 操作类别」定义的访问控制规则（允许 / 需审批 / 拒绝），面向新手提供预设档位，并支持展开细粒度矩阵。
 - **访问密钥（Secret URL Token）**：用于远程 `secret-url` 模式的 256-bit 路径密钥；向导默认自动生成，也支持用户自定义输入与一键轮换。
