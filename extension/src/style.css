@@ -1818,7 +1818,7 @@ button:disabled {
 }
 
 /* ============================================================
- * 3 视图控制台：接入（Connect）、工作区与权限（Workspaces）、审批与活动（Activity）
+ * 控制台的接入、工作区与权限、本地 Skills、审批与活动视图
  * ============================================================ */
 
 .connect-stack,
@@ -2700,4 +2700,31 @@ button:disabled {
 .notes-cancel-btn {
   padding: 2px 8px;
   font-size: 11.5px;
+}
+
+/* Local Skills */
+.skills-scope { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.skills-select { display: grid; gap: 4px; min-width: 0; }
+.skills-stack .text-input { width: 100%; min-width: 0; }
+.skills-stack .btn { flex: none; }
+.skills-auto { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.skills-auto input { accent-color: var(--cobalt); width: 16px; height: 16px; margin: 0; }
+.skills-sources { padding-top: 9px; border-top: 1px solid var(--border); }
+.skills-sources .ws-head-row { margin-top: 10px; }
+.skills-stack summary { cursor: pointer; color: var(--ink-secondary); font-size: 12px; }
+.skills-stack code { display: block; font: 11px/1.5 var(--font-mono); margin: 4px 0; overflow-wrap: anywhere; }
+.skills-source { min-width: 0; }
+.skills-item { padding: 10px 13px; border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius-md); }
+.skills-item strong { font-size: 13px; overflow-wrap: anywhere; }
+.skills-item p { margin: 4px 0 8px; line-height: 1.5; font-size: 12px; color: var(--ink-secondary); overflow-wrap: anywhere; }
+.skills-item[data-enabled="true"] .btn[aria-pressed="true"] { background: var(--ok-soft); color: var(--ok); }
+.skills-item .policy-notice { margin-top: 8px; }
+.skills-item .policy-notice code { margin: 8px 0; }
+.skills-origin summary { font-size: 11px; color: var(--ink-muted); }
+@media (max-width: 435px) {
+  .tab-btn { flex: 1 0 auto; padding-inline: 4px; font-size: 12px; }
+  .tabbar { flex-wrap: wrap; }
+}
+@media (max-width: 320px) {
+  .tabbar { display: grid; grid-template-columns: 1fr 1fr; }
 }

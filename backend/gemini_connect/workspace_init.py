@@ -12,6 +12,7 @@ from . import workspace_probe as probe
 from .background_output import read_background_output
 from .connector_store import connector_name, project_connection_id, read_connector
 from .delegate_browser import CdpError
+from .i18n import t
 from .delegation import DelegationError, new_task_id
 from .settings import read_json, state_lock, write_json
 from .workspace_access import access
@@ -41,6 +42,17 @@ class Workspace:
         self.host = args.host
         self.required = args.require
         self.refresh()
+        # A pending task owns one directory and its cleanup checkpoint. Only
+        # completed verification can cross checkouts of the same registration.
+        self.shared = directory / 'workspace-init' / probe.digest(str(self.registered))
+        self.proof_path = self.shared / ('verified-' + probe.digest(args.browser) + '.json')
+        if not self.run and (self.scope or self.live['blockers'] == ['authorization_required']):
+            saved = read_json(self.proof_path, None)
+            if saved is None:
+                # Upgrade existing, consumed main-checkout proofs without a new probe.
+                saved = read_json(self.shared / 'state.json', {})
+            if not saved.get('pending'):
+                self.state.update(workspace=saved.get('workspace', {}), hosts=saved.get('hosts', {}))
 
     def refresh(self, *, authorize=False):
         self.live = access(self.directory, self.root, self.args.project, self.required, authorize=authorize)
@@ -48,6 +60,19 @@ class Workspace:
             self.live['blockers'] = ['installation_required']
         live = self.live
         self.scope = None
+        if live.get('registeredRoot'):
+            registered = Path(live['registeredRoot'])
+            if hasattr(self, 'registered') and registered != self.registered:
+                live['blockers'] = ['registration_changed']
+            self.registered = registered
+        elif not hasattr(self, 'registered'):
+            self.registered = self.root
+        elif live['blockers']:
+            # A failed lookup cannot establish that the registration changed.
+            live['registeredRoot'] = str(self.registered)
+        elif self.registered != self.root:
+            live['blockers'] = ['access_unconfirmed']
+        self.proof_scope = None
         if not live['blockers']:
             if (not live.get('project') or live.get('root') != str(self.root)
                     or self.args.project and live['project'] != self.args.project
@@ -56,6 +81,8 @@ class Workspace:
                 live['blockers'] = ['access_unconfirmed']
             else:
                 self.scope = _scope(self.directory, self.root, self.args, live)
+                self.proof_scope = self.scope if self.registered == self.root else _scope(
+                    self.directory, self.registered, self.args, live)
 
     def save(self):
         write_json(self.path, self.state, mode=0o600)
@@ -64,14 +91,14 @@ class Workspace:
         live = self.live
         errors = list(live['blockers'])
         proof = self.state.get('workspace', {})
-        valid = bool(self.scope and self.scope['connector'] and proof.get('scope') == self.scope)
+        valid = bool(self.scope and self.scope['connector'] and proof.get('scope') == self.proof_scope)
         rights = live.get('effective', {})
         verified = {key: ('passed' if valid and proof.get('verified', {}).get(key)
                           and proof['effective'].get(key) == rights.get(key) else 'not_tested')
                     for key in ('read', 'write')}
         workspace = verified['read'] == verified[self.required] == 'passed'
         host = self.state['hosts'].get(self.host, {})
-        resumed = bool(valid and host.get('scope') == self.scope and host.get('consumedAt'))
+        resumed = bool(valid and host.get('scope') == self.proof_scope and host.get('consumedAt'))
         pending = self.run or {}
         if pending:
             errors.append(pending.get('error') or pending['stage'])
@@ -96,10 +123,12 @@ class Workspace:
             step = 'needs_human'
         return dict(ok=ready, status='ready' if ready else ('needs_human' if step == 'needs_human' else 'pending'),
                     root=str(self.root), project=live.get('project'), cid=live.get('cid'), host=self.host,
+                    registeredRoot=live.get('registeredRoot'), worktree=str(self.root),
+                    **{key: live[key] for key in ('reason', 'hint') if key in live},
                     required=self.required, browser=self.args.browser, effective=rights, verified=verified,
                     revision=live.get('revision'), workspaceReady=workspace, hostResumeVerified=resumed,
                     blockers=errors, changes=live.get('changes', []), nextAction=step,
-                    task_id=pending.get('task_id') or proof.get('task_id'), sent=pending.get('sent', False),
+                    task_id=pending.get('task_id') or (proof.get('task_id') if valid else None), sent=pending.get('sent', False),
                     stage=pending.get('stage'), evidence=pending.get('evidence') or (proof.get('evidence') if valid else None),
                     writeProof=proof.get('writeProof') if verified['write'] == 'passed' else None,
                     verifiedAt=proof.get('verifiedAt') if valid else None)
@@ -131,7 +160,9 @@ class Workspace:
         project = self.scope['project']
         if probe.busy(self.directory, project):
             return self.stop('project_busy')
-        if not self.status()['workspaceReady']:
+        # A verified read already established the browser connector. A write
+        # upgrade still requires its own approved, audited write and readback.
+        if self.status()['verified']['read'] != 'passed':
             before = dict(self.scope)
             web = prepare_web_connector(self.directory, project, self.args.browser, cdp_port=self.args.cdp_port)
             if not web['ok']:
@@ -140,6 +171,7 @@ class Workspace:
             if not self.scope or not self.scope['connector'] or dict(self.scope, connector=before['connector']) != before:
                 return self.stop('connector_scope_changed')
         self.run = self.state['pending'] = dict(stage='prepared', task_id=new_task_id(), scope=self.scope,
+                                               registeredScope=self.proof_scope,
                                                host=self.host, required=self.required, sent=False,
                                                revision=self.live['revision'])
         self.save()
@@ -147,6 +179,7 @@ class Workspace:
 
     def unchanged(self):
         return (self.scope == self.run['scope'] and self.live['revision'] == self.run['revision']
+                and self.proof_scope == self.run.get('registeredScope', self.run['scope'])
                 and self.required == self.run['required'] and self.host == self.run['host'])
 
     def same_local_run(self):
@@ -173,7 +206,8 @@ class Workspace:
             if not self.unchanged():
                 return self.stop('access_changed', remember=True)
             bus.enqueue(self.scope['project'], probe.prompt(run), task_id=task_id,
-                        expected_cid=self.scope['cid'], ttl=420)
+                        expected_cid=self.scope['cid'], ttl=420,
+                        worktree=self.root if self.root != self.registered else None)
             run.update(stage='dispatching', sent='unknown', started=time.time())
             self.save()
             try:
@@ -203,7 +237,7 @@ class Workspace:
         if self.required == 'write':
             write_proof = dict(task_id=task_id, evidence=run['evidence'], verifiedAt=verified_at,
                                revision=self.live['revision'])
-        self.state['workspace'] = dict(scope=self.scope, revision=self.live['revision'], effective=self.live['effective'],
+        self.state['workspace'] = dict(scope=self.proof_scope, revision=self.live['revision'], effective=self.live['effective'],
                                        verified={'read': True, 'write': bool(write_proof)}, writeProof=write_proof,
                                        task_id=task_id, evidence=run['evidence'], verifiedAt=verified_at)
         self.save()
@@ -225,8 +259,25 @@ class Workspace:
         error = probe.validate(bus, self.root, run, bus.get(run['task_id']))
         if error:
             return self.stop(error, remember=True)
-        self.state['hosts'][self.host] = dict(scope=self.scope, task_id=run['task_id'], backgroundId=job,
+        self.state['hosts'][self.host] = dict(scope=self.proof_scope, task_id=run['task_id'], backgroundId=job,
                                               consumedAt=time.time())
+        # Publish only after validating the host's one-time receipt and probe file.
+        previous = read_json(self.proof_path, {})
+        # Another checkout may have consumed a write probe since this read
+        # checkpoint was prepared. Merge under the registration lock, using
+        # only the latest proof for the same identity and effective grant.
+        if self.required == 'read' and 'workspace' in previous:
+            saved = previous['workspace']
+            proof = saved.get('writeProof') if (
+                saved.get('scope') == self.proof_scope
+                and saved.get('verified', {}).get('write')
+                and saved.get('effective', {}).get('write') == self.live['effective'].get('write')
+                and self.live['effective'].get('write') in ('ask', 'allow')
+            ) else None
+            self.state['workspace']['verified']['write'] = bool(proof)
+            self.state['workspace']['writeProof'] = proof
+        hosts = {**self.state['hosts'], **previous.get('hosts', {}), self.host: self.state['hosts'][self.host]}
+        write_json(self.proof_path, dict(workspace=self.state['workspace'], hosts=hosts), mode=0o600)
         run.update(stage='cleanup', finish=self.args.browser == 'ego')
         self.save()
         return self.cleanup()
@@ -295,7 +346,11 @@ def execute(directory: Path, args):
                    workspaceReady=False, hostResumeVerified=False, verified={'read': 'not_tested', 'write': 'not_tested'},
                    effective={}, nextAction='needs_human', sent=False)
     try:
-        root = args.workspace.expanduser().resolve(strict=True)
+        try:
+            root = args.workspace.expanduser().resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError):
+            return dict(failure, blockers=['workspace_missing'], reason='workspace_missing',
+                        hint=t('workspace.workspace_missing', directory=directory))
         if not root.is_dir() or not re.fullmatch(r'[a-zA-Z0-9_.:-]{1,80}', args.host):
             return dict(failure, blockers=['invalid_workspace_or_host'])
         workspace = Workspace(directory, root, args)
@@ -306,8 +361,13 @@ def execute(directory: Path, args):
                 return workspace.stop('no_matching_checkpoint')
             if workspace.status()['nextAction'] in ('needs_human', 'delegate'):
                 return workspace.status()
-        with state_lock(workspace.path.parent):
+        with state_lock(workspace.shared):
+            locked = workspace.shared
             workspace = Workspace(directory, root, args)
+            if workspace.shared != locked:
+                if workspace.live['blockers'] and not workspace.live.get('registeredRoot'):
+                    return workspace.status()
+                return workspace.stop('registration_changed')
             return workspace.apply()
     except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error, CdpError) as exc:
         reason = exc.reason if isinstance(exc, (DelegationError, CdpError)) else 'state_or_service_unavailable'

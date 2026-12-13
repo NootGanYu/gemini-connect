@@ -31,6 +31,9 @@ class Store(NoteRouting):
                 CREATE TABLE IF NOT EXISTS current_links(instance TEXT,cid TEXT,PRIMARY KEY(instance,cid));
                 CREATE TABLE IF NOT EXISTS policies(cid TEXT,project TEXT,revision INTEGER,data TEXT,
                     PRIMARY KEY(cid,project));
+                CREATE TABLE IF NOT EXISTS skill_settings(
+                    cid TEXT, project TEXT, root TEXT, revision TEXT, data TEXT NOT NULL,
+                    PRIMARY KEY(cid,project));
                 CREATE TABLE IF NOT EXISTS approvals(
                     id TEXT PRIMARY KEY, instance TEXT, cid TEXT, project TEXT, action TEXT,
                     targets TEXT, impact TEXT, diff TEXT, args TEXT, snapshot TEXT, revision INTEGER,
@@ -106,6 +109,9 @@ class Store(NoteRouting):
                     self.reset_plugin_grants(db, links)
                 for project, spec in old["projects"].items():
                     if spec != config["projects"].get(project):
+                        if spec.get("root") != config["projects"].get(project, {}).get("root"):
+                            self.invalidate_skill_approvals(db, project)
+                            db.execute("DELETE FROM skill_settings WHERE project=?", (project,))
                         for cid in links:
                             policy = {key: "deny" for key in KEYS}
                             policy.update(connectionId=cid, tasks={}, plugins={})
@@ -297,6 +303,18 @@ class Store(NoteRouting):
             )
             self.stale_approvals(db, cid, project)
         return {"projectId": project, "policy": policy, "revision": revision + 1}
+
+    def invalidate_skill_approvals(self, db, project, cid=None, *, include_scope=True):
+        """A queued approval or a cached result must not outlive the Skill grant."""
+        where = """project=? AND (? IS NULL OR cid=?) AND
+                   (action IN ('list_skills','read_skill','read_skill_resource')
+                    OR (? AND action='file_access_scope'))"""
+        params = (project, cid, cid, include_scope)
+        db.execute(f"UPDATE approvals SET result=NULL WHERE result IS NOT NULL AND {where}", params)
+        for row in db.execute(
+            f"SELECT * FROM approvals WHERE status IN ('pending','approved','running') AND {where}", params
+        ).fetchall():
+            self.finish(db, row, "stale", self._text("skills.changed"))
 
     def stale_approvals(self, db, cid, project, keep=None):
         for row in db.execute(

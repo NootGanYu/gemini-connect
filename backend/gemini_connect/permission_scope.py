@@ -11,6 +11,7 @@ from pathlib import Path
 from .i18n import t
 from .project_edit import Edit, PatchFile, batch_paths, batch_write_data, make_edit, plan_patches, read_text, unified
 from .project_registry import bound_project, git
+from .skill_library import SKILL_TOOLS
 
 BATCH_EDIT_TOOLS = {"patch_project_files", "write_project_files"}
 PROJECT_TOOLS = {
@@ -22,7 +23,7 @@ PROJECT_TOOLS = {
     "inspect_audio",
     "delete_file",
     "run_task",
-} | BATCH_EDIT_TOOLS
+} | BATCH_EDIT_TOOLS | SKILL_TOOLS
 FILES = {
     "list_directory": "read",
     "read_file": "read",
@@ -177,6 +178,7 @@ class Scope:
     impact_args: dict = field(default_factory=dict, compare=False)
     # Audit correlation only; never part of policy resolution or approval equivalence.
     probe_context: list[str] | None = field(default=None, compare=False, repr=False)
+    worktree_claim: list[str] | None = field(default=None, repr=False)
 
     def localized_impact(self, *, lang=None, directory=None):
         if self.impact_key is None:
@@ -263,6 +265,8 @@ def preview(action, args, scope, *, lang=None, allow_hints=False):
         return list(scope.window_identity), None
     paths = [Path(p) for p in scope.targets]
     signature = [[str(p), file_stamp(p)] for p in paths]
+    if action in SKILL_TOOLS:
+        return signature, None
     if action in BATCH_EDIT_TOOLS:
         return signature, batch_edit_diff(action, args, paths, signature, lang=lang, allow_hints=allow_hints)
     for p, entry in zip(paths, signature):
@@ -386,21 +390,65 @@ class Resolver:
     def __init__(self, projects, store, plugin_tools):
         self.projects, self.store, self.plugin_tools = projects, store, plugin_tools
 
-    def project_roots(self, checkouts):
+    def resolve_call(self, cid, action, args, bus):
+        """Normalize before authorization so preview, execution and audit agree on the same paths."""
+        claim = None
+        implicit = False
+        if bus and (action in FILES or action in ("git_read", "git_exec", "move_file")
+                    or "worktree" in args):
+            binding = bus.active_checkout(cid)
+            if binding:
+                checkout, claim = binding
+
+                def anchored(value):
+                    return str(self.projects.path(checkout, value))
+
+                if "worktree" in args:
+                    implicit = args["worktree"] is None
+                    if not implicit and self.projects.guard(args["worktree"]) != checkout:
+                        raise PermissionError("Use the delegated worktree returned by get_pending_task.")
+                    args["worktree"] = str(checkout)
+                elif action in ("git_read", "git_exec"):
+                    implicit = not Path(args["repo_path"]).is_absolute()
+                    if Path(anchored(args["repo_path"])) != checkout:
+                        raise PermissionError("Use the delegated worktree as repo_path.")
+                    args["repo_path"] = str(checkout)
+                elif action == "create_download_urls":
+                    args["paths"] = [anchored(path) for path in args["paths"]]
+                elif action == "move_file":
+                    for key in ("source", "destination"):
+                        implicit |= not Path(args[key]).is_absolute()
+                        args[key] = anchored(args[key])
+                else:
+                    implicit = not Path(args["path"]).is_absolute()
+                    args["path"] = anchored(args["path"])
+        scope = self.resolve(cid, action, args)
+        # Other tabs can share this connection. Never silently redirect a write
+        # or a command from the registered root into a linked checkout.
+        if (implicit and scope.permissions != ("read",)
+                and checkout != self.projects.guard(self.projects.config["projects"][scope.project]["root"])):
+            raise PermissionError("Specify the delegated worktree or an absolute path inside it for this operation.")
+        scope.worktree_claim = claim
+        return scope
+
+    def project_roots(self, records):
         result = {}
         for project, spec in self.projects.config["projects"].items():
             root = self.projects.guard(spec["root"])
-            roots = {root}
+            trees, stale = {}, set()
             if root.is_dir() and (root / ".git").exists():
-                roots.update(checkouts(root))
-            result[project] = roots
+                trees, stale = records(root)
+            result[project] = ({root, *trees}, stale)
         return result
 
     def owner(self, path, project_roots=None):
         if project_roots is None:
-            project_roots = self.project_roots(self.projects.checkouts)
+            project_roots = self.project_roots(self.projects.worktree_records)
         matches = set()
-        for project, roots in project_roots.items():
+        for project, (roots, stale) in project_roots.items():
+            # A stale worktree can itself be nested under an authorized root.
+            if any(path.is_relative_to(p) for p in stale):
+                raise PermissionError(t("workspace.worktree_stale", directory=self.store.directory))
             for checkout in roots:
                 if path.is_relative_to(checkout):
                     self.projects.path(checkout, str(path))
@@ -420,7 +468,7 @@ class Resolver:
             raise PermissionError(t("approval.scope.unknown_handle", directory=self.store.directory))
         return row
 
-    def _file_path_for(self, value, bound, checkouts):
+    def _file_path_for(self, value, bound, records):
         """Resolve a file path, honouring a project-bound connector.
 
         Relative paths resolve inside the bound project instead of the global
@@ -429,7 +477,7 @@ class Resolver:
         path = Path(value).expanduser()
         if bound and path.is_absolute():
             resolved = self.projects.guard(str(path))
-            if self.owner(resolved, self.project_roots(checkouts)) != bound:
+            if self.owner(resolved, self.project_roots(records)) != bound:
                 raise PermissionError(t("approval.scope.project_bound", directory=self.store.directory))
             return resolved
         return self.projects.file_path(value)
@@ -442,7 +490,11 @@ class Resolver:
                 raise PermissionError(t("approval.scope.project_bound", directory=self.store.directory))
             return scope
         # This cache belongs to one resolution. The execution recheck calls resolve again.
-        checkouts = cache(self.projects.checkouts)
+        records = cache(self.projects.worktree_records)
+
+        def checkouts(root):
+            return records(root)[0]
+
         project_roots = None
         project = None
         rights = ("read",)
@@ -460,7 +512,15 @@ class Resolver:
             project, spec, checkout = self.projects.select(
                 a.get("project"), a.get("worktree"), checkouts=checkouts
             )
-            if action in BATCH_EDIT_TOOLS:
+            if action in SKILL_TOOLS:
+                # Skill paths are resolved by the scoped library only, never as workspace paths.
+                paths = [checkout]
+                if action != "list_skills":
+                    detail = " ".join(a["name"][:64].split())
+                    if action == "read_skill_resource":
+                        detail += "/" + " ".join(a["path"][:1024].split())
+                    impact_args = {"skill": detail}
+            elif action in BATCH_EDIT_TOOLS:
                 paths = batch_paths(self.projects, checkout, (item["path"] for item in a["files"]))
             elif action == "read_project_files":
                 paths = [self.projects.path(checkout, item["path"]) for item in a["files"]]
@@ -488,7 +548,7 @@ class Resolver:
                 if action == "create_download_urls"
                 else ([a["source"], a["destination"]] if action == "move_file" else [a["path"]])
             )
-            paths = [self._file_path_for(v, bound, checkouts) for v in values]
+            paths = [self._file_path_for(v, bound, records) for v in values]
             if bound:
                 project = bound
             rights = ("write", "delete") if action == "move_file" else (FILES[action],)
@@ -497,8 +557,8 @@ class Resolver:
             elif action == "write_file":
                 impact_args = {"count": len(a["content"]), "encoding": a["encoding"], "overwrite": a["overwrite"]}
         elif action in ("git_read", "git_exec"):
-            checkout = self._file_path_for(a["repo_path"], bound, checkouts)
-            project_roots = self.project_roots(checkouts)
+            checkout = self._file_path_for(a["repo_path"], bound, records)
+            project_roots = self.project_roots(records)
             project = self.owner(checkout, project_roots)
             self.projects.select(project, str(checkout), checkouts=checkouts)
             rights, paths = scoped_git(a, checkout, self.projects, directory=self.store.directory)
@@ -528,7 +588,7 @@ class Resolver:
         if bound and project != bound:
             raise PermissionError(t("approval.scope.project_bound", directory=self.store.directory))
         if project_roots is None:
-            project_roots = self.project_roots(checkouts)
+            project_roots = self.project_roots(records)
         if action in _LEGACY_IMPACT_DETAILS:
             detail = _LEGACY_IMPACT_DETAILS[action].format(**impact_args)
         display_action = f"delete_file.{detail}" if action == "delete_file" else action
@@ -540,7 +600,7 @@ class Resolver:
     def target_scope(self, project, rights, paths, action, detail="", *, project_roots=None,
                      impact_key=None, impact_args=None):
         if project_roots is None:
-            project_roots = self.project_roots(self.projects.checkouts)
+            project_roots = self.project_roots(self.projects.worktree_records)
         owners = {self.owner(p, project_roots) for p in paths}
         if len(owners) != 1 or (project and project not in owners):
             raise PermissionError(t("approval.scope.same_project", directory=self.store.directory))

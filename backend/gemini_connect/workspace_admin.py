@@ -11,6 +11,7 @@ import socket
 
 from .i18n import t
 from .path_reveal import RevealError, resolve_target
+from .project_registry import find_git
 
 LIMIT = 8192
 NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
@@ -18,9 +19,10 @@ log = logging.getLogger(__name__)
 
 
 class WorkspaceError(ValueError):
-    def __init__(self, code, message):
+    def __init__(self, code, message, reason=None):
         super().__init__(message)
         self.code = code
+        self.reason = reason
 
 
 def workspace_root(value, guard, protected, *, directory=None):
@@ -45,6 +47,8 @@ def revoke_workspace_access(store, db, project_id):
         for row in rows:
             store.finish(db, row, "stale", reason)
     db.execute("DELETE FROM policies WHERE project=?", (project_id,))
+    store.invalidate_skill_approvals(db, project_id)
+    db.execute("DELETE FROM skill_settings WHERE project=?", (project_id,))
 
 
 def native_add(catalog, request, *, directory=None):
@@ -182,6 +186,8 @@ class WorkspaceAdmin:
                 result = {"data": data}
             except (WorkspaceError, RevealError) as exc:
                 result = {"error": {"code": exc.code, "message": str(exc)}}
+                if getattr(exc, "reason", None):
+                    result["error"]["reason"] = exc.reason
             except (ValueError, TimeoutError, ConnectionError):
                 return
             except Exception:
@@ -245,23 +251,62 @@ class WorkspaceAdmin:
         existing = next((k for k, v in entries.items() if Path(v["root"]) == root), None)
         if existing and not strict:
             return root, existing, {root}
+
+        def conflict(reason):
+            raise WorkspaceError("project_conflict", t("workspace." + reason, directory=self.directory), reason)
+
+        if not find_git() and any((p / ".git").is_file() for p in (root, *root.parents)):
+            conflict("git_unavailable")
+
+        # The owner-facing Add operation must still reject overlapping roots. Only
+        # init.inspect/authorize may reuse a linked checkout's existing identity.
+        known = {}
+        stale = set()
+        for key, entry in entries.items():
+            directory = Path(entry["root"]).resolve()
+            trees = {}
+            if (directory / ".git").exists():
+                trees, invalid = self.projects.worktree_records(directory)
+                stale.update(invalid)
+            known[key] = {directory, *trees}
+        if any(root.is_relative_to(p) for p in stale):
+            conflict("worktree_stale")
+        owners = [key for key, paths in known.items() if root in paths]
+        if strict and owners:
+            if len(owners) != 1:
+                conflict("ambiguous_worktree")
+            existing = owners[0]
+            if name and name != existing:
+                conflict("project_mismatch")
+        elif strict and any(root.is_relative_to(p) for paths in known.values() for p in paths):
+            conflict("workspace_subdirectory")
         name = name or existing or re.sub(r"[^a-zA-Z0-9_-]+", "-", root.name).strip("-")[:64]
         name = name or "project-" + hashlib.sha256(str(root).encode()).hexdigest()[:8]
+        if strict and not existing and name in entries:
+            conflict("project_mismatch")
         if (not NAME.fullmatch(name) or (existing and name != existing)
                 or (not existing and (len(entries) >= 64 or name in entries))):
             raise WorkspaceError("project_conflict", t("workspace.id_conflict", directory=self.directory))
 
-        def checkouts(directory):
-            trees = self.projects.checkouts(directory) if (directory / ".git").exists() else ()
-            return {directory, *trees}
-
-        roots = checkouts(root)
-        for key, entry in entries.items():
-            if key == existing:
-                continue
-            old_roots = checkouts(Path(entry["root"]).resolve())
-            if any(a.is_relative_to(b) or b.is_relative_to(a) for a in roots for b in old_roots):
-                raise WorkspaceError("project_conflict", t("workspace.overlap", directory=self.directory))
+        if existing:
+            roots = known[existing]
+            candidates = roots
+        else:
+            roots = {root}
+            invalid = set()
+            if (root / ".git").exists():
+                trees, invalid = self.projects.worktree_records(root)
+                if root in invalid:
+                    conflict("worktree_stale")
+                roots.update(trees)
+            # Reserve both repositories' stale paths for conflict detection only.
+            # Never include them in the roots passed to the authorization dialog.
+            candidates = roots | invalid
+        reserved = {p for key, paths in known.items() if key != existing for p in paths}
+        if not existing:
+            reserved.update(stale)
+        if any(a.is_relative_to(b) or b.is_relative_to(a) for a in candidates for b in reserved):
+            conflict("overlap")
         return root, name, roots
 
     def add(self, path, name="", make_default=False):

@@ -20,6 +20,7 @@ from .i18n import t
 from .connector_store import project_for_connection_id
 from .owner_auth import LOCAL_CONNECTION_ID, LOCAL_MCP_PATH
 from .permission_scope import Resolver, Scope, bound_project, file_stamp, preview
+from .skill_library import SkillLibrary
 
 active_call = contextvars.ContextVar("bridge_authorized_call")
 logger = logging.getLogger(__name__)
@@ -276,8 +277,9 @@ class Permissions:
             row = self.store.decide(a["id"], "cancel", cid)
             result = {"id": row["id"], "status": row["status"]}
             return self.attach_notes(result, self.store.claim_pending_notes(cid, name))
+        bus = getattr(self.mcp, "delegation_bus", None)
         try:
-            scope = self.resolver.resolve(cid, name, a)
+            scope = self.resolver.resolve_call(cid, name, a, bus)
         except (OSError, ValueError) as exc:
             with self.store.tx() as db:
                 self.store.event(
@@ -294,7 +296,6 @@ class Permissions:
         with self.store.tx() as db:
             revision, policy = self.store.policy(db, cid, scope.project)
             mode = "allow" if self._is_delegated_local_cli(cid) else scope.mode(policy)
-            bus = getattr(self.mcp, "delegation_bus", None)
             if mode == "deny":
                 summary = self._activity_summary(name, a, scope, lang=lang)
                 self.store.event(db, None, cid, scope.project, name, "denied", summary)
@@ -319,6 +320,8 @@ class Permissions:
                 snap_payload = {"signature": signature, "permissions": scope.permissions}
                 if scope.probe_context:
                     snap_payload["probe"] = scope.probe_context
+                if scope.worktree_claim:
+                    snap_payload["worktreeClaim"] = scope.worktree_claim
                 aid = self.store.enqueue(
                     db,
                     self.instance,
@@ -485,7 +488,7 @@ class Permissions:
 
     async def _execute_bound(self, cid, name, args, scope, revision, signature, approval_id):
         tool = self.mcp._tool_manager.get_tool(name)
-        current = self.resolver.resolve(cid, name, args)
+        current = self.resolver.resolve_call(cid, name, args, getattr(self.mcp, "delegation_bus", None))
         if current != scope:
             raise PermissionError(self._text("permission.operation_target_changed"))
         with self.store.tx() as db:
@@ -547,6 +550,20 @@ class Permissions:
             before_publish.reset(publish_token)
             active_call.reset(context)
         if name == "file_access_scope":
+            if scope.worktree_claim:
+                raw["file_tools_relative_to"] = raw["checkout"]
+                raw["path_rule"] = (
+                    "This connection has a delegated task. Use the returned checkout as worktree or repo_path. "
+                    "Use absolute file paths inside it. Writes and commands require an explicit target "
+                    "for a linked checkout and remain subject to project permissions."
+                )
+            root = self.projects.config["projects"][scope.project]["root"]
+            library = SkillLibrary(self.store, cid, scope.project, root)
+            if library.settings["autoMatch"]:
+                summaries = await asyncio.to_thread(library.list_enabled, automatic=True)
+                raw["skills"] = summaries["skills"]
+                if raw["skills"]:
+                    raw["tools"] += " Call read_skill by name to load a matching local Skill before using it."
             if self._is_delegated_local_cli(cid):
                 raw["registered_projects"] = list(self.projects.config["projects"])
             elif bound := bound_project.get():
@@ -647,7 +664,7 @@ class Permissions:
         try:
             self.identity(cid)
             args = json.loads(row["args"])
-            scope = self.resolver.resolve(cid, name, args)
+            scope = self.resolver.resolve_call(cid, name, args, getattr(self.mcp, "delegation_bus", None))
             lang = self.store.language()
             signature, _ = await asyncio.to_thread(preview, name, args, scope, lang=lang)
             with self.store.tx() as db:
@@ -679,6 +696,7 @@ class Permissions:
                     or scope.targets != json.loads(row["targets"])
                     or signature != expected_signature
                     or scope.impact != row["impact"]
+                    or scope.worktree_claim != (snapshot.get("worktreeClaim") if isinstance(snapshot, dict) else None)
                 ):
                     self.store.finish(db, row, "stale", t("permission.approval_stale", lang=lang))
                     return
@@ -698,6 +716,9 @@ class Permissions:
         summary = self._activity_summary(name, args, scope, lang=lang)
         state_label = t(f"activity.status.{state}", lang=lang)
         with self.store.tx() as db:
+            # The owner can revoke a Skill while an approved read is running.
+            if not db.execute("SELECT 1 FROM approvals WHERE id=? AND status='running'", (aid,)).fetchone():
+                return
             status = state if state in ("failed", "interrupted") else "succeeded"
             self.store.finish(
                 db, row, status, f"{summary} · {state_label}", result.model_dump_json(), log

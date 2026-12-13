@@ -42,7 +42,10 @@ def access(directory: Path, root: Path, project: str | None, required: str, *, a
                        projectId=project, required=required)
         return native_workspace_request(json.loads(row[0]), message, directory=directory)
     except WorkspaceError as exc:
-        return _result(root, project, 'service_upgrade_required' if exc.code == 'invalid_request' else exc.code)
+        result = _result(root, project, 'service_upgrade_required' if exc.code == 'invalid_request' else exc.code)
+        if exc.reason:
+            result.update(reason=exc.reason, hint=str(exc))
+        return result
     except sqlite3.Error:
         return _result(root, project, "catalog_unavailable")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -100,6 +103,8 @@ def inspect_workspace(admin, request):
     if not permissions:
         return _Plan(dict(result, blockers=["service_unavailable"]))
     config = admin.projects.config
+    result["registeredRoot"] = config["projects"].get(project, {}).get("root", str(root))
+    result["worktree"] = str(root)
     if read_json(admin.registry, None) != config:
         return _Plan(dict(result, blockers=["project_conflict"]))
     auth = permissions.auth
@@ -184,17 +189,19 @@ def confirm(plan):
     labels = {"register_project": "登记工作区", "first_default": "设为首个默认项目",
               "create_binding": "创建专属令牌", "replace_inherited_policy": "丢弃未经确认的继承权限",
               "save_policy": "保存专属策略"}
-    paths = [result["root"], *(p for p, *_ in plan.roots if p != result["root"])]
+    registered = result.get("registeredRoot", result["root"])
+    paths = [registered, *(p for p, *_ in plan.roots if p != registered)]
     if not all(p.isprintable() for p in [*paths, plan.host]):
         return "needs_human"
     target = _modes(result["project"], plan.policy)
-    lines = [f"根目录：{paths[0]}", *(f"关联工作树：{p}" for p in paths[1:]),
+    lines = [f"登记根目录为 {paths[0]}",
+             *(f"本次工作树为 {p}" if p == result["root"] else f"关联工作树为 {p}" for p in paths[1:]),
              f"远程入口：{plan.host}；专属身份：{result['cid']}",
              "、".join(labels[key] for key in changes) + "。在线生效，不重启、不切换已有默认项目。",
              "权限（当前 → 授权后；ask 需逐次审批）："]
     lines.extend(f"{key}: {result['effective'][key]} → {target[key]}" for key in _MODES)
     lines.append("其他已有显式权限不变；新策略不开放任务或插件。读取授权覆盖项目文件，不限探针。")
-    lines.append("允许向 Gemini Web 登记或复用专属连接器，在项目内创建、验收并清理随机探针。仅外发项目标识、任务元数据、相对路径、测试指令及随机内容，不含业务内容。")
+    lines.append("允许向 Gemini Web 登记或复用专属连接器，在项目内创建、验收并清理随机探针。验证中会发送项目标识、任务元数据、工作树路径、探针文件名、测试指令及随机内容，不含业务内容。")
     message = "\n".join(lines)
     if len(message) > 1200:
         return "needs_human"

@@ -842,7 +842,46 @@ export class MockWorkbenchBackend {
     if (this.state.dashboard && !Array.isArray(this.state.dashboard.ownerNotes)) {
       this.state.dashboard.ownerNotes = [];
     }
+    if (this.state.dashboard?.enforcement === "active") this.state.dashboard.capabilities.localSkills = true;
     return clone(this.state.dashboard);
+  }
+
+  async getSkills(projectId, connectionId) {
+    const scopes = this.state.skillCatalogs ??= new Map();
+    const key = JSON.stringify([projectId, connectionId]);
+    if (!scopes.has(key)) {
+      const user = "~/.agents/skills";
+      const project = this.state.dashboard.projects.find(p => p.id === projectId);
+      const source = project.path + "/.agents/skills";
+      scopes.set(key, {
+        revision: 0, autoMatch: false, stale: [], skipped: 0,
+        sources: [{ kind: "user", path: user, available: true }, { kind: "project", path: source, available: true }],
+        items: [
+          { id: "1", name: "review", description: "Review code and tests", enabled: true,
+            source: user, target: user + "/review" },
+          { id: "2", name: "docs", description: "Update documentation", manualOnly: true,
+            source, linked: true, target: "~/shared/docs", enabled: false },
+        ],
+      });
+    }
+    return clone(scopes.get(key));
+  }
+
+  async updateSkills(projectId, connectionId, revision, change) {
+    const data = await this.getSkills(projectId, connectionId);
+    if (data.revision !== revision) throw makeErr("changed", "Rescan Skills");
+    if (change.action === "autoMatch") data.autoMatch = change.value;
+    else if (change.action === "add") data.sources.push({ kind: "custom", path: change.path, available: true });
+    else if (change.action === "remove") data.sources = data.sources.filter(s => s.path !== change.path);
+    else data.items.find(i => i.id === change.id).enabled = change.action === "enable";
+    data.revision++;
+    this.state.skillCatalogs.set(JSON.stringify([projectId, connectionId]), data);
+    return clone(data);
+  }
+
+  async enabledSkills(projectId, connectionId) {
+    const data = await this.getSkills(projectId, connectionId);
+    return { skills: data.items.filter(s => s.enabled).map(({ name, description }) => ({ name, description })) };
   }
 
   async getConnectorUrl(projectId) {

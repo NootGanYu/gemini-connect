@@ -1,5 +1,5 @@
 // 纯 DOM 安全渲染函数（全部使用 textContent / createElement，杜绝 diff 与日志注入风险）
-// 3 视图主控制台（接入 / 工作区与权限 / 审批与活动）+ 图形化代理配置向导 + 共享辅助函数
+// 共享控制台视图、图形化代理配置向导与辅助函数
 
 import { getLang, t } from "./i18n.js";
 

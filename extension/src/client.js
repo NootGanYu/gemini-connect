@@ -82,6 +82,14 @@ export async function getConnectorUrl(projectId) {
   return realApi.getConnectorUrl(projectId);
 }
 
+export async function getSkills(projectId, connectionId) {
+  return (IS_LIVE ? realApi : await ensureMock()).getSkills(projectId, connectionId);
+}
+
+export async function updateSkills(projectId, connectionId, revision, change) {
+  return (IS_LIVE ? realApi : await ensureMock()).updateSkills(projectId, connectionId, revision, change);
+}
+
 export async function revealPath(path, projectId = null) {
   if (!IS_EXTENSION) throw Object.assign(new Error("预览模式没有本机文件管理器。"), { code: "unavailable" });
   return realApi.revealPath(path, projectId);
