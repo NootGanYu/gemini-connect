@@ -1,22 +1,45 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 1240">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
   <title>Gemini Connect</title>
   <defs>
-    <radialGradient id="sky" cx=".1" cy=".04" r="1.05">
-      <stop stop-color="#ff9837"/>
-      <stop offset=".39" stop-color="#f64c20"/>
-      <stop offset=".72" stop-color="#e32820"/>
-      <stop offset="1" stop-color="#ce1714"/>
+    <clipPath id="spark">
+      <path d="M492 190Q512 127 532 190C578 351 676 449 837 495Q900 515 837 535C676 581 578 679 532 840Q512 903 492 840C446 679 348 581 187 535Q124 515 187 495C348 449 446 351 492 190Z"/>
+    </clipPath>
+    <radialGradient id="red" cx=".305" cy=".074" r=".485">
+      <stop stop-color="#ff403e"/>
+      <stop offset=".4" stop-color="#ff4545"/>
+      <stop offset=".699" stop-color="#ff444d" stop-opacity=".88"/>
+      <stop offset="1" stop-color="#ff4778" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="fold" x1="0" y1="1" x2="1" y2="0">
-      <stop stop-color="#ffbb7e"/>
-      <stop offset="1" stop-color="#ffce96"/>
+    <radialGradient id="green" cx=".332" cy=".925" r=".493">
+      <stop stop-color="#06dc57"/>
+      <stop offset=".49" stop-color="#05d955"/>
+      <stop offset=".71" stop-color="#05c982" stop-opacity=".79"/>
+      <stop offset="1" stop-color="#04c9a4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="gold" cx=".125" cy=".506" r=".337">
+      <stop stop-color="#ffcb05"/>
+      <stop offset=".35" stop-color="#ffdb09"/>
+      <stop offset=".69" stop-color="#ffbc27" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#ffcc29" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="orbit" x1=".01" y1="1" x2=".97" y2="0">
+      <stop stop-color="#04b4ee"/>
+      <stop offset=".35" stop-color="#0075ff"/>
+      <stop offset=".68" stop-color="#4858f4"/>
+      <stop offset="1" stop-color="#4434d7"/>
     </linearGradient>
+    <path id="front" d="M826 325C1060 444 710 695 355 725Q238 741 191 711"/>
   </defs>
-  <rect x="48" y="48" width="1144" height="1144" rx="290" fill="url(#sky)"/>
-  <g fill="#fff7e8" transform="translate(0 -8)">
-    <path d="M534 543C367 560 130 664 130 813C130 965 320 1037 493 1037C673 1037 882 968 963 849C850 919 687 954 550 954C381 954 252 880 252 780C252 678 406 593 534 543Z"/>
-    <path d="M538 539L354 458Q313 439 356 425L1079 240Q1109 233 1093 262L866 704Q857 724 836 710L633 580Z"/>
-    <path d="M538 539L1085 248L633 580L712 627L517 744Q504 751 507 733Z" fill="url(#fold)"/>
-    <path d="M512 746L633 580L712 627L517 744Z" fill="#fca765"/>
+  <rect x="36" y="36" width="952" height="952" rx="221" fill="#fff"/>
+  <path d="M191 711C48 633 604 259 826 325" fill="none" stroke="url(#orbit)" stroke-width="26"/>
+  <g clip-path="url(#spark)">
+    <rect width="1024" height="1024" fill="#207afa"/>
+    <rect width="1024" height="1024" fill="url(#red)"/>
+    <rect width="1024" height="1024" fill="url(#green)"/>
+    <rect width="1024" height="1024" fill="url(#gold)"/>
+    <use href="#front" stroke="#fff" stroke-width="62" transform="translate(0 -17)" fill="none"/>
   </g>
+  <use href="#front" stroke="url(#orbit)" stroke-width="39" fill="none"/>
+  <circle cx="826" cy="325" r="47" fill="#0674fa"/>
+  <circle cx="191" cy="711" r="47" fill="#00bea9"/>
 </svg>
