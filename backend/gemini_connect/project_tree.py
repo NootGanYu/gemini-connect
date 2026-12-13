@@ -55,7 +55,7 @@ def regular_at(checkout, path):
         os.close(parent)
 
 
-def filesystem_files(projects, checkout, folder, include_ignored):
+def filesystem_files(projects, checkout, folder, include_ignored, excluded=()):
     # Walk from the checkout so a scoped search inherits parent .gitignore files.
     # Keep only the branch leading to the requested folder before reaching it.
     start = folder if include_ignored else checkout
@@ -91,7 +91,8 @@ def filesystem_files(projects, checkout, folder, include_ignored):
         kept = []
         for name in sorted(dirs):
             path = base / name
-            if name.casefold() == ".git" or not (path.is_relative_to(folder) or folder.is_relative_to(path)):
+            if (name.casefold() == ".git" or path in excluded
+                    or not (path.is_relative_to(folder) or folder.is_relative_to(path))):
                 continue
             try:
                 info = path.lstat()
@@ -112,6 +113,11 @@ def filesystem_files(projects, checkout, folder, include_ignored):
 def files_under(projects, checkout, folder, ignored=False):
     if not folder.is_dir():
         raise ValueError("Search scope must be a directory.")
+    # The top-level permission check covers the requested folder, not every
+    # descendant that an include-ignored walk or a Git index can enumerate.
+    excluded = projects.worktree_records(checkout)[1] if (checkout / ".git").exists() else set()
+    if any(folder.is_relative_to(root) for root in excluded):
+        raise PermissionError("Search scope is inside a stale worktree.")
     if not ignored:
         rel = folder.relative_to(checkout).as_posix()
         try:
@@ -124,9 +130,11 @@ def files_under(projects, checkout, folder, ignored=False):
                 raise
         else:
             for name in sorted(set(os.fsdecode(v) for v in entries.split(b"\0") if v)):
-                yield checkout / name
+                path = checkout / name
+                if not any(path.is_relative_to(root) for root in excluded):
+                    yield path
             return
-    yield from filesystem_files(projects, checkout, folder, ignored)
+    yield from filesystem_files(projects, checkout, folder, ignored, excluded)
 
 
 REGEX_SEARCH_TIMEOUT = 5.0

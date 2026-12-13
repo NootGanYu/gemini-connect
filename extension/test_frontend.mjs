@@ -2710,6 +2710,11 @@ function makeDoc(...cards) {
     removeEventListener() {},
   };
 
+  const editor = new MockElement("textarea");
+  editor.value = "保留原有草稿";
+  composer.append(editor);
+  let skillNames = ["audit", "debug"];
+  const skillQueries = [];
   let sidebarOpenCount = 0;
   let savedFileCardsPref = true;
   const modeCalls = [];
@@ -2718,11 +2723,15 @@ function makeDoc(...cards) {
     transport: {
       mode: "extension",
       browserKind: "firefox",
+      enabledSkills: async (...args) => {
+        skillQueries.push(args);
+        return { skills: skillNames.map(name => ({ name, description: "Only for " + name })) };
+      },
       getDashboard: async () => ({
         service: { state: "ready" },
         enforcement: "active",
         registry: "ready",
-        capabilities: { command: true, workspaceAdd: true, pathReveal: true, fileCards: true, sessionTickets: true, sessionModes: true },
+        capabilities: { localSkills: true, command: true, workspaceAdd: true, pathReveal: true, fileCards: true, sessionTickets: true, sessionModes: true },
         connections: [{ id: "conn_1", label: "Gemini Web" }],
         projects: [{ id: "demo", path: "/tmp/demo", isDefault: true, tasks: [] }],
         plugins: [],
@@ -2810,6 +2819,34 @@ function makeDoc(...cards) {
   bottomShadow.querySelector('[data-action="toggle-file-cards"]').click();
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(savedFileCardsPref, true, "再次点击应重新开启文件卡片");
+
+  // The island only inserts a visible draft, preserving the original prompt.
+  const tick = () => new Promise(r => setTimeout(r, 0));
+  bottomShadow.querySelector('[data-action="open-skills"]').click();
+  await tick();
+  assert.deepEqual(skillQueries, [["demo", "conn_1"]]);
+  for (const name of skillNames) topShadow.querySelector('[data-skill="' + name + '"]').click();
+  topShadow.querySelector('[data-action="insert-skills"]').click();
+  await tick();
+  assert.ok(editor.value.startsWith("保留原有草稿"));
+  assert.ok(editor.value.includes("read_skill") && editor.value.includes("audit") && editor.value.includes("debug"));
+  assert.ok(!editor.value.includes("Only for"));
+  const inserted = editor.value;
+  bottomShadow.querySelector('[data-action="open-skills"]').click();
+  await tick();
+  topShadow.querySelector('[data-skill="debug"]').click();
+  skillNames = ["audit"];
+  topShadow.querySelector('[data-action="insert-skills"]').click();
+  await tick();
+  assert.equal(editor.value, inserted, "Do not insert a revoked Skill");
+  bottomShadow.querySelector('[data-action="open-skills"]').click();
+  editor.value = "/audit review this";
+  bottomShadow.querySelector('[data-action="open-skills"]').click();
+  await tick();
+  assert.equal(topShadow.querySelector('[data-skill="audit"]').getAttribute("aria-pressed"), "true");
+  assert.equal(editor.value, "/audit review this");
+  bottomShadow.querySelector('[data-action="open-skills"]').click();
+  editor.value = inserted;
 
   // 3) 待处理快速审批抽屉支持快速允许/拒绝
   const aprActions = topShadow.querySelector(".gc-apr-actions");
@@ -3950,7 +3987,7 @@ function makeDoc(...cards) {
 }
 
 // ============================================================================
-// 19. Ticket 08 主控制台 3 视图、图形代理向导与扩展侧边栏同构回归（Seam 3）
+// 19. Ticket 08 主控制台 4 视图、图形代理向导与扩展侧边栏同构回归（Seam 3）
 // ============================================================================
 {
   setUiLangPref("zh-CN", { persistLocal: false, silent: true });
@@ -3958,10 +3995,12 @@ function makeDoc(...cards) {
   const extDir = path.dirname(fileURLToPath(import.meta.url));
   const indexHtml = fs.readFileSync(path.join(extDir, "src/index.html"), "utf8");
 
-  // 19A. 3 视图结构与零旧 4 Tab / 折叠栏死代码校验
-  assert.deepEqual(TABS, ["connect", "workspaces", "activity"], "主控制台必须仅包含 3 个视图");
+  // 19A. 4 视图结构与零旧 4 Tab / 折叠栏死代码校验
+  assert.deepEqual(TABS, ["connect", "workspaces", "skills", "activity"], "主控制台必须包含本地 Skills 视图");
   assert.ok(indexHtml.includes('id="tab-connect"'));
   assert.ok(indexHtml.includes('id="tab-workspaces"'));
+  assert.ok(indexHtml.includes('id="tab-skills"'));
+  assert.ok(indexHtml.includes('id="panel-skills"'));
   assert.ok(indexHtml.includes('id="tab-activity"'));
   assert.ok(indexHtml.includes('id="panel-connect"'));
   assert.ok(indexHtml.includes('id="panel-workspaces"'));
@@ -4009,6 +4048,8 @@ function makeDoc(...cards) {
     banner.hidden = true;
     addNode("button", "tab-connect", { role: "tab", "aria-selected": "true" });
     addNode("button", "tab-workspaces", { role: "tab", "aria-selected": "false" });
+    addNode("button", "tab-skills", { role: "tab", "aria-selected": "false" });
+    addNode("section", "panel-skills", { role: "tabpanel" }).hidden = true;
     const tabAct = addNode("button", "tab-activity", { role: "tab", "aria-selected": "false" });
     const badgeAct = addNode("span", "badge-activity");
     badgeAct.hidden = true;
@@ -4030,7 +4071,54 @@ function makeDoc(...cards) {
     return doc;
   }
 
-  // 19B. 桌面伴侣模式：3 视图切换、服务启停、本机 CLI 卡片、自启、远程卡片、OAuth 默认隐藏、密钥轮换保权限
+  // Skill discovery is lazy, edits are explicit and pinned to one connection.
+  {
+    const doc = makeConsoleDoc();
+    const mock = new MockWorkbenchBackend("pending", { latencyMs: 0 });
+    const calls = [];
+    mock.state.dashboard.capabilities.localSkills = true;
+    mock.getSkills = async (...args) => {
+      calls.push(args);
+      return {
+        revision: "r1", autoMatch: false, sources: [], stale: [], items: [
+          { id: "a", name: "audit", description: "Review code", linked: true, target: "/external/audit" },
+          { id: "b", name: "lint", description: "Check style", enabled: true },
+        ],
+      };
+    };
+    const changes = [];
+    mock.updateSkills = async (...args) => {
+      changes.push(args);
+      return { revision: "r2", autoMatch: true, sources: [], items: [], stale: [] };
+    };
+    const ctrl = createConsoleController({ doc, backend: mock, isLive: true, isDesktop: false, enableTimers: false });
+    await ctrl.refreshAll(true);
+    assert.equal(calls.length, 0);
+    doc.getElementById("tab-skills").click();
+    await new Promise(r => setTimeout(r, 0));
+    const root = doc.getElementById("panel-skills");
+    assert.equal(root.hidden, false);
+    assert.deepEqual(calls, [[ctrl.state.selectedProjectId, ctrl.state.selectedConnectionId]]);
+    const search = root.querySelector('[data-field="skill-search"]');
+    search.value = "review";
+    search.dispatchEvent({ type: "input" });
+    assert.ok(root.textContent.includes("audit"));
+    assert.ok(!root.textContent.includes("Check style"));
+    root.querySelector('[data-action="enable-skill"]').click();
+    assert.equal(changes.length, 0);
+    assert.ok(root.textContent.includes("/external/audit"));
+    root.querySelector('[data-action="confirm-skill"]').click();
+    await new Promise(r => setTimeout(r, 0));
+    assert.deepEqual(changes, [[...calls[0], "r1", { action: "enable", id: "a", confirmTarget: "/external/audit" }]]);
+    const auto = root.querySelector('[data-field="skill-auto"]');
+    auto.checked = false;
+    auto.dispatchEvent({ type: "change" });
+    await new Promise(r => setTimeout(r, 0));
+    assert.deepEqual(changes[1], [...calls[0], "r2", { action: "autoMatch", value: false }]);
+    ctrl.destroy();
+  }
+
+  // 19B. 桌面伴侣模式：4 视图切换、服务启停、本机 CLI 卡片、自启、远程卡片、OAuth 默认隐藏、密钥轮换保权限
   {
     const doc = makeConsoleDoc();
     const mock = new MockWorkbenchBackend("pending", {
@@ -5266,4 +5354,4 @@ function makeDoc(...cards) {
   assert.equal(mock.state.desktopMeta.configuredLocalPort, null, "null 清空后 configuredLocalPort 应为 null");
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + pinned island across chat, list and reload + workspaceAdd/remove 0/1/many & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat + console_3_views_and_proxy_wizard + r1_frontend_fixes + r2_mock_port_validation)");
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + pinned island across chat, list and reload + workspaceAdd/remove 0/1/many & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat + console_4_views_and_proxy_wizard + r1_frontend_fixes + r2_mock_port_validation)");

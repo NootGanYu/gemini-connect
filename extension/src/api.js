@@ -209,6 +209,18 @@ export const cancelNote = (id) => request("notes.cancel", { id });
 export const setLanguage = (lang) =>
   request("prefs.setLanguage", { lang: String(lang ?? "auto") });
 
+export function getSkills(projectId, connectionId) {
+  return request("skills.get", { projectId, connectionId });
+}
+
+export function updateSkills(projectId, connectionId, revision, change) {
+  return request("skills.update", { projectId, connectionId, revision, change });
+}
+
+export function enabledSkills(projectId, connectionId) {
+  return request("skills.enabled", { projectId, connectionId });
+}
+
 // ============================================================
 // 独立桌面伴侣专属桥接调用（window.pywebview.api）
 // ============================================================

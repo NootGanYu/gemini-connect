@@ -79,21 +79,75 @@ class Projects:
         finally:
             self._snapshot.reset(token)
 
-    def checkouts(self, main):
-        result = {}
+    def worktree_records(self, main):
+        """Keep stale Git records out of the access set and out of new registrations."""
+        result, stale = {}, set()
+        main = self.guard(str(main))
         if not find_git():
-            return result
-        for record in git(main, "worktree", "list", "--porcelain", "-z").split(b"\x00\x00"):
+            return result, {main} if (main / ".git").is_file() else stale
+        try:
+            listing = git(main, "worktree", "list", "--porcelain", "-z")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # A broken registration remains reserved. It must not take down
+            # listing or permission resolution for every other project.
+            return {}, {main}
+        registered = None
+        for index, record in enumerate(listing.split(b"\x00\x00")):
             parts = record.split(b"\0")
-            if not parts[0].startswith(b"worktree ") or any(p.startswith(b"prunable") for p in parts):
+            if not parts[0].startswith(b"worktree ") or b"bare" in parts:
                 continue
             try:
-                path = self.guard(os.fsdecode(parts[0][9:]))
+                raw = Path(os.fsdecode(parts[0][9:]))
+                path = self.guard(str(raw))
             except PermissionError:
                 continue
+            marker = path / ".git"
+            if (any(p.startswith(b"prunable") for p in parts) or not path.is_dir() or raw.is_symlink()
+                    or marker.is_symlink() or not (marker.is_dir() or marker.is_file())):
+                stale.add(path)
+                continue
+            # Git may still list a moved checkout when a different repository
+            # occupies its old path. Validate before granting any tool access.
+            if path != main or marker.is_file() or index:
+                try:
+                    if registered is None:
+                        registered = self._git_identity(main)
+                    common, linked = registered if path == main else self._git_identity(path)
+                    # The first porcelain record is the primary checkout (or bare
+                    # repository). Every subsequent record needs its own backlink.
+                    if common != registered[0] or linked != (index > 0):
+                        raise ValueError("Mismatched Git worktree identity")
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    stale.add(path)
+                    continue
             ref = next((os.fsdecode(p[7:]).removeprefix("refs/heads/") for p in parts if p.startswith(b"branch ")), "(detached)")
             result[path] = ref
-        return result
+        if main not in result:
+            return {}, {main}
+        return result, stale
+
+    def checkouts(self, main):
+        return self.worktree_records(main)[0]
+
+    @staticmethod
+    def _git_identity(directory):
+        if (directory / ".git").is_symlink():
+            raise ValueError("Invalid worktree metadata")
+        top, common, admin = git(directory, "rev-parse", "--path-format=absolute",
+                                 "--show-toplevel", "--git-common-dir", "--absolute-git-dir").splitlines()
+        if Path(os.fsdecode(top)).resolve(strict=True) != directory:
+            raise ValueError("Expected a Git worktree root")
+        admin = Path(os.fsdecode(admin)).resolve(strict=True)
+        common = Path(os.fsdecode(common)).resolve(strict=True)
+        if common != admin:
+            link = admin / "gitdir"
+            if link.is_symlink() or not link.is_file():
+                raise ValueError("Invalid Git worktree backlink")
+            with link.open("rb") as stream:
+                backlink = stream.read(8193).rstrip(b"\r\n")
+            if len(backlink) > 8192 or (admin / os.fsdecode(backlink)).resolve(strict=True) != directory / ".git":
+                raise ValueError("Worktree metadata points elsewhere")
+        return common, common != admin
 
     def select(self, project=None, worktree=None, *, checkouts=None):
         name = project or bound_project.get() or self.config["default"]
@@ -109,6 +163,21 @@ class Projects:
         if not target.is_dir():
             raise FileNotFoundError(f"Checkout is not available: {target}")
         return name, spec, target
+
+    def checkout_identity(self, project, worktree):
+        """A task must not follow a moved link or a checkout recreated in place."""
+        _, spec, target = self.select(project, str(worktree))
+        main = self.guard(spec["root"])
+        if target != Path(worktree):
+            raise ValueError("Worktree path changed")
+        marker = None
+        if target != main:
+            gitfile = (target / ".git").stat()
+            if (target / ".git").is_file():
+                marker = [gitfile.st_dev, gitfile.st_ino, gitfile.st_mtime_ns]
+        root_info, info = main.stat(), target.stat()
+        return dict(registeredRoot=str(main), registeredDirectory=[root_info.st_dev, root_info.st_ino],
+                    worktree=str(target), directory=[info.st_dev, info.st_ino], marker=marker)
 
     def file_path(self, value):
         path = Path(value).expanduser()

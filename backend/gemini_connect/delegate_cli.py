@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -85,6 +86,7 @@ def _result_payload(task: dict, *, chat_url: str = "", duration_ms: int | None =
         "task_id": task.get("task_id"),
         "status": task.get("status"),
         "project": task.get("project"),
+        **({"worktree": task["worktree"]} if task.get("worktree") else {}),
         "summary": result.get("summary", ""),
         "changed_files": result.get("changed_files", []),
         "commands": result.get("commands", []),
@@ -158,7 +160,17 @@ def run_delegate(directory: Path, args) -> int:
     try:
         prompt = _load_prompt(args)
         projects = Projects(projects_path, None if os.name == "nt" else Path("/"), directory)
-        project, _spec, checkout = projects.select(args.project)
+        workspace = getattr(args, 'workspace', None)
+        try:
+            target = workspace.expanduser().resolve(strict=True) if workspace else None
+            project, _spec, checkout = projects.select(args.project, str(target) if target else None)
+            if target is not None:
+                projects.checkout_identity(project, target)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            if not workspace:
+                raise
+            raise DelegationError('worktree_unavailable',
+                                  '请用 git worktree list --porcelain 核对项目和工作树路径，再运行 readiness。') from None
         store = Store(directory / "control.sqlite3", note_instance="delegate-cli")
         bus = DelegationBus(store, directory, projects)
         from .connector_store import connector_name
@@ -179,6 +191,7 @@ def run_delegate(directory: Path, args) -> int:
             prompt,
             force=bool(args.force),
             expected_cid=expected_cid,
+            worktree=checkout if workspace else None,
             **_enqueue_options(args),
         )
     except HumanBlock as exc:
@@ -196,6 +209,7 @@ def run_delegate(directory: Path, args) -> int:
             "status": task["status"],
             "project": task["project"],
             "checkout": str(checkout),
+            **({"worktree": task["worktree"]} if task.get("worktree") else {}),
             "connector": queued_name,
             "next": (
                 "Open a Gemini web Task chat, mention @"

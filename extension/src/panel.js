@@ -1,6 +1,7 @@
-// Gemini Connect 3 视图主控制台主控逻辑（桌面伴侣与扩展侧边栏同构复用）
+// Gemini Connect 主控制台（桌面伴侣与扩展侧边栏同构复用）
 
 import * as defaultClient from "./client.js";
+import { createSkillsPanel } from "./skills_panel.js";
 import {
   applyDomI18n,
   getLang,
@@ -23,7 +24,7 @@ import {
   pendingProjectConnector,
 } from "./renderers.js";
 
-export const TABS = Object.freeze(["connect", "workspaces", "activity"]);
+export const TABS = Object.freeze(["connect", "workspaces", "skills", "activity"]);
 const THEME_CYCLE = ["auto", "light", "dark"];
 const LANG_CYCLE = ["auto", "en", "zh-CN"];
 
@@ -149,6 +150,7 @@ export function createConsoleController({
   enableTimers = true,
 } = {}) {
   const $ = (id) => doc.getElementById(id);
+  const skillsPanel = createSkillsPanel($("panel-skills"), backend);
 
   const state = {
     isDesktop: Boolean(isDesktop),
@@ -532,6 +534,7 @@ export function createConsoleController({
     updateHeaderAndBanners();
     if (connectEl) renderConnectPanel(connectEl, state, handlers);
     if (workspacesEl) renderWorkspacesPanel(workspacesEl, state, handlers);
+    if (state.activeTab === "skills") skillsPanel.sync(state);
     if (activityEl) renderActivityHubPanel(activityEl, state, handlers);
     renderWizard();
 
@@ -569,6 +572,8 @@ export function createConsoleController({
     if (tabName === "workspaces") {
       const elNode = $("panel-workspaces");
       if (elNode) renderWorkspacesPanel(elNode, state, handlers);
+    } else if (tabName === "skills") {
+      skillsPanel.sync(state, { open: true });
     } else if (tabName === "connect") {
       const elNode = $("panel-connect");
       if (elNode) renderConnectPanel(elNode, state, handlers);
@@ -773,6 +778,7 @@ export function createConsoleController({
           : null;
 
       syncPolicySelection(resetDraft);
+      if (state.activeTab === "skills" && !silent) skillsPanel.sync(state, { refresh: true });
       ensureRunningPoll();
     } catch (error) {
       state.transportError = error?.message || t("panel.transportError");

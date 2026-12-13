@@ -11,6 +11,7 @@ const transport = {
   extensionId: "",
   iconUrl: "icons/icon.svg",
   getDashboard: () => mock.getDashboard(),
+  enabledSkills: (project, connection) => mock.enabledSkills(project, connection),
   saveProjectPolicy: (projectId, policy, revision) =>
     mock.saveProjectPolicy(projectId, policy, revision),
   listApprovals: () => mock.listApprovals(),

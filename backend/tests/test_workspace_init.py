@@ -173,6 +173,31 @@ class WorkspaceInitTests(unittest.TestCase):
         self.assertFalse(self.execute(host='A', require='write')['ok'])
         self.assertEqual(2, self.dispatch.call_count)
 
+    def test_read_receipt_does_not_copy_write_proof_after_binding_rotation(self):
+        self.live['effective']['write'] = 'ask'
+        self.args.update(host='A', require='write')
+        self.evidence.return_value['write'] = True
+        self.assertTrue(self.consume(self.start())['writeProof'])
+        self.live['binding'] = 'generation2'
+        self.args.update(host='B', require='read')
+        self.evidence.return_value['write'] = False
+        self.assertTrue(self.consume(self.start())['ok'])
+        result = self.execute(require='write')
+        self.assertTrue(result['hostResumeVerified'])
+        self.assertEqual(result['verified']['write'], 'not_tested')
+        self.assertIsNone(result['writeProof'])
+
+    def test_read_receipt_does_not_relabel_write_proof_with_new_permission(self):
+        self.live['effective']['write'] = 'ask'
+        self.args.update(host='A', require='write')
+        self.evidence.return_value['write'] = True
+        self.assertTrue(self.consume(self.start())['writeProof'])
+        self.live['effective']['write'] = 'allow'
+        self.args.update(host='B', require='read')
+        self.evidence.return_value['write'] = False
+        self.assertTrue(self.consume(self.start())['ok'])
+        self.assertIsNone(self.execute(require='write')['writeProof'])
+
     def test_cleanup_does_not_remove_replacement(self):
         def replace(*a):
             path, = self.root.iterdir()

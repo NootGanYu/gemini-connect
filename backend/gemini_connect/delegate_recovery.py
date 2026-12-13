@@ -99,7 +99,11 @@ class Receipts:
                                     'max_acceptance_attempts'}, 'invalid_enqueue_options')
         key = Identity(self.bus.instance, self.target.project, self.target.cid, new_task_id())
         watch = Watch(key, clock(), budget)
-        self.target.check(readiness(self.target))
+        ready = readiness(self.target)
+        self.target.check(ready)
+        if ready.get('worktree') is not None:
+            _require(ready['worktree'] == str(self.target.root.resolve(strict=True)), 'workspace_mismatch')
+            options['worktree'] = self.target.root
         _require(not watch.prepare(clock()).reason, 'prepare_timeout')
         parent_id = None
         with self.bus.store.tx() as db:

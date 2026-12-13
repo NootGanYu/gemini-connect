@@ -9,6 +9,7 @@ import {
   revealFileCard,
   revealPath,
   decideApproval,
+  enabledSkills,
   enqueueNote,
   getConnectorUrl,
   getDashboard,
@@ -209,6 +210,8 @@ async function handleOperation(message, sender) {
   switch (op) {
     case "dashboard.get":
       return getDashboard();
+    case "skills.enabled":
+      return enabledSkills(message.projectId, message.connectionId);
     case "path.reveal":
       return revealPath(message.path, message.projectId);
     case "fileCards.resolve":

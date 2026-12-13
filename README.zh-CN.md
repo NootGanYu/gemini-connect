@@ -29,7 +29,7 @@
 │                                                                         │
 │  [本地控制面]   仅通过 Native Messaging / 桌面伴侣进程内桥通信               │
 │    • 绝不暴露任何 HTTP 控制面接口                                          │
-│    • 桌面伴侣与扩展侧边栏同构复用 3 视图主控制台                             │
+│    • 桌面伴侣与扩展侧边栏同构复用 4 视图主控制台                             │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -91,7 +91,7 @@ Windows 安装脚本同样把完整的界面源码树复制到 `%LOCALAPPDATA%\G
 
 ### 添加第一个工作区
 
-Gemini Connect 严格限制在用户显式登记的 **工作区（Workspace）** 边界内运行：
+先登记 Gemini Connect 可用于项目操作的 **工作区（Workspace）**：
 
 ```bash
 gemini-connect add /path/to/your/project --default
@@ -223,6 +223,18 @@ gemini-connect serve
 
 **Codex Desktop 原会话续接**：先运行 `gemini-connect codex doctor`，按需用 `gemini-connect codex verify` 验证接入，或在准入通过并准备回执后用 `gemini-connect codex delegate` 派发。完成后通过 `codex queue` 通知原会话，仅对已登记的 job 和一次性 ticket 执行 `gemini-connect codex receive`，再独立审核并消费回执。新回执流程不要混用下方旧版 `--continue` / `--finish`；返工和收尾使用 `--receipt` 协议。
 
+### 从 Git worktree 委派
+
+在 worktree 根目录检查当前检出目录的准入状态。
+
+```bash
+gemini-connect readiness --workspace "$(pwd -P)" --host codex-app-queue --require read --browser ego --json
+```
+
+已登记项目会自动识别，也可显式指定原项目 ID。结果中的 `root` 和 `worktree` 是实际检出目录，`registeredRoot` 是项目登记根目录。同一项目身份、宿主、浏览器和能力的有效验证可复用。缺失项按 `nextAction` 处理。
+
+委派时始终将当前工作树传给 `--workspace`，将识别出的项目传给 `--project`。`get_pending_task` 返回 worktree。调用 `read_lines`、`file_access_scope` 等工具时逐次传入该 worktree，`git_read` 使用 `repo_path`，`read_file` 使用该目录下的绝对路径。任务被领取期间，同一项目专属连接的相对读取跟随目标检出目录，可能影响共用该连接的其他标签页，任务结束后恢复默认。关联工作树上的写入与命令需显式指定工作树或绝对目标，仍受原有策略限制。如果项目冲突、路径只是普通子目录、目标已移走或登记失效，应核对 `git worktree list --porcelain` 和路径，不要静默切回主目录，验收失败时也不可回落。
+
 要求：
 - 本版本在 Gemini Connect MCP App 中暴露 **29 个工具**，包含 `get_pending_task` / `report_task_done`。升级后需在 Gemini Developer Mode 刷新 Custom MCP App。
 - **`--browser ego`**：使用本机 `ego-browser` CLI 和已登录的 ego lite，每次首次派发新建独立空间。下方 CDP 配置适用于默认驱动。
@@ -311,22 +323,36 @@ gemini-connect setup --mode self_hosted --origin https://mcp.example.com --auth 
 
 ---
 
-## 3 视图控制台、权限预设与文件卡片
+## 4 视图控制台、权限预设与文件卡片
 
-### 桌面伴侣与扩展侧边栏（同构 3 视图）
+### 桌面伴侣与扩展侧边栏（同构 4 视图）
 
-**桌面伴侣**（`gemini-connect app` / `gemini-connect desktop`）与 **浏览器扩展侧边栏** 共用同一套精简 3 视图界面：
+**桌面伴侣**（`gemini-connect app` / `gemini-connect desktop`）与 **浏览器扩展侧边栏** 共用同一套 4 视图界面：
 
 1. **接入（Connect）**：顶部服务状态灯与启停控制；**「本机 Gemini CLI（推荐）」** 引导卡片（状态检测、一键配置、审批策略切换）；**「远程网页 / 桌面端」** 引导卡片（代理配置向导、一键复制 MCP URL、一键轮换密钥、远程文件卡片开关）；OAuth 配对输入区仅在开启 `oauth` 时显示。
 2. **工作区与权限（Workspaces）**：添加或移除本机目录，自动匹配工作区的远程连接（仅有多个独立远程授权时才需选择）。提供 **3 档权限预设**——**只读（Read-only）**、**标准开发（Standard Dev）**、**完全信任（Full Trust）**——并可随时展开细粒度权限矩阵（`read` / `write` / `delete` / `push` / `command` / `tasks` / `plugins` / `power`）微调。
-3. **审批与活动（Activity）**：待处理审批卡片置顶展示（含变更 Diff / 命令预览与快速允许/拒绝）、**全局提示（Global Owner Notes）** 发送区（通过 `_owner_messages` 在后续工具调用中传递实时纠偏指令）、运行中任务一键强停以及完整审计历史。
+3. **本地 Skills（Local Skills）**：按项目和连接发现、启用本地 Skill。
+4. **审批与活动（Activity）**：待处理审批卡片置顶展示（含变更 Diff / 命令预览与快速允许/拒绝）、**全局提示（Global Owner Notes）** 发送区（通过 `_owner_messages` 在后续工具调用中传递实时纠偏指令）、运行中任务一键强停以及完整审计历史。
+
+### 在 Gemini 网页端使用本地 Skills
+
+扩展侧栏可以直接管理本地 Skill，无需打开桌面伴侣。请保持 Gemini Connect 本地服务运行，并确保浏览器已注册 Native Messaging Host，Gemini 网页已连接该项目的 MCP。升级已有安装时，需同时更新本地服务和扩展，重启服务并重新加载扩展。已打开的 Gemini 网页也需要刷新。
+
+1. 打开扩展侧栏的 **「本地 Skills」**，选择项目及对应连接。所有 Skill 默认关闭，使用时仍需该项目的读取权限。
+2. 默认扫描用户目录 `~/.agents/skills`（Windows 使用 `%USERPROFILE%\.agents\skills`）和项目目录 `.agents/skills`。也可展开「技能目录」添加自定义父目录。每个子目录应包含带有 `name` 和 `description` 的 `SKILL.md`。添加后可重新扫描、搜索和逐个启用。遇到链接目录，请核对实际路径后确认授权。链接改指或目录被替换后需重新授权。
+3. 在 Gemini 网页激活对应连接，从灵动岛的 **「本地 Skills」** 选择一个或多个 Skill，插入草稿并检查后发送。也可在草稿开头输入 `/skill-name`，打开选择器时会预选同名 Skill。扩展不会自动发送消息。
+4. 按需开启「允许 Gemini 自动匹配」。Gemini 调用 `file_access_scope` 时会收到可匹配的名称和摘要。声明了 `disable-model-invocation: true` 的 Skill 仅供手动选择。Gemini 是否实际调用取决于模型。
+
+`list_skills` 列出当前项目和连接已启用的 Skill。`read_skill` 按名称读取最新正文。`read_skill_resource` 只读取 `references/`、`assets/`、`templates/`、`examples/`、`resources/` 和 `scripts/` 下支持的文本文件。单个文件限 256 KiB，使用 UTF-8 编码。脚本仅作为文本返回，执行仍受原有命令权限控制。
+
+这些操作不会向 Gemini 官方 Skill 库安装内容。Gemini 会收到调用时返回的文字，启用前请检查敏感信息。停用后无法继续通过 Skill 工具读取，已经发送的聊天内容会保留。
 
 ### 网页灵动岛瘦身与 `GC_FILES_V1` 文件卡片双层防污染门控
 
 配合浏览器扩展在 **Gemini 网页端** 使用时：
 
 - **免会话编号，连接即用**：无需维护或传递 `GC-` 会话编号，发起对话即可直接调用本地工具。
-- **轻量化网页灵动岛**：注入在 `gemini.google.com` 的悬浮界面仅保留连接状态指示、待办快速审批抽屉与快捷控制台入口，不再堆砌复杂配置。
+- **轻量化网页灵动岛**：注入在 `gemini.google.com` 的悬浮界面提供连接状态指示、待办快速审批抽屉、Skill 选择与快捷控制台入口。
 - **`GC_FILES_V1` 文件卡片双层防污染门控**：
   1. **第一层（本机通道硬关闭）**：`/mcp/local` 绝不注入 `GC_FILES_V1` 系统提示词，工具返回也绝不附加 `file_cards` 字段，彻底避免污染 Gemini CLI 与浪费 token。
   2. **第二层（远程通道扩展心跳门控，`web_file_cards`）**：

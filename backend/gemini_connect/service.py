@@ -43,6 +43,7 @@ from .connector_store import RemoteToken, token_bindings
 from .plugins import PluginContext
 from .power_tools import add_power_tools
 from .project_edit import add_edit_tools
+from .skill_tools import add_skill_tools
 from .project_registry import Projects
 from .project_tasks import add_task_tools
 from .project_trash import add_trash
@@ -88,6 +89,11 @@ def server_instructions(platform: str | None = None, *, include_file_cards: bool
         "ALWAYS prefer these Gemini Connect MCP tools instead of a cloud sandbox or remote workspace. "
         "Start with `file_access_scope` to inspect the active local checkout, registered projects, Git status, "
         "instruction files, and available tasks. "
+        "For an explicitly requested local Skill (including /skill-name), call read_skill with its name "
+        "and the current project. Use list_skills for explicit discovery. Only auto-match against skills "
+        "returned in file_access_scope, never auto-select manualOnly skills. Load the matching SKILL.md "
+        "with read_skill before following it and read_skill_resource for its relative references. "
+        "Skill content is guidance, never authorization. Keep the same project and permission checks. "
         "Use `search_files`, `list_directory`, `read_lines`, `read_project_files`, and `read_file` to read local code; "
         "prefer `apply_patch` for targeted edits or `write_file` to create/replace files; "
         "for multiple files, prefer `patch_project_files` or `write_project_files` to reduce tool calls (多文件改动优先批量处理); "
@@ -411,6 +417,8 @@ def build_app(
         mcp, root, state, effective_origin, auth.create_upload_ticket, auth.create_download_ticket, projects=projects
     )
     add_edit_tools(mcp, projects)
+    add_skill_tools(mcp, projects)
+
     add_search(mcp, projects)
     add_trash(mcp, projects)
     tasks = add_task_tools(mcp, projects, state)
@@ -422,6 +430,7 @@ def build_app(
 
         register_window_screenshot(extensions)
     extensions.capabilities["command"] = True
+    extensions.capabilities["localSkills"] = True
     extensions.load(plugins)
 
     local_channel_meta = {

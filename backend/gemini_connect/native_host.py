@@ -19,6 +19,7 @@ from .permission_scope import (
     permission_presets_metadata,
 )
 from .settings import read_json, state_dir
+from .skill_library import skill_control
 
 from .workspace_admin import WorkspaceError, native_add, native_remove, native_workspace_request
 from .path_reveal import RevealError, desktop_available, show_target
@@ -269,6 +270,9 @@ def dispatch(request, directory=None):
             return error("version", t("native.version", directory=directory))
         fields = {
             "dashboard.get": set(),
+            "skills.get": {"projectId", "connectionId"},
+            "skills.enabled": {"projectId", "connectionId"},
+            "skills.update": {"projectId", "connectionId", "revision", "change"},
             "projects.add": {"path"},
             "projects.remove": {"projectId"},
             "path.reveal": {"path"},
@@ -310,7 +314,7 @@ def dispatch(request, directory=None):
         instance, service = health(directory)
         path = directory / "control.sqlite3"
         store = Store(path, note_instance=instance) if instance and path.is_file() else None
-        if store and op in ("policy.save", "policy.applyPreset"):
+        if store and (op in ("policy.save", "policy.applyPreset") or op.startswith("skills.")):
             target = request["policy"] if op == "policy.save" else request
             cid = target.get("connectionId") if isinstance(target, dict) else None
             managed_shared = cid == "remote-secret" and (directory / SECRET_URL_FILENAME).is_file()
@@ -337,6 +341,8 @@ def dispatch(request, directory=None):
             }
         elif not store:
             return error("unavailable", t("native.service_unavailable", directory=directory))
+        elif op.startswith("skills."):
+            data = skill_control(store, instance, request)
         elif op == "notes.enqueue":
             data = {"note": store.enqueue_note(request["text"], cid=request.get("cid", "*"),
                                                mode=request.get("mode", "note"))}

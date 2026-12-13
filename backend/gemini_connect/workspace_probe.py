@@ -15,6 +15,7 @@ from .delegate_browser import CdpClient, GeminiPage
 from .delegate_cli import send_trigger
 from .delegate_ego import EgoPage
 from .delegation import DelegationBus, TERMINAL, stable_instance
+from .project_registry import Projects
 
 
 def digest(value):
@@ -30,7 +31,9 @@ def busy(directory, project):
 
 
 def task_bus(directory):
-    return DelegationBus(Store(directory / 'control.sqlite3', note_instance='workspace-init'), directory)
+    registry = directory / 'projects.json'
+    projects = Projects(registry, None, directory) if registry.is_file() else None
+    return DelegationBus(Store(directory / 'control.sqlite3', note_instance='workspace-init'), directory, projects)
 
 
 def _path(run):
@@ -100,6 +103,10 @@ def prompt(run):
     change = ('Use apply_patch with the returned expected_sha256 to append exactly -ok to the token, '
               'no newline. Respect approvals. Read it back with read_lines. ' if write else 'Do not modify anything. ')
     read = 'read_lines with project and path' if write else 'read_file with only the relative path'
+    if run.get('registeredScope', run['scope'])['root'] != run['scope']['root']:
+        read = 'read_lines with the worktree from get_pending_task, project and path'
+        if write:
+            change = 'Pass that same worktree to apply_patch and the readback. ' + change
     return (f"Only use project={run['scope']['project']} path={_path(run)}. Call {read} on this file. "
             + change + 'No other files or commands. Report completed with summary exactly the ORIGINAL '
             'token without line numbers, formatting or whitespace. If blocked report failed.')

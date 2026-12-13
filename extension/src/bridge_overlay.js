@@ -1034,6 +1034,37 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
   scrollbar-width: thin;
 }
 
+.gc-skill-list {
+  display: grid;
+  gap: 5px;
+  margin: 10px 0;
+  max-height: min(30vh, 234px);
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.gc-skill-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 9px 10px;
+  color: var(--ink);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.gc-skill-item:hover { background: var(--bg-elev); }
+.gc-skill-item[aria-pressed="true"] { border-color: var(--cobalt); background: var(--cobalt-soft); }
+.gc-skill-item small, .gc-skill-hint {
+  display: block;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-sec);
+  margin-top: 4px;
+}
+.gc-skill-item svg { flex: none; }
+.gc-skill-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; }
+
 .gc-select-wrap {
   position: relative;
   display: inline-flex;
@@ -4617,7 +4648,8 @@ export function mountGeminiConnectOverlay({
     allowChoiceById: new Map(), // approvalId -> selected decision (e.g. "allow_similar" | "allow_all")
     allowMenuItemId: null, // 当前展开分裂放行菜单的审批 id
 
-    drawerTab: null, // null | "settings" | "records" | "notes" | "setup"
+    drawerTab: null, // null | "settings" | "records" | "notes" | "setup" | "skills"
+    skillPicker: null,
     moreSettingsOpen: false, // 每次打开设置卡片强制回到 false（默认只显示摘要）
     projectMenuOpen: false,
     islandExpanded: false, // 首页顶部灵动岛默认收拢，悬停/点击时展开
@@ -5432,6 +5464,7 @@ export function mountGeminiConnectOverlay({
 
   function closeDrawerWithSmoothIsland() {
     state.drawerTab = null;
+    state.skillPicker = null;
     state.moreSettingsOpen = false;
     state.projectMenuOpen = false;
     state.riskConfirm = null;
@@ -5458,6 +5491,8 @@ export function mountGeminiConnectOverlay({
       return;
     }
     state.drawerTab = tab;
+    state.skillPicker = null;
+    if (tab === "skills") loadSkillPicker();
     // 每次打开设置卡片一律默认显示摘要！
     state.moreSettingsOpen = false;
     state.projectMenuOpen = false;
@@ -7080,6 +7115,117 @@ export function mountGeminiConnectOverlay({
     return wrap;
   }
 
+  function currentSkillPicker(picker) {
+    return !destroyed && state.drawerTab === "skills" && state.skillPicker === picker &&
+      picker.epoch === state.selectionEpoch && picker.route === location.pathname;
+  }
+
+  async function loadSkillPicker() {
+    const picker = state.skillPicker = {
+      epoch: state.selectionEpoch, route: location.pathname, skills: [], selected: new Set(),
+      query: "", loading: true, inserting: false, error: "",
+    };
+    try {
+      const data = await transport.enabledSkills(state.selectedProjectId, state.selectedConnectionId);
+      if (!currentSkillPicker(picker)) return;
+      picker.skills = data.skills;
+      if (data.readDenied) picker.error = tr("skills.readDenied");
+      const editor = findComposerEditor(document, cachedFound?.pill);
+      const slash = getEditorPlainText(editor).trimStart().match(/^\/([a-z0-9_-]+)(?:\s|$)/);
+      if (slash && data.skills.some(s => s.name === slash[1])) picker.selected.add(slash[1]);
+    } catch (err) {
+      picker.error = err.message || tr("skills.failed");
+    } finally {
+      picker.loading = false;
+      if (currentSkillPicker(picker)) renderTop();
+    }
+  }
+
+  async function insertSkills(picker) {
+    if (!currentSkillPicker(picker) || picker.inserting || !picker.selected.size) return;
+    const editor = findComposerEditor(document, cachedFound?.pill);
+    if (!editor) return showToast(tr("skills.noEditor"), "warn");
+    const draft = getEditorPlainText(editor);
+    const names = [...picker.selected];
+    picker.inserting = true;
+    renderTop();
+    try {
+      const data = await transport.enabledSkills(state.selectedProjectId, state.selectedConnectionId);
+      if (!currentSkillPicker(picker)) return;
+      if (names.some(name => !data.skills.some(s => s.name === name)) ||
+          editor !== findComposerEditor(document, cachedFound?.pill) || draft !== getEditorPlainText(editor)) {
+        picker.skills = data.skills;
+        picker.selected.clear();
+        showToast(tr("skills.changed"), "warn");
+        return;
+      }
+      const text = tr("skills.draft", {
+        connector: effectiveConnectorName(), project: state.selectedProjectId, names: names.join(", "),
+      });
+      if (!draft.includes(text)) restoreEditorDraftText(editor, document, text, { afterChip: true });
+      closeDrawerWithSmoothIsland();
+      showToast(tr("skills.inserted"), "ok");
+    } catch (err) {
+      if (currentSkillPicker(picker)) showToast(err.message || tr("skills.failed"), "warn");
+    } finally {
+      picker.inserting = false;
+      if (currentSkillPicker(picker)) renderTop();
+    }
+  }
+
+  function renderSkillPicker(body) {
+    const picker = state.skillPicker;
+    const hint = text => el("div", { class: "gc-skill-hint", text });
+    if (!picker || !currentSkillPicker(picker)) return body.append(hint(tr("skills.changed")));
+    if (picker.loading) return body.append(hint(tr("overlay.loading")));
+    const actions = el("div", { class: "gc-skill-actions" });
+    if (transport.openSidebar) {
+      const manage = el("button", { type: "button", class: "gc-btn-ghost", text: tr("skills.manage") });
+      manage.addEventListener("click", () => transport.openSidebar());
+      actions.append(manage);
+    }
+    if (!picker.skills.length) return body.append(hint(picker.error || tr("skills.emptyPicker")), actions);
+    const search = el("input", { class: "gc-ws-input", type: "search", "data-field": "skill-query",
+      value: picker.query, placeholder: tr("skills.search"), "aria-label": tr("skills.search") });
+    const list = el("div", { class: "gc-skill-list" });
+    const insert = el("button", { type: "button", class: "gc-btn-primary", "data-action": "insert-skills" });
+    insert.addEventListener("click", () => insertSkills(picker));
+    actions.append(insert);
+    function updateCount() {
+      insert.disabled = picker.inserting || picker.selected.size === 0;
+      insert.textContent = tr("skills.insert", { count: picker.selected.size });
+    }
+    function filter() {
+      const filterText = picker.query.trim().toLowerCase();
+      list.replaceChildren();
+      for (const skill of picker.skills) {
+        if (!(skill.name + " " + skill.description).toLowerCase().includes(filterText)) continue;
+        const button = el("button", { type: "button", class: "gc-skill-item", disabled: picker.inserting,
+          "data-skill": skill.name, "aria-pressed": String(picker.selected.has(skill.name)) });
+        const label = el("span", {}, [
+          el("strong", { text: skill.name }), el("small", { text: skill.description }),
+        ]);
+        const draw = () => {
+          const selected = picker.selected.has(skill.name);
+          button.setAttribute("aria-pressed", String(selected));
+          button.replaceChildren(svgIcon(selected ? "check" : "plus", 13), label);
+        };
+        draw();
+        button.addEventListener("click", () => {
+          if (!picker.selected.delete(skill.name)) picker.selected.add(skill.name);
+          draw();
+          updateCount();
+        });
+        list.append(button);
+      }
+      if (!list.children.length) list.append(hint(tr("skills.noMatch")));
+    }
+    search.addEventListener("input", () => { picker.query = search.value; filter(); });
+    filter();
+    updateCount();
+    body.append(search, list, hint(tr("skills.pickerHint")), actions);
+  }
+
   function renderDrawer() {
     if (!state.drawerTab) {
       state.lastAnimatedDrawerTab = null;
@@ -7096,6 +7242,7 @@ export function mountGeminiConnectOverlay({
     const isSetup = state.drawerTab === "setup";
     const isSettings = state.drawerTab === "settings";
     const isNotes = state.drawerTab === "notes";
+    const isSkills = state.drawerTab === "skills";
     const drawerTitle = isSetup
       ? needsPair
         ? tr("overlay.drawerSetupPair")
@@ -7104,7 +7251,7 @@ export function mountGeminiConnectOverlay({
         ? tr("overlay.drawerSettings")
         : isNotes
           ? tr("overlay.drawerNotes")
-          : tr("overlay.drawerRecords");
+          : isSkills ? tr("nav.skills") : tr("overlay.drawerRecords");
     const drawer = el("section", {
       class: "gc-drawer",
       role: "dialog",
@@ -7114,7 +7261,7 @@ export function mountGeminiConnectOverlay({
 
     const dash = state.dashboard;
     const titleWrap = el("div", { class: "gc-drawer-title" }, [
-      svgIcon(isSetup ? "terminal" : isSettings ? "sliders" : isNotes ? "message" : "clock", 14),
+      svgIcon(isSetup ? "terminal" : isSettings ? "sliders" : isNotes ? "message" : isSkills ? "spark" : "clock", 14),
       el("span", { text: drawerTitle }),
     ]);
 
@@ -7275,7 +7422,7 @@ export function mountGeminiConnectOverlay({
       );
       addTrigger.addEventListener("click", () => openWorkspaceAddForm());
       titleWrap.append(addTrigger);
-    } else if (isSettings && state.selectedProjectId) {
+    } else if ((isSettings || isSkills) && state.selectedProjectId) {
       titleWrap.append(el("span", { class: "gc-chip", text: state.selectedProjectId }));
     }
 
@@ -7755,6 +7902,8 @@ export function mountGeminiConnectOverlay({
         }
       }
       body.append(renderVersionFooterNode());
+    } else if (isSkills) {
+      renderSkillPicker(body);
     } else if (isNotes) {
       const notes = Array.isArray(dash.ownerNotes) ? dash.ownerNotes : [];
       const connections = Array.isArray(dash.connections) ? dash.connections : [];
@@ -8797,6 +8946,15 @@ export function mountGeminiConnectOverlay({
         else triggerActivateConnector();
       });
       right.append(activateBtn);
+
+      if (dash?.capabilities?.localSkills && state.selectedConnectionId && typeof transport.enabledSkills === "function") {
+        const skillsBtn = el("button", {
+          type: "button", class: "gc-bar-btn gc-bar-icon-btn", "data-action": "open-skills",
+          "data-active": String(state.drawerTab === "skills"), title: tr("nav.skills"), "aria-label": tr("nav.skills"),
+        }, [svgIcon("spark", 14)]);
+        skillsBtn.addEventListener("click", () => openOrToggleDrawer("skills"));
+        right.append(skillsBtn);
+      }
 
       if (typeof transport.enqueueNote === "function") {
         const queuedNotes = (Array.isArray(dash?.ownerNotes) ? dash.ownerNotes : []).filter((n) => n.status === "queued");
@@ -10052,6 +10210,7 @@ export function mountGeminiConnectOverlay({
     setTheme,
     openDrawer: (tab) => {
       state.drawerTab = tab;
+      if (tab === "skills") loadSkillPicker();
       state.moreSettingsOpen = false;
       state.riskConfirm = null;
       renderAll();

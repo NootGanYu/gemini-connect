@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import secrets
+import sqlite3
 import subprocess
 import time
 from contextlib import contextmanager
@@ -128,6 +129,45 @@ class DelegationBus:
                 db.execute("ALTER TABLE delegation_tasks ADD COLUMN expected_cid TEXT")
             if "claim_hash" not in columns:
                 db.execute("ALTER TABLE delegation_tasks ADD COLUMN claim_hash TEXT")
+            if "checkout_binding" not in columns:
+                db.execute("ALTER TABLE delegation_tasks ADD COLUMN checkout_binding TEXT")
+
+    def _checkout(self, project, worktree, expected=None):
+        try:
+            if self.projects is None:
+                raise ValueError("Missing project registry")
+            binding = self.projects.checkout_identity(project, worktree)
+            if expected is not None and binding != expected:
+                raise ValueError("Checkout replaced")
+            return binding
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise DelegationError("worktree_unavailable",
+                                  "Delegated worktree unavailable or changed. Check git worktree list --porcelain "
+                                  "and run readiness again.") from None
+
+    def _check_binding(self, row):
+        if row["checkout_binding"]:
+            expected = json.loads(row["checkout_binding"])
+            return self._checkout(row["project"], expected["worktree"], expected)
+
+    def active_checkout(self, cid):
+        """Only the dedicated connection holding the project's current lease can use it."""
+        project = project_for_connection_id(cid)
+        if not project:
+            return None
+        with self.store.readonly(self.store.path) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute(
+                "SELECT task_id,project,claim_hash,checkout_binding,lease_expires_at FROM delegation_tasks "
+                "WHERE instance=? AND project=? AND expected_cid=? AND claimed_by=? "
+                "AND status IN ('claimed','running') AND checkout_binding IS NOT NULL",
+                (self.instance, project, cid, cid),
+            ).fetchone()
+        if row:
+            if row["lease_expires_at"] <= _now():
+                raise DelegationError("lease_expired", "Reclaim the task before accessing its worktree.")
+            binding = self._check_binding(row)
+            return Path(binding["worktree"]), [row["task_id"], row["claim_hash"]]
 
     # ------------------------------------------------------------------ reads
     @staticmethod
@@ -173,6 +213,8 @@ class DelegationBus:
         }
         if lease_token is not None:
             task["lease_token"] = lease_token
+        if row["checkout_binding"]:
+            task["worktree"] = json.loads(row["checkout_binding"])["worktree"]
         return task
 
     def get(self, task_id: str) -> dict:
@@ -245,14 +287,15 @@ class DelegationBus:
         if self.projects is None or (name not in _PROBE_READS and name not in _PROBE_WRITES):
             return None
         row = db.execute(
-            "SELECT task_id,project,expected_cid,claim_hash FROM delegation_tasks "
+            "SELECT task_id,project,expected_cid,claim_hash,checkout_binding FROM delegation_tasks "
             "WHERE instance=? AND project=? AND expected_cid=? AND claimed_by=? "
             "AND status IN ('claimed','running') AND lease_expires_at>? AND claim_hash IS NOT NULL",
             (self.instance, scope.project, cid, cid, _now()),
         ).fetchone()
         if not row:
             return None
-        root = self.projects.guard(self.projects.config["projects"][scope.project]["root"])
+        root = (Path(json.loads(row["checkout_binding"])["worktree"]) if row["checkout_binding"]
+                else self.projects.guard(self.projects.config["projects"][scope.project]["root"]))
         target = Path(scope.targets[0])
         if not target.is_relative_to(root):
             return None
@@ -315,6 +358,7 @@ class DelegationBus:
         max_acceptance_attempts: int = 3,
         task_id: str | None = None,
         expected_cid: str | None = None,
+        worktree: Path | str | None = None,
     ) -> dict:
         prompt = prompt.strip()
         if not prompt:
@@ -329,6 +373,11 @@ class DelegationBus:
             raise DelegationError("invalid_task_id", "A non-empty task ID is required.")
         if expected_cid is not None and (not isinstance(expected_cid, str) or not expected_cid.strip()):
             raise DelegationError("invalid_cid", "A non-empty connection ID is required.")
+        binding = None
+        if worktree is not None:
+            if not expected_cid or project_for_connection_id(expected_cid) != project:
+                raise DelegationError("identity_mismatch", "A delegated worktree needs a project connection.")
+            binding = json.dumps(self._checkout(project, worktree))
         with self.store.tx() as db:
             if self._row(db, task_id) is not None:
                 raise DelegationError("duplicate_task", "The delegated task ID is already in use.")
@@ -352,8 +401,8 @@ class DelegationBus:
             db.execute(
                 """INSERT INTO delegation_tasks(
                     task_id,instance,project,title,prompt,acceptance,acceptance_timeout_sec,
-                    max_acceptance_attempts,status,created_at,updated_at,expires_at,revision,expected_cid
-                ) VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?,1,?)""",
+                    max_acceptance_attempts,status,created_at,updated_at,expires_at,revision,expected_cid,checkout_binding
+                ) VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?,1,?,?)""",
                 (
                     task_id,
                     self.instance,
@@ -367,6 +416,7 @@ class DelegationBus:
                     timestamp,
                     timestamp + max(60.0, float(ttl)),
                     expected_cid,
+                    binding,
                 ),
             )
             self._event(db, task_id, "queued", project)
@@ -417,6 +467,7 @@ class DelegationBus:
                     "status": row["status"],
                     "message": "The delegated task is already terminal.",
                 }
+            self._check_binding(row)
             token = row["lease_token"]
             if row["status"] in {"claimed", "running"} and token and (row["lease_expires_at"] or 0) > timestamp:
                 # 同一 lease 只能交还给首次认领者，防止另一个标签重复执行同一任务。
@@ -481,6 +532,8 @@ class DelegationBus:
                 raise DelegationError("lease_expired", "The task lease expired; claim the task again.")
             if self._last_phase(db, task_id) == "acceptance_started":
                 raise DelegationError("acceptance_in_progress", "Acceptance is already running for this task.")
+            if status == "completed":
+                self._check_binding(row)
             task = self._task(row)
             acceptance = task["acceptance"]
             if status == "completed" and acceptance:
@@ -520,6 +573,7 @@ class DelegationBus:
                 raise DelegationError("invalid_lease", "The lease token changed while acceptance was running.")
             if (row["lease_expires_at"] or 0) <= _now():
                 raise DelegationError("lease_expired", "The task lease expired during acceptance.")
+            self._check_binding(row)
             attempts = row["acceptance_attempts"] + 1
             if acceptance_result["passed"]:
                 return self._finalize(
@@ -702,16 +756,22 @@ class DelegationBus:
     def _run_acceptance(self, task: dict) -> dict:
         history = []
         checkout = None
-        if self.projects is not None:
+        if task.get("worktree"):
+            with self.store.tx() as db:
+                row = self._row(db, task["task_id"])
+            if not row or not row["checkout_binding"]:
+                raise DelegationError("worktree_unavailable", "The delegated worktree is no longer bound.")
+        elif self.projects is not None:
             _, _, checkout = self.projects.select(task["project"])
-        cwd = str(checkout) if checkout is not None else None
         for command in task["acceptance"]:
+            if task.get("worktree"):
+                checkout = self._check_binding(row)["worktree"]
             started = time.monotonic()
             try:
                 completed = subprocess.run(
                     command,
                     shell=True,
-                    cwd=cwd,
+                    cwd=str(checkout) if checkout is not None else None,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
@@ -778,8 +838,15 @@ def add_delegation_tools(mcp, bus: DelegationBus, projects) -> None:
         claimed = bus.claim(task_id=task_id, project=scope.project, bound_cid=cid)
         if not claimed.get("has_task"):
             return claimed
+        target = claimed.get("worktree")
+        guidance = (
+            "Use the returned worktree for every project tool, including file_access_scope and read_lines. "
+            "Use it as repo_path for git_read and git diff. Use absolute paths inside it for read_file. "
+            "If unavailable, stop and report failed. "
+        ) if target else ""
         return {
             "has_task": True,
+            **({"worktree": target, "repo_path": target} if target else {}),
             "task_id": claimed["task_id"],
             "project": claimed["project"],
             "title": claimed["title"],
@@ -787,7 +854,7 @@ def add_delegation_tools(mcp, bus: DelegationBus, projects) -> None:
             "lease_token": claimed["lease_token"],
             "acceptance": claimed["acceptance"],
             "protocol_reminder": (
-                "Execute this task with Gemini Connect MCP tools. When finished, call "
+                guidance + "Execute this task with Gemini Connect MCP tools. When finished, call "
                 "report_task_done with the same task_id, project, lease_token, and a complete result."
             ),
         }

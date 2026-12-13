@@ -31,7 +31,7 @@ Built around **Local-first, Remote-minimal, Layered Security**:
 │                                                                         │
 │  [Control Plane]   Native Messaging / In-process Desktop Bridge ONLY    │
 │    • Never exposed over HTTP                                            │
-│    • 3-view UI shared by Desktop Companion & Browser Extension Panel    │
+│    • 4-view UI shared by Desktop Companion & Browser Extension Panel    │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -93,7 +93,7 @@ The Windows installer mirrors the same complete UI source tree into `%LOCALAPPDA
 
 ### Register Your First Workspace
 
-Gemini Connect never accesses directories outside explicitly registered **Workspaces**:
+Register the **Workspaces** Gemini Connect may access for project operations:
 
 ```bash
 gemini-connect add /path/to/your/project --default
@@ -225,6 +225,18 @@ Key guarantees of the built-in templates:
 
 **Codex Desktop session resumption:** run `gemini-connect codex doctor` first, then use `gemini-connect codex verify` to verify access when needed, or `gemini-connect codex delegate` after readiness checks and receipt preparation. Completion reaches the original session through `codex queue`; run `gemini-connect codex receive` only for the registered job and one-time ticket, then independently review and consume the receipt. Do not mix the legacy `--continue` / `--finish` commands below with the new receipt flow; use the `--receipt` protocol for revisions and cleanup.
 
+### Delegate from a Git worktree
+
+From the worktree root, check readiness for the current checkout.
+
+```bash
+gemini-connect readiness --workspace "$(pwd -P)" --host codex-app-queue --require read --browser ego --json
+```
+
+The registered project is detected automatically; you can also specify its original project ID explicitly. In the result, `root` and `worktree` identify the actual checkout, while `registeredRoot` is the registered project root. Valid verification for the same project identity, host, browser, and capability can be reused. Follow `nextAction` for anything missing.
+
+When delegating, always pass the current worktree as `--workspace` and the identified project as `--project`. `get_pending_task` returns the worktree. Pass it on each call to `read_lines`, `file_access_scope`, and similar tools. Use it as `repo_path` for `git_read` and use an absolute path under it for `read_file`. While a task is claimed, relative reads on the same project-specific connection follow its target checkout, including across tabs sharing that connection. They return to the default after the task ends. For writes and commands in a linked worktree, explicitly specify the worktree or an absolute target. Existing policies still apply. If projects conflict, the path is an ordinary subdirectory, the target has moved, or registration is no longer valid, check `git worktree list --porcelain` and the paths. Do not silently fall back to the main checkout, including when acceptance fails.
+
 Requirements:
 - This build exposes **29 tools** in the Gemini Connect MCP app, including `get_pending_task` / `report_task_done`. After upgrading, refresh the Custom MCP App in Gemini Developer Mode.
 - **`--browser ego`**: use the `ego-browser` CLI and a signed-in ego lite session. Each initial task gets its own space. The CDP setup below is for the default driver.
@@ -312,22 +324,36 @@ gemini-connect setup --mode self_hosted --origin https://mcp.example.com --auth 
 
 ---
 
-## 3-View Console, Permission Presets & File Cards
+## 4-View Console, Permission Presets & File Cards
 
-### Isomorphic 3-View Console
+### Shared 4-View Console
 
-Both the **Desktop Companion** (`gemini-connect app` / `gemini-connect desktop`) and the **Browser Extension Side Panel** share the same 3-view interface:
+Both the **Desktop Companion** (`gemini-connect app` / `gemini-connect desktop`) and the **Browser Extension Side Panel** share the same 4-view interface:
 
 1. **Connect** — Live daemon status indicator & start/stop, **Local Gemini CLI (Recommended)** card (one-click setup & `delegate_cli` / `desktop_approval` toggle), **Remote Web / Desktop** card (Proxy Setup Wizard, copy MCP URL, rotate secret, File Cards mode), and OAuth pairing (shown only in `oauth` mode).
 2. **Workspaces** — Add/remove local folders, automatically select each workspace’s remote connector (choose only when multiple remote grants apply), apply **3 beginner permission presets** — **Read-only**, **Standard Dev**, and **Full Trust** — or expand the fine-grained matrix (`read`, `write`, `delete`, `push`, `command`, `tasks`, `plugins`, `power`).
-3. **Activity** — Pending approval cards pinned at the top with diff/command preview, **Global Owner Notes** input (delivered to subsequent tool calls via `_owner_messages`), one-click stop for active commands/tasks, and searchable audit history.
+3. **Local Skills** — Discover and enable local Skills for a project and connection.
+4. **Activity** — Pending approval cards pinned at the top with diff/command preview, **Global Owner Notes** input (delivered to subsequent tool calls via `_owner_messages`), one-click stop for active commands/tasks, and searchable audit history.
+
+### Using Local Skills with Gemini Web
+
+Manage Skills in the browser extension side panel. The Desktop Companion window can stay closed. Keep the local Gemini Connect service running, register the Native Messaging host, and connect Gemini Web to the project's MCP endpoint. When upgrading, update both components, restart the service, reload the extension and refresh any open Gemini tabs.
+
+1. In **Local Skills**, select the project and its connection. All Skills start disabled. The project's read policy still applies.
+2. The panel scans `~/.agents/skills` (`%USERPROFILE%\.agents\skills` on Windows) and the project's `.agents/skills`. Expand **Skill folders** to add a custom parent folder. Each subfolder needs a `SKILL.md` with a `name` and `description`. Rescan, search and enable individual Skills. Check the resolved path before approving a linked folder. Replacing the folder or changing the target requires fresh approval.
+3. Activate the corresponding connection in Gemini Web. Select one or more Skills in the overlay's **Local Skills** picker and insert the instructions into your draft. Starting the draft with `/skill-name` preselects that Skill when the picker opens. Review and send the message yourself.
+4. Optionally allow automatic matching. Gemini receives eligible Skill names and summaries when it calls `file_access_scope`. Skills marked `disable-model-invocation: true` are manual only. The model decides whether to call a tool.
+
+`list_skills` returns enabled Skills for this project and connection. `read_skill` reads the current instructions by name. `read_skill_resource` reads supported text files under `references/`, `assets/`, `templates/`, `examples/`, `resources/` and `scripts/`. Each file must be UTF-8 and at most 256 KiB. Scripts are returned as text. Execution remains subject to existing command permissions.
+
+These tools do not install Skills in Gemini's official library. Review the content for sensitive information before enabling a Skill. Gemini receives the text returned by each call. Disabling access prevents future reads through the Skill tools and leaves existing chat messages intact.
 
 ### Slim Web Overlay & `GC_FILES_V1` File Cards
 
 When using **Gemini Web** with the browser extension:
 
 - **Direct tool calls, no session tickets:** Connect once and start chatting immediately — no `GC-` session IDs to copy or maintain.
-- **Slim Web Overlay:** The floating pill on `gemini.google.com` stays unobtrusive, showing only connection status, quick approval actions, and Console shortcuts.
+- **Slim Web Overlay:** The floating pill on `gemini.google.com` stays unobtrusive, showing connection status, quick approval actions, Skill selection, and Console shortcuts.
 - **Dual-Layer Anti-Pollution Gating for File Cards (`GC_FILES_V1`):**
   1. **Local Channel hard-off:** `/mcp/local` never injects `GC_FILES_V1` prompt rules and never attaches `file_cards` metadata — Gemini CLI stays completely clean.
   2. **Remote Channel heartbeat gating (`web_file_cards`):**

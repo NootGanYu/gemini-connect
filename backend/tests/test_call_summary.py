@@ -266,11 +266,16 @@ class WorktreeResolutionTests(unittest.TestCase):
                 scope = resolver.resolve("fixture", "read_project_files", args)
                 self.assertEqual(scope.project, "p0")
                 self.assertEqual(len(scope.targets), 12)
-                self.assertEqual(git.call_count, 8)
+                # One listing per repo plus one identity check each for the
+                # registered root and its linked checkout, independent of batch size.
+                self.assertEqual([c.args[1] for c in git.call_args_list].count("worktree"), 8)
+                self.assertCountEqual([c.args[0] for c in git.call_args_list if c.args[1] == "rev-parse"],
+                                      [main.resolve(), linked.resolve()])
+                self.assertEqual(git.call_count, 10)
                 subprocess.run(["git", "-C", main, "worktree", "remove", linked], check=True)
                 with self.assertRaisesRegex(ValueError, "linked worktree"):
                     resolver.resolve("fixture", "read_project_files", args)
-                self.assertEqual(git.call_count, 9)
+                self.assertEqual(git.call_count, 11)
 
 
 if __name__ == "__main__":
