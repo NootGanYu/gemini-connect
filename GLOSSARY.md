@@ -3,7 +3,7 @@
 > 本文档维护 `gemini-connect` 的规范领域术语，用于统一需求、Spec、代码与文档的命名口径。只定义概念边界，不包含具体实现细节。
 
 - **本地守护服务（Local Daemon）**：运行在本机回环地址上的统一 MCP 与控制面后台服务，同时承接本机通道与（按需启用的）远程通道，并维护工作区、权限、审批与审计状态。
-- **本机通道（Local Channel）**：专供本机 Gemini CLI 接入的回环通道，使用独立的本机令牌与独立连接身份，免公网隧道，不对外网暴露。
+- **本机通道（Local Channel）**：仅限本机 MCP 客户端访问的回环通道，使用独立的令牌与连接身份，无需公网隧道。
 - **远程通道（Remote Channel）**：经由公网隧道或自建反向代理暴露给 Gemini 网页端或 Gemini 桌面端的可选接入通道，支持 `secret-url`（默认）与 `oauth`（可选高级安全）两种认证模式。
 - **连接身份（Connection / `cid`）**：权限策略与审计归属的客户端隔离单元。本机通道与远程通道彼此隔离；远程 `secret-url` 在轮换密钥时保持逻辑连接身份稳定，不丢失既有工作区权限。项目级连接器使用 `remote-secret:<project>` 形式，并把请求强制绑定到该项目。
 - **项目连接器（Project Connector）**：每个本地工作区在 Gemini 中对应的独立 Custom MCP App。其 URL 携带项目专属 token，后端把 URL 解析为项目绑定，使该连接只能操作对应工作区。由 `gemini-connect connector setup` 创建与维护，元数据保存在 `<state>/connectors.json`。

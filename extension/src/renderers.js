@@ -760,7 +760,7 @@ export function renderConnectPanel(container, state, handlers) {
   }
   stack.append(serviceCard);
 
-  // 本机通道审批策略与守护服务自启（原「本机 Gemini CLI」卡片；CLI 接入已移除）
+  // 本机 MCP 通道审批策略与守护服务自启
   const localChannel = info?.localChannel || dash?.localChannel || {
     enabled: isRunning,
     running: isRunning,

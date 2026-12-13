@@ -13,6 +13,15 @@ from gemini_connect import macos_app
 
 
 class MacosAppTests(unittest.TestCase):
+    def test_installed_icon_prefers_retina_source_and_supports_older_assets(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(macos_app, "state_dir", return_value=Path(tmp)):
+            icons = Path(tmp) / "install" / "ui_assets" / "icons"
+            icons.mkdir(parents=True)
+            (icons / "icon-256.png").touch()
+            self.assertEqual(macos_app._default_icon_source(), icons / "icon-256.png")
+            (icons / "icon-1024.png").touch()
+            self.assertEqual(macos_app._default_icon_source(), icons / "icon-1024.png")
+
     def test_ensure_app_builds_launcher_and_info_plist(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
             app = macos_app.ensure_app(

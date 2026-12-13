@@ -4,7 +4,7 @@ description: 检查并按需初始化当前工作区的 Gemini Web 专属接入�
 disable-model-invocation: true
 ---
 
-仅验证接入，不启用或调用委派技能。用已安装的新版 `gemini-connect`，保留指定的隔离状态目录和测试环境。不加载项目 Python，不依赖 Gemini CLI。不输出密钥、URL、原始配置、探针答案或截图。
+仅验证接入，不启用或调用委派技能。用已安装的新版 `gemini-connect`，保留指定的隔离状态目录和测试环境。不加载项目 Python。不输出密钥、URL、原始配置、探针答案或截图。
 
 ## 只读检查
 

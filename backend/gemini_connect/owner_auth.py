@@ -18,7 +18,7 @@ from starlette.responses import HTMLResponse, RedirectResponse
 SCOPE = "mcp"
 LOCAL_MCP_PATH = "/mcp/local"
 LOCAL_CONNECTION_ID = "local-cli"
-LOCAL_CONNECTION_LABEL = "Gemini CLI (local)"
+LOCAL_CONNECTION_LABEL = "Local MCP"
 REMOTE_SECRET_CONNECTION_ID = "remote-secret"
 REMOTE_SECRET_CONNECTION_LABEL = "Gemini 客户端 · secret-url"
 TICKET = re.compile(r"(?:[A-Za-z0-9_-]{32}|[0-9a-f]{48})")

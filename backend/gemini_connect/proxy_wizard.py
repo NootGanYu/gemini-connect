@@ -429,7 +429,7 @@ def format_setup_summary(result: dict[str, Any], *, include_template: bool = Tru
     """Format a wizard result dictionary into concise human-readable terminal lines."""
     lines: list[str] = [
         f"Mode: {result['proxyMode']} (remote_enabled={result['remoteEnabled']}, auth={result['remoteAuth']})",
-        f"Local CLI MCP endpoint: {result['localMcpUrl']}",
+        f"Local MCP endpoint: {result['localMcpUrl']}",
     ]
     cf = result.get("cloudflared")
     if isinstance(cf, dict):
@@ -458,7 +458,7 @@ def format_setup_summary(result: dict[str, Any], *, include_template: bool = Tru
 
 
 _MODE_MENU = (
-    ("1", "none", "Local only (Gemini CLI on this machine)"),
+    ("1", "none", "Local MCP only (remote access off)"),
     ("2", "cloudflare_quick", "Cloudflare Quick Tunnel (zero-domain temporary HTTPS URL)"),
     ("3", "cloudflare_named", "Cloudflare Named Tunnel (fixed HTTPS domain + Tunnel Token)"),
     ("4", "self_hosted", "Self-hosted reverse proxy (Nginx or Caddy)"),

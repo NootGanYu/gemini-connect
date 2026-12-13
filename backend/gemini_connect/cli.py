@@ -436,7 +436,7 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
 
                 threading.Thread(target=watch_stop, daemon=True).start()
             try:
-                print(f"Local CLI MCP endpoint: {local_channel['url']}", flush=True)
+                print(f"Local MCP endpoint: {local_channel['url']}", flush=True)
                 if remote_enabled:
                     print(f"MCP endpoint: {origin}{_display_endpoint(mcp_path, secret_token)}", flush=True)
                 service.run(sockets=[listener])
@@ -1108,7 +1108,7 @@ def main(argv=None):
             serve.add_argument(
                 "--local-only",
                 action="store_true",
-                help="Run only the local Gemini CLI channel (/mcp/local) without exposing remote MCP",
+                help="Run only the local MCP channel (/mcp/local) with remote access disabled",
             )
         serve.add_argument(
             "--approval-wait",

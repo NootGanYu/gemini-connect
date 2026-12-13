@@ -725,7 +725,9 @@ class InteractiveAndCliSetupTests(unittest.TestCase):
             self.assertEqual(result["proxyMode"], "none")
             self.assertFalse(result["remoteEnabled"])
             self.assertEqual(gc_config.load_config(state)["proxy_mode"], "none")
-            self.assertTrue(any("/mcp/local" in line for line in lines))
+            self.assertTrue(any("Local MCP only" in line for line in lines))
+            self.assertIn(f"Local MCP endpoint: {result['localMcpUrl']}", lines)
+            self.assertIn("/mcp/local", result["localMcpUrl"])
 
     def test_interactive_setup_self_hosted_reprompts_invalid_origin_renders_caddy_and_probes(self):
         with tempfile.TemporaryDirectory() as tmp:

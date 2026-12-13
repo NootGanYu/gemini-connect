@@ -26,7 +26,7 @@ DISABLE_ENV = "GEMINI_CONNECT_NO_MACOS_APP"
 LAUNCHER_NAME = "gemini-connect-launcher"
 ICON_FILE = "AppIcon.icns"
 
-# iconutil 要求 .iconset 内使用固定文件名；数据源只有 256px，较大尺寸由 sips 放大。
+# iconutil 要求 .iconset 内使用固定文件名。优先从 1024px 原图生成 Retina 图标。
 _ICON_VARIANTS = (
     (16, "icon_16x16.png"),
     (32, "icon_16x16@2x.png"),
@@ -97,13 +97,15 @@ def _info_plist() -> dict:
 
 
 def _default_icon_source() -> Path | None:
-    candidates = (
-        state_dir() / "install" / "ui_assets" / "icons" / "icon-256.png",
-        Path(__file__).resolve().parents[2] / "extension" / "src" / "icons" / "icon-256.png",
+    directories = (
+        state_dir() / "install" / "ui_assets" / "icons",
+        Path(__file__).resolve().parents[2] / "extension" / "src" / "icons",
     )
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
+    for directory in directories:
+        for name in ("icon-1024.png", "icon-256.png"):
+            candidate = directory / name
+            if candidate.is_file():
+                return candidate
     return None
 
 

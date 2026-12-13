@@ -2,7 +2,7 @@
 
 [English](setup.md) · [项目概览](../README.zh-CN.md)
 
-除非另有说明，请在仓库根目录执行以下命令。要把 Gemini Web 当作 Subagent 使用，请从[主会话快速安装](../README.zh-CN.md#快速安装)开始。只在本机使用 Gemini CLI 时，[安装服务](#安装)后按[本机接入步骤](#本机-gemini-cli)操作即可。
+除非另有说明，请在仓库根目录执行以下命令。要把 Gemini Web 当作 Subagent 使用，请从[主会话快速安装](../README.zh-CN.md#快速安装)开始。当前项目基于上游 [Sword-New-New/Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge) 开发。
 
 ## 安装
 
@@ -22,29 +22,20 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Desktop -Shortcut
 
 安装后请重新打开终端，让更新后的 PATH 生效。可用选项包括 `-Desktop`、`-Shortcut`、`-Web`、`-ChromeId <ID>` 和 `-PythonExe <PATH>`。平台细节请查看安装脚本。可选插件另见 [Web 插件](../plugins/web/README.md)和 [Godot 插件](../plugins/godot/README.md)。Godot 插件包含 GoPeak 代码，详见[随附许可声明](../plugins/godot/gemini_bridge_godot/GOPEAK_LICENSE.txt)。
 
+### 确认安装与升级
+
+在终端运行 `gemini-connect --version` 和 `gemini-connect readiness --help`。如果 macOS 或 Linux 找不到命令，执行 `export PATH="$HOME/.local/bin:$PATH"`，再把这行加入 shell 启动文件。Windows 安装器会更新用户 PATH，请重新打开终端。
+
+升级时先让进行中的委派结束，停止服务，再从更新后的源码目录重新运行原安装命令。随后重启服务。使用扩展时还需[重新构建并加载扩展](#扩展权限与本地-skills)，刷新 Gemini 标签页。另行复制过的两个宿主 Skill 也要更新。
+
 ### 登记工作区
 
-直接使用 CLI 或远程接入时，在服务停止期间登记可信项目。把下面的路径换成项目目录。要保留现有默认项目，请省略 `--default`。macOS 上的接入 Skill 也能在本机确认授权时登记项目。
+直接从 Gemini 网页端或桌面端接入时，在服务停止期间登记可信项目。把下面的路径换成项目目录。要保留现有默认项目，请省略 `--default`。macOS 上的接入 Skill 也能在本机确认授权时登记项目。
 
 ```bash
 gemini-connect add /path/to/project --default
 gemini-connect projects
 ```
-
-## 本机 Gemini CLI
-
-在一个终端运行 `gemini-connect serve --local-only` 并保持运行。另开一个终端，配置 [Gemini CLI 本机连接](../backend/gemini_connect/cli_integration.py)。
-
-```bash
-gemini-connect cli install
-gemini-connect cli status
-```
-
-执行 `gemini-connect cli status --json`，看到 `in_sync=true` 说明配置一致。要验证实际连接，请新开 Gemini CLI 会话，让它调用 `file_access_scope` 确认登记项目。
-
-安装会向 `~/.gemini/settings.json` 合并一个 MCP 服务条目。本机 Bearer 令牌与远程凭证独立。要轮换令牌，运行 `gemini-connect cli install --rotate-token`。要移除配置，运行 `gemini-connect cli uninstall`。三个子命令均支持 `--settings-path`、`--server-name` 和 `--json`，只有 install 和 status 支持 `--port`。
-
-默认策略 `delegate_cli` 将交互确认交给 Gemini CLI。在接入页面切换为 `desktop_approval` 后，使用项目权限矩阵和桌面审批提示。工作区边界和敏感路径限制仍然生效。
 
 ## 远程代理与鉴权
 
@@ -80,7 +71,7 @@ gemini-connect serve
 
 配置向导及其 JSON 输出可能包含完整 MCP URL，请勿写入日志或截图。直接使用 Gemini 网页端或桌面端时，将 HTTPS 端点登记为自定义 MCP 应用，再到控制台授予该连接所需的项目权限。
 
-远程默认使用 `secret-url` 鉴权。请将完整 MCP URL 视为密码。共享令牌保存在 `secret_url.json`，在配置命令中加 `--rotate-secret` 可轮换。项目专属令牌用 `connector setup PROJECT --rotate` 轮换，随后在 Gemini 更新端点。自定义 `--secret` 接受 32 到 512 位字母、数字、下划线或连字符。可选的 `--auth oauth` 模式支持客户端配对和撤销。使用 `gemini-connect approve <code>` 或控制台确认显示的配对码。更改远程鉴权不会改变本机 CLI 令牌。不要公开状态文件或完整 URL。
+远程默认使用 `secret-url` 鉴权。请将完整 MCP URL 视为密码。共享令牌保存在 `secret_url.json`，在配置命令中加 `--rotate-secret` 可轮换。项目专属令牌用 `connector setup PROJECT --rotate` 轮换，随后在 Gemini 更新端点。自定义 `--secret` 接受 32 到 512 位字母、数字、下划线或连字符。可选的 `--auth oauth` 模式支持客户端配对和撤销。使用 `gemini-connect approve <code>` 或控制台确认显示的配对码。不要公开状态文件或完整 URL。
 
 ## 项目连接器与委派设置
 
@@ -144,7 +135,7 @@ macOS 的 Host 安装器还会注册 ego lite，Windows 和 Linux 上的 ego lit
 
 在 Gemini Web 灵动岛的**本地 Skills** 选择器中可插入一个或多个 Skill。草稿以 `/skill-name` 开头时，打开选择器会自动预选。发送前先核对文本。停用 Skill 会阻止后续通过 Skill 工具读取，历史消息仍保留。
 
-远程文件卡片通过 `web_file_cards` 设置为 `auto`、`on` 或 `off`。`auto` 模式下，活跃的扩展心跳会启用卡片。本机 CLI 通道不输出文件卡片。
+远程文件卡片通过 `web_file_cards` 设置为 `auto`、`on` 或 `off`。`auto` 模式下，活跃的扩展心跳会启用卡片。
 
 ## 开机自启与迁移
 

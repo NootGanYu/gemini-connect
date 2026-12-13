@@ -2,7 +2,7 @@
 
 [简体中文](setup.zh-CN.md) · [Project overview](../README.md)
 
-Run these commands from the repository root. For the full subagent walkthrough, start with [Claude Code or Codex Desktop](../README.md#quick-start). To use Gemini CLI on this computer, [install the service](#installation) and follow the [local steps](#local-gemini-cli).
+Run these commands from the repository root. For the full subagent walkthrough, start with [Claude Code or Codex Desktop](../README.md#quick-start). This project builds on [Sword-New-New/Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge).
 
 ## Installation
 
@@ -22,29 +22,20 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Desktop -Shortcut
 
 Open a new terminal after installation so the updated PATH takes effect. Available options include `-Desktop`, `-Shortcut`, `-Web`, `-ChromeId <ID>` and `-PythonExe <PATH>`. See the installer for platform details. Optional plugins have separate instructions in the [Web plugin](../plugins/web/README.md) and [Godot plugin](../plugins/godot/README.md). The Godot plugin incorporates GoPeak code under its [included notice](../plugins/godot/gemini_bridge_godot/GOPEAK_LICENSE.txt).
 
+### Verify and upgrade
+
+Run `gemini-connect --version` and `gemini-connect readiness --help`. On macOS and Linux, if the command is missing, run `export PATH="$HOME/.local/bin:$PATH"` and add it to your shell profile. On Windows, reopen the terminal after installation to pick up the PATH change.
+
+To upgrade, let active delegations finish, stop the service and rerun your installer from the updated source tree. Restart the service. If you use the extension, [rebuild and reload it](#extension-permissions-and-local-skills) and refresh Gemini tabs. Update any copies of the two host Skills separately.
+
 ### Register a workspace
 
-For direct CLI or remote access, register the directory while the service is stopped. Replace the sample path with a project you trust. Omit `--default` to keep an existing default. The macOS setup Skill can also register a project during local confirmation.
+For direct access from Gemini Web or Desktop, register the directory while the service is stopped. Replace the sample path with a project you trust. Omit `--default` to keep an existing default. The macOS setup Skill can also register a project during local confirmation.
 
 ```bash
 gemini-connect add /path/to/project --default
 gemini-connect projects
 ```
-
-## Local Gemini CLI
-
-Run `gemini-connect serve --local-only` in one terminal and leave it running. In another terminal, configure the [local Gemini CLI entry](../backend/gemini_connect/cli_integration.py).
-
-```bash
-gemini-connect cli install
-gemini-connect cli status
-```
-
-Look for `in_sync=true` in `gemini-connect cli status --json`. This checks the configuration. To test the connection, start a new Gemini CLI session and ask it to use `file_access_scope` to identify the registered project.
-
-Installation merges one MCP server entry into `~/.gemini/settings.json`. The local bearer token is separate from remote credentials. To rotate that token, run `gemini-connect cli install --rotate-token`. To remove the entry, use `gemini-connect cli uninstall`. The three subcommands support `--settings-path`, `--server-name` and `--json`. Only install and status accept `--port`.
-
-The default `delegate_cli` policy delegates interactive confirmation to Gemini CLI. Choose `desktop_approval` in the Connect view to use the project policy matrix and desktop approval prompts instead. Workspace boundaries and sensitive-path restrictions still apply.
 
 ## Remote proxy and authentication
 
@@ -80,7 +71,7 @@ For a temporary remote session, use `gemini-connect setup --mode cloudflare_quic
 
 The wizard and its JSON output may contain a complete MCP URL. Keep the output out of logs and screenshots. For direct Web or Desktop use, register the HTTPS endpoint as a custom MCP app in your client, then grant that connection the required project permissions in the console.
 
-The default remote authentication mode is `secret-url`. Treat the entire MCP URL as a password. The shared token is stored in `secret_url.json` and can be rotated by adding `--rotate-secret` to your setup command. Use `connector setup PROJECT --rotate` for a project token and update the endpoint in Gemini. A custom `--secret` accepts 32–512 letters, digits, underscores or hyphens. The optional `--auth oauth` mode supports client pairing and revocation. Approve a displayed pairing code with `gemini-connect approve <code>` or in the console. Changing remote authentication does not change the local CLI token. Avoid publishing state files or full URLs.
+The default remote authentication mode is `secret-url`. Treat the entire MCP URL as a password. The shared token is stored in `secret_url.json` and can be rotated by adding `--rotate-secret` to your setup command. Use `connector setup PROJECT --rotate` for a project token and update the endpoint in Gemini. A custom `--secret` accepts 32–512 letters, digits, underscores or hyphens. The optional `--auth oauth` mode supports client pairing and revocation. Approve a displayed pairing code with `gemini-connect approve <code>` or in the console. Avoid publishing state files or full URLs.
 
 ## Project connectors and delegation settings
 
@@ -144,7 +135,7 @@ Local Skills are disabled by default and require project read permission. The pa
 
 In Gemini Web, use the overlay's **Local Skills** picker to insert one or more Skills. Starting a draft with `/skill-name` preselects it when the picker opens. Check the text before sending. Disabling a Skill blocks future reads through its tools and leaves existing messages intact.
 
-Remote file cards use `web_file_cards` set to `auto`, `on` or `off`. In `auto`, an active extension heartbeat enables them. The local CLI channel does not emit file cards.
+Remote file cards use `web_file_cards` set to `auto`, `on` or `off`. In `auto`, an active extension heartbeat enables them.
 
 ## Autostart and migration
 
