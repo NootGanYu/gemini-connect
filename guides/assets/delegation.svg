@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 948 236" width="948" height="236" role="img" aria-labelledby="title description">
+  <title id="title">Gemini Connect delegation loop</title>
+  <desc id="description">Claude Code or Codex Desktop delegates a task to Gemini Web. Gemini uses MCP tools in the selected Git worktree and reports back. The host can request up to two revisions in the same chat.</desc>
+  <defs>
+    <linearGradient id="sky" x2="1" y2="1">
+      <stop stop-color="#101d37"/>
+      <stop offset="1" stop-color="#0b1120"/>
+    </linearGradient>
+    <linearGradient id="star" x2="1" y2="1">
+      <stop stop-color="#b2d9ff"/>
+      <stop offset="0.55" stop-color="#72acff"/>
+      <stop offset="1" stop-color="#ae91ff"/>
+    </linearGradient>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.85" fill="#adc9ff" opacity=".15"/>
+    </pattern>
+  </defs>
+  <rect width="948" height="236" rx="18" fill="url(#sky)"/>
+  <rect width="948" height="236" rx="18" fill="url(#grid)"/>
+  <g fill="#131f35" stroke="#344665" stroke-width="1.4">
+    <rect x="24" y="29" width="196" height="132" rx="15"/>
+    <rect x="408" y="29" width="174" height="132" rx="15" fill="#172b4b" stroke="#5989d2"/>
+    <rect x="736" y="29" width="188" height="132" rx="15"/>
+  </g>
+  <g fill="none" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="#a4bcff" d="M110 52h24a5 5 0 0 1 5 5v19a5 5 0 0 1-5 5h-24a5 5 0 0 1-5-5V57a5 5 0 0 1 5-5ZM113 61l5 5-5 5m10 0h7"/>
+    <path stroke="#7fe2ce" d="M810 75V56q0-4 4-4h10l6 6h16q4 0 4 4v13q0 4-4 4h-32q-4 0-4-4ZM811 64h38"/>
+  </g>
+  <path fill="url(#star)" d="M495 44Q498 63 517 66Q498 69 495 88Q492 69 473 66Q492 63 495 44Z"/>
+  <circle cx="495" cy="66" r="2.2" fill="white"/>
+  <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif" text-anchor="middle" font-size="19" font-weight="600" fill="#f3f7ff">
+    <text x="122" y="111">Claude Code</text>
+    <text x="122" y="137">Codex Desktop</text>
+    <text x="495" y="111">Gemini Web</text>
+    <text x="830" y="111">Workspace</text>
+    <g font-size="16" font-weight="400" fill="#bdcde7">
+      <text x="495" y="136">Task mode</text>
+      <text x="830" y="136">Git worktree</text>
+    </g>
+  </g>
+  <g fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="#90b9ff" d="M221 75h180m-8-6 8 6-8 6"/>
+    <path stroke="#7fe2ce" d="M407 116H227m8-6-8 6 8 6M590 95h138m-8-6 8 6-8 6M598 89l-8 6 8 6"/>
+    <path stroke="#c7abff" stroke-dasharray="5 6" d="M122 162v20q0 16 16 16h341q16 0 16-16v-14"/>
+    <path stroke="#c7abff" d="M489 175l6-8 6 8"/>
+  </g>
+  <rect x="241" y="181" width="136" height="34" rx="17" fill="#282440" stroke="#55487a"/>
+  <g text-anchor="middle" font-family="ui-monospace,'SFMono-Regular',Consolas,'Liberation Mono',monospace" font-size="15">
+    <text fill="#a8caff" x="314" y="60">delegate</text>
+    <text fill="#88edd8" x="314" y="141">report_task_done</text>
+    <text fill="#88edd8" x="659" y="78">MCP</text>
+    <text fill="#c6d5ee" x="659" y="122">files · Git</text>
+    <text fill="#d6c0ff" x="309" y="203">rework × 2</text>
+    <text fill="#b7c8e2" x="728" y="203">accept  /  rework  /  takeover</text>
+  </g>
+</svg>
