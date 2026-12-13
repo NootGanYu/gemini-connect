@@ -67,6 +67,58 @@ DESKTOP_RUNTIME_ASSETS = (
 
 
 class DesktopUiTests(unittest.TestCase):
+    def test_macos_uses_shared_loop_and_high_resolution_dock_icon(self):
+        webview, tray, appkit, helper = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+        modules = {"webview": webview, "pystray": tray, "AppKit": appkit, "PyObjCTools": helper}
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(sys.modules, modules),
+            patch("gemini_connect.desktop_ui.sys.platform", "darwin"),
+            patch("gemini_connect.desktop_ui.LocalStaticAssetServer"),
+            patch("gemini_connect.desktop_ui._load_tray_image") as load_image,
+            patch("gemini_connect.desktop_ui.ApprovalWatcher") as watcher,
+        ):
+            directory = Path(tmp)
+            save_ui_lang_pref(directory, "en")
+            tray_icon = tray.Icon.return_value
+
+            def start(setup, **kwargs):
+                self.assertEqual(Path(kwargs["icon"]), resolve_ui_dir() / "icons" / "icon-1024.png")
+                tray_icon.run_detached.assert_called_once()
+                self.assertIs(tray_icon.visible, True)
+                self.assertIs(tray.Icon.call_args.kwargs["darwin_nsapplication"], appkit.NSApplication.sharedApplication())
+                self.assertIs(tray.Icon.call_args.args[1], load_image.return_value)
+                setup()
+                save_ui_lang_pref(directory, "zh-CN")
+                watcher.call_args.kwargs["on_tick"]()
+                helper.AppHelper.callAfter.assert_called_once_with(tray_icon.update_menu)
+
+            webview.start.side_effect = start
+            run_desktop_companion(directory)
+            tray_icon.run.assert_not_called()
+            tray_icon.stop.assert_not_called()
+            self.assertIs(tray_icon.visible, False)
+
+    def test_macos_tray_failure_never_strands_a_hidden_window(self):
+        webview, tray = MagicMock(), MagicMock()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(sys.modules, {"webview": webview, "pystray": tray, "PyObjCTools": MagicMock(), "AppKit": MagicMock()}),
+            patch("gemini_connect.desktop_ui.sys.platform", "darwin"),
+            patch("gemini_connect.desktop_ui.LocalStaticAssetServer"),
+            patch("gemini_connect.desktop_ui._load_tray_image"),
+            patch("gemini_connect.desktop_ui.ApprovalWatcher"),
+        ):
+            webview.start.side_effect = lambda setup, **_kwargs: setup()
+            tray.Icon.side_effect = RuntimeError("no status item")
+            with self.assertLogs("gemini_connect.desktop_ui", level="WARNING"):
+                run_desktop_companion(Path(tmp), start_hidden=True)
+            webview.create_window.return_value.show.assert_called_once()
+            tray.Icon.reset_mock()
+            run_desktop_companion(Path(tmp), use_tray=False, start_hidden=True)
+            tray.Icon.assert_not_called()
+            self.assertFalse(webview.create_window.call_args.kwargs["hidden"])
+
     def test_running_tray_refreshes_after_native_language_change(self):
         webview = MagicMock()
         tray = MagicMock()

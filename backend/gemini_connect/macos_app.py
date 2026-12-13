@@ -98,6 +98,7 @@ def _info_plist() -> dict:
 
 def _default_icon_source() -> Path | None:
     directories = (
+        Path(__file__).resolve().parent / "ui_assets" / "icons",
         state_dir() / "install" / "ui_assets" / "icons",
         Path(__file__).resolve().parents[2] / "extension" / "src" / "icons",
     )

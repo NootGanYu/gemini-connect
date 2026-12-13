@@ -1013,6 +1013,9 @@ function makeDoc(...cards) {
   assert.equal(bar.getAttribute("data-island-compact"), "false", "点击后灵动岛应展开");
   assert.equal(bar.querySelector(".gc-island-extra")?.getAttribute("aria-hidden"), "false", "展开后右侧抽屉区应显露");
   assert.ok(bar.querySelector(".gc-bar-right"), "展开后应显示右侧按钮栏");
+  const mark = extraEl.querySelector(".gc-status-mark");
+  assert.equal(mark?.querySelector("img")?.getAttribute("src"), homeTransport.iconUrl);
+  assert.equal(mark?.querySelector(".gc-dot")?.getAttribute("data-s"), "ready");
   assert.equal(bar.querySelector('[data-action="open-records"]'), null, "底栏已移除重复的最近记录时钟按钮");
   assert.ok(bar.querySelector('[data-action="open-settings"]') && bar.textContent.includes("pwqa"), "展开后应显示项目权限设置入口");
   const expandedWidth = parseFloat(getHomeHost().style.width);

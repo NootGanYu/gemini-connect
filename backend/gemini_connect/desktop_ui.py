@@ -1,4 +1,4 @@
-"""独立桌面审批伴侣（Windows WebView2 + 系统托盘），用于配合官方 Gemini 桌面客户端。
+"""独立桌面审批伴侣与系统托盘，用于配合官方 Gemini 桌面客户端。
 
 安全模型：
 - 仅使用 127.0.0.1 随机端口提供只读前端静态资源（HTML/JS/CSS/SVG/PNG）；
@@ -2151,16 +2151,13 @@ def run_desktop_companion(
     except ImportError as exc:
         raise ValueError(t("desktop.missing_dependencies", directory=directory)) from exc
 
-    # macOS 上 pystray 的 NSStatusBar 必须在主线程创建，而主线程已被 pywebview
-    # 的 Cocoa 事件循环占用，因此退化为仅窗口模式（关闭即退出）。
-    if sys.platform == "darwin" and use_tray:
-        use_tray = False
-        start_hidden = False
-
+    macos = sys.platform == "darwin"
     _set_windows_app_user_model_id()
 
     ui_dir = resolve_ui_dir(directory=directory)
-    window_icon = _resolve_window_icon(ui_dir, directory)
+    # Cocoa 会用 webview.start 的图标覆盖 .app 的 Dock 图标。
+    retina_icon = ui_dir / "icons" / "icon-1024.png"
+    window_icon = str(retina_icon) if macos and retina_icon.is_file() else _resolve_window_icon(ui_dir, directory)
     assets = LocalStaticAssetServer(ui_dir)
     assets.start()
 
@@ -2185,7 +2182,7 @@ def run_desktop_companion(
     def notify_info(message: str):
         """Tray 菜单反馈：气泡优先，失败时直接弹窗提示。"""
         icon = tray_holder["icon"]
-        if icon is not None and icon.visible:
+        if icon is not None and icon.visible and not macos:
             try:
                 icon.notify(message, "Gemini Connect")
                 return
@@ -2224,7 +2221,7 @@ def run_desktop_companion(
             return
         exiting.set()
         watcher.stop()
-        if tray_holder["icon"] is not None:
+        if tray_holder["icon"] is not None and not macos:
             try:
                 tray_holder["icon"].stop()
             except Exception:
@@ -2240,7 +2237,8 @@ def run_desktop_companion(
             pass
 
     def on_closing():
-        if use_tray and not exiting.is_set() and tray_holder["icon"] is not None:
+        # Cocoa 的退出请求也会进入此事件。沿用 Mac 关闭即退出的行为。
+        if not macos and use_tray and not exiting.is_set() and tray_holder["icon"] is not None:
             try:
                 window.hide()
             except Exception:
@@ -2260,7 +2258,12 @@ def run_desktop_companion(
         lang = resolve_lang(load_ui_lang_pref(directory))
         icon = tray_holder["icon"]
         if icon is not None and icon.visible and tray_lang != lang:
-            icon.update_menu()
+            if macos:
+                from PyObjCTools import AppHelper
+
+                AppHelper.callAfter(icon.update_menu)
+            else:
+                icon.update_menu()
             tray_lang = lang
         title = t("desktop.window_title", lang=lang)
         if window.events.loaded.is_set() and window.title != title:
@@ -2319,31 +2322,67 @@ def run_desktop_companion(
             key = "desktop.tray_stop_service" if running else "desktop.tray_start_service"
             return t(key, lang=lang)
 
+        def tray_action(callback):
+            if not macos:
+                return callback
+
+            # Cocoa 在主线程派发菜单点击。等待 WebView 回调或服务启停会阻塞这个线程。
+            from PyObjCTools import AppHelper
+
+            def perform(icon, item):
+                try:
+                    callback(icon, item)
+                finally:
+                    if not exiting.is_set():
+                        AppHelper.callAfter(icon.update_menu)
+
+            def dispatch(icon, item):
+                threading.Thread(target=perform, args=(icon, item), daemon=True).start()
+
+            return dispatch
+
         items = [
-            pystray.MenuItem(label("desktop.tray_open_console"), lambda _i, _m: show_window(), default=True),
-            pystray.MenuItem(label("desktop.tray_copy_mcp_url"), copy_endpoint_action),
+            pystray.MenuItem(label("desktop.tray_open_console"), tray_action(lambda _i, _m: show_window()), default=True),
+            pystray.MenuItem(label("desktop.tray_copy_mcp_url"), tray_action(copy_endpoint_action)),
         ]
         if controller is not None:
-            items.append(pystray.MenuItem(service_label, toggle_service_action))
+            items.append(pystray.MenuItem(service_label, tray_action(toggle_service_action)))
         items.extend([
             pystray.MenuItem(
                 label("desktop.tray_pin_window"),
-                toggle_pin_action,
+                tray_action(toggle_pin_action),
                 checked=lambda _item: api.user_pinned,
             ),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem(label("desktop.tray_quit"), lambda _i, _m: shutdown_all()),
+            pystray.MenuItem(label("desktop.tray_quit"), tray_action(lambda _i, _m: shutdown_all())),
         ])
         menu = pystray.Menu(*items)
-        icon = pystray.Icon("gemini-connect", _load_tray_image(ui_dir), "Gemini Connect", menu)
+        args = ("gemini-connect", _load_tray_image(ui_dir), "Gemini Connect", menu)
+        if macos:
+            from AppKit import NSApplication
+
+            # pywebview 驱动 Cocoa 事件循环。NSStatusItem 的创建和显示都要在主线程。
+            icon = pystray.Icon(*args, darwin_nsapplication=NSApplication.sharedApplication())
+            icon.run_detached(setup=lambda _icon: None)
+            icon.visible = True
+        else:
+            icon = pystray.Icon(*args)
+            threading.Thread(target=icon.run, daemon=True).start()
         tray_holder["icon"] = icon
-        threading.Thread(target=icon.run, daemon=True).start()
 
     def on_loaded():
         watcher.start()
-        start_tray()
+        if not macos:
+            start_tray()
+        if start_hidden and use_tray and tray_holder["icon"] is None:
+            show_window()
 
     try:
+        if macos and use_tray:
+            try:
+                start_tray()
+            except Exception:
+                logger.warning("macOS status item unavailable", exc_info=True)
         webview.start(
             on_loaded,
             gui="edgechromium" if sys.platform == "win32" else None,
@@ -2354,7 +2393,11 @@ def run_desktop_companion(
         watcher.stop()
         if tray_holder["icon"] is not None:
             try:
-                tray_holder["icon"].stop()
+                if macos:
+                    # stop() 会停止共享的 NSApplication 事件循环。
+                    tray_holder["icon"].visible = False
+                else:
+                    tray_holder["icon"].stop()
             except Exception:
                 pass
         assets.stop()

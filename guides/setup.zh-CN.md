@@ -28,6 +28,10 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Desktop -Shortcut
 
 升级时先让进行中的委派结束，停止服务，再从更新后的源码目录重新运行原安装命令。随后重启服务。使用扩展时还需[重新构建并加载扩展](#扩展权限与本地-skills)，刷新 Gemini 标签页。另行复制过的两个宿主 Skill 也要更新。
 
+使用本地打包的安装 ZIP 时，解压后在根目录运行上方对应平台的安装命令。压缩包内的 `dist/chromium/` 和 `dist/firefox/` 已经构建完成。更新时在浏览器扩展管理页重新加载扩展，再刷新 Gemini 页面。
+
+macOS 菜单栏和 Windows 系统托盘的图标由桌面伴侣提供。已有服务运行时，执行 `gemini-connect desktop --start-hidden` 可只显示状态栏图标，通过菜单打开控制台。`--no-tray` 可关闭此图标。单独运行 `serve` 只启动服务。
+
 ### 登记工作区
 
 直接从 Gemini 网页端或桌面端接入时，在服务停止期间登记可信项目。把下面的路径换成项目目录。要保留现有默认项目，请省略 `--default`。macOS 上的接入 Skill 也能在本机确认授权时登记项目。
@@ -163,6 +167,8 @@ gemini-connect onboard plan --json
 其他命令包括 `init`、`add`、`remove`、`projects`、`serve`、`tunnel`、`app`、`desktop`、`setup` 和 `install-host`。执行 `gemini-connect <command> --help` 查看当前选项。`serve` 默认隐藏端点中的令牌。`GEMINI_CONNECT_SHOW_SECRET_ENDPOINT=1` 会显示完整地址，请避免在共享日志中使用。
 
 ## 开发与验证
+
+要用同一份图标生成桌面安装 ZIP、独立 wheel 和两种浏览器扩展包，请安装 Git、Node.js 和 uv，然后在 Git 工作区根目录执行 `python3 scripts/build_bundle.py`。脚本读取 Git 已跟踪文件的当前内容，核对图标后把产物写入 `dist/`。
 
 在 macOS 或 Linux 上，从全新检出的仓库创建开发环境并安装后端依赖。无需登录 Gemini 即可运行首页示例对应的回归测试。
 

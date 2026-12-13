@@ -2216,12 +2216,6 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
   line-height: 20px;
   flex: none;
 }
-.gc-bar[data-island="true"] .gc-brand-pill img,
-.gc-bar[data-island="true"] .gc-brand-pill svg {
-  width: 15px;
-  height: 15px;
-  flex: none;
-}
 
 /* 顶部灵动岛右侧抽屉区：展开时向外滑出显露，收回时留在 DOM 内向内滑回并淡出，绝不瞬间消失 */
 .gc-bar[data-island="true"] .gc-island-extra {
@@ -2365,6 +2359,21 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
   flex: none;
 }
 
+.gc-status-mark {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-right: 2px;
+}
+.gc-status-mark img { width: 100%; height: 100%; }
+.gc-status-mark .gc-dot {
+  position: absolute;
+  bottom: 0;
+  right: -1px;
+  outline: 1px solid var(--bg);
+}
 .gc-dot {
   width: 6px;
   height: 6px;
@@ -8789,6 +8798,12 @@ export function mountGeminiConnectOverlay({
       "data-s": dotState,
       "data-absorb": dotAbsorbing ? "true" : null,
     });
+    const statusMark = transport.iconUrl
+      ? el("span", { class: "gc-status-mark" }, [
+          el("img", { src: transport.iconUrl, alt: "", draggable: "false" }),
+          statusDotEl,
+        ])
+      : statusDotEl;
     const statusTextEl =
       svcState === "offline"
         ? el("span", { style: "color:var(--warn);font-weight:450;", text: tr("overlay.barOffline") })
@@ -9102,7 +9117,7 @@ export function mountGeminiConnectOverlay({
       const brandPill = el("span", { class: "gc-brand-pill", title: brandTitle }, [
         el("span", { text: "Gemini Connect" }),
       ]);
-      const extraChildren = [statusDotEl, statusTextEl, ...midExtras];
+      const extraChildren = [statusMark, statusTextEl, ...midExtras];
       if (right.children.length > 0) {
         extraChildren.push(el("span", { class: "gc-island-sep", "aria-hidden": "true" }), right);
       }
@@ -9160,7 +9175,7 @@ export function mountGeminiConnectOverlay({
           "aria-label": canOpenRecordsFromBar ? tr("overlay.viewRecords") : null,
         },
         [
-          el("span", { class: "gc-brand-pill" }, [statusDotEl, statusTextEl]),
+          el("span", { class: "gc-brand-pill" }, [statusMark, statusTextEl]),
           ...midExtras,
           idleHint,
         ]

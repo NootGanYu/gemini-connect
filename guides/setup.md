@@ -28,6 +28,10 @@ Run `gemini-connect --version` and `gemini-connect readiness --help`. On macOS a
 
 To upgrade, let active delegations finish, stop the service and rerun your installer from the updated source tree. Restart the service. If you use the extension, [rebuild and reload it](#extension-permissions-and-local-skills) and refresh Gemini tabs. Update any copies of the two host Skills separately.
 
+For a locally built installer ZIP, extract it and run the installation command for your platform from its root. The bundle includes ready-to-load extensions in `dist/chromium/` and `dist/firefox/`. After an upgrade, reload the extension in your browser and refresh Gemini tabs.
+
+The desktop companion provides the macOS menu bar and Windows system tray icons. With the service already running, launch `gemini-connect desktop --start-hidden` to show the icon and open the console from its menu. Use `--no-tray` to disable the icon. Running `serve` alone starts only the service.
+
 ### Register a workspace
 
 For direct access from Gemini Web or Desktop, register the directory while the service is stopped. Replace the sample path with a project you trust. Omit `--default` to keep an existing default. The macOS setup Skill can also register a project during local confirmation.
@@ -163,6 +167,8 @@ gemini-connect onboard plan --json
 Other commands include `init`, `add`, `remove`, `projects`, `serve`, `tunnel`, `app`, `desktop`, `setup` and `install-host`. Run `gemini-connect <command> --help` for current options. `serve` redacts the secret endpoint by default. `GEMINI_CONNECT_SHOW_SECRET_ENDPOINT=1` reveals it, so avoid using that setting in shared logs.
 
 ## Development and verification
+
+To build the desktop installer ZIP, standalone wheel and both browser packages from the same icons, install Git, Node.js and uv. Run `python3 scripts/build_bundle.py` from the root of a Git checkout. The script packages the current contents of tracked files, checks the icons and writes the artifacts to `dist/`.
 
 From a clean checkout on macOS or Linux, create a development environment with the backend dependencies. Run the focused test from the README without a Gemini account.
 

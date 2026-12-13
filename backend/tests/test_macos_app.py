@@ -22,6 +22,20 @@ class MacosAppTests(unittest.TestCase):
             (icons / "icon-1024.png").touch()
             self.assertEqual(macos_app._default_icon_source(), icons / "icon-1024.png")
 
+    def test_wheel_uses_its_own_icon_even_after_an_older_desktop_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            package = root / "site-packages" / "gemini_connect"
+            bundled = package / "ui_assets" / "icons" / "icon-1024.png"
+            old = root / "install" / "ui_assets" / "icons" / "icon-256.png"
+            for icon in (bundled, old):
+                icon.parent.mkdir(parents=True)
+                icon.touch()
+            with patch.object(macos_app, "__file__", str(package / "macos_app.py")), patch.object(
+                macos_app, "state_dir", return_value=root
+            ):
+                self.assertEqual(macos_app._default_icon_source(), bundled.resolve())
+
     def test_ensure_app_builds_launcher_and_info_plist(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
             app = macos_app.ensure_app(
