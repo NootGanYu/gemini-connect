@@ -65,7 +65,7 @@ gemini-connect setup --mode self_hosted --origin https://mcp.example.com --templ
 gemini-connect serve
 ```
 
-Check `https://mcp.example.com/healthz` on your domain after startup. A successful response verifies routing. The [setup Skill](../.claude/skills/jinlong-gemini-init/SKILL.md) separately verifies workspace access and completion delivery.
+Check `https://mcp.example.com/healthz` on your domain after startup. A successful response verifies routing. The [setup Skill](../skills/gemini-init/SKILL.md) separately verifies workspace access and completion delivery.
 
 ### Temporary access
 
@@ -79,7 +79,7 @@ The default remote authentication mode is `secret-url`. Treat the entire MCP URL
 
 ## Project connectors and delegation settings
 
-The [initialization Skill](../.claude/skills/jinlong-gemini-init/README.md) uses Ego by default. It verifies the project-specific endpoint and a real read before marking the workspace ready. The [delegation Skill](../.claude/skills/subagent2gemini/README.md) uses that proof and the original host's notification channel. Copy the two complete Skill folders from the repository as shown in [Choose your host](../README.md#2-choose-your-host). The desktop installer only bundles the separate local code Skill.
+The [initialization Skill](../skills/gemini-init/README.md) uses Ego by default. It verifies the project-specific endpoint and a real read before marking the workspace ready. The [delegation Skill](../skills/subagent2gemini/README.md) uses that proof and the original host's notification channel. Copy the two complete Skill folders from the repository as shown in [Choose your host](../README.md#2-choose-your-host). The desktop installer only bundles the separate local code Skill.
 
 **Platform limits.** The integrated first-use authorization dialog is implemented on macOS. On other platforms, set up permissions manually if prompted. The probe requires safe file operations including `O_NOFOLLOW` and `O_DIRECTORY`. If it reports `safe_probe_unavailable`, this environment cannot complete the verified flow.
 
@@ -115,7 +115,7 @@ gemini-connect delegate --browser cdp --project my-project --json \
 
 CDP can reuse a project's tab. Use `--fresh-tab` for a separate tab or `--new-chat` for a new conversation in the same tab. `--no-wait` queues only and `--no-browser` prints a trigger for manual use. `--acceptance` executes a local shell command. Only supply checks you trust.
 
-For host-driven review, follow the [receipt protocol](../.claude/skills/subagent2gemini/references/receipts.md). Use the original request for recovery after a lost notification. Do not combine receipt-based jobs with standalone `--continue` or `--finish`. If the original conversation cannot be verified, stop before resending.
+For host-driven review, follow the [receipt protocol](../skills/subagent2gemini/references/gemini-connect-delegate.md). Use the original request for recovery after a lost notification. Do not combine receipt-based jobs with standalone `--continue` or `--finish`. If the original conversation cannot be verified, stop before resending.
 
 ## Extension, permissions and local Skills
 

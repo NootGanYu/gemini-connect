@@ -65,7 +65,7 @@ gemini-connect setup --mode self_hosted --origin https://mcp.example.com --templ
 gemini-connect serve
 ```
 
-启动后，用自己的域名访问 `https://mcp.example.com/healthz` 确认路由可达。工作区访问和完成通知由[接入 Skill](../.claude/skills/jinlong-gemini-init/SKILL.md) 另行验证。
+启动后，用自己的域名访问 `https://mcp.example.com/healthz` 确认路由可达。工作区访问和完成通知由[接入 Skill](../skills/gemini-init/SKILL.md) 另行验证。
 
 ### 临时接入
 
@@ -79,7 +79,7 @@ gemini-connect serve
 
 ## 项目连接器与委派设置
 
-[接入 Skill](../.claude/skills/jinlong-gemini-init/README.md) 默认使用 Ego，核对项目专属端点并验证实际读取能力。[委派 Skill](../.claude/skills/subagent2gemini/README.md) 使用这份验证记录和原宿主的通知通道。请按[选择主会话](../README.zh-CN.md#2-选择主会话)的说明复制两个完整的技能目录。桌面安装器只附带独立的本地代码 Skill。
+[接入 Skill](../skills/gemini-init/README.md) 默认使用 Ego，核对项目专属端点并验证实际读取能力。[委派 Skill](../skills/subagent2gemini/README.md) 使用这份验证记录和原宿主的通知通道。请按[选择主会话](../README.zh-CN.md#2-选择主会话)的说明复制两个完整的技能目录。桌面安装器只附带独立的本地代码 Skill。
 
 **平台限制。** 首次授权的集成弹窗目前在 macOS 上实现。其他平台出现提示时，需手动配置权限。临时文件验证依赖 `O_NOFOLLOW` 和 `O_DIRECTORY` 等安全文件操作。如遇 `safe_probe_unavailable`，当前环境无法完成这项验证。
 
@@ -115,7 +115,7 @@ gemini-connect delegate --browser cdp --project my-project --json \
 
 CDP 可以复用项目标签页。`--fresh-tab` 另开标签页，`--new-chat` 在原标签页开启新对话。`--no-wait` 只入队，`--no-browser` 输出可手动发送的触发提示词。`--acceptance` 会执行本地 shell 命令，请只提供可信的检查。
 
-主会话验收请按[回执流程](../.claude/skills/subagent2gemini/references/receipts.md)操作。通知丢失时按原请求恢复。回执任务不能与独立的 `--continue` 或 `--finish` 混用。无法确认原对话时先停下，避免重发。
+主会话验收请按[回执流程](../skills/subagent2gemini/references/gemini-connect-delegate.md)操作。通知丢失时按原请求恢复。回执任务不能与独立的 `--continue` 或 `--finish` 混用。无法确认原对话时先停下，避免重发。
 
 ## 扩展、权限与本地 Skills
 

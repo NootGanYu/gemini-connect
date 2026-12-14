@@ -51,23 +51,23 @@ Leave the service running. Open `gemini-connect desktop` in another terminal to 
 
 ### 2. Choose your host
 
-The desktop installer sets up the app. Install the two host Skills separately from [`.claude/skills/`](.claude/skills/). Keep the complete `jinlong-gemini-init` and `subagent2gemini` folders, including `references/`. Open the target project at its root in a new session.
+The desktop installer sets up the app. Install the two host Skills separately from [`skills/`](skills/). Keep the complete `gemini-init` and `subagent2gemini` folders, including `references/`. Open the target project at its root in a new session.
 
 | Host | Where to put the Skills | How results come back |
 | --- | --- | --- |
-| [Claude Code](https://code.claude.com/docs/en/skills) | Already available in this checkout. For another project, copy both folders into its `.claude/skills/`. | [Background task notifications](.claude/skills/subagent2gemini/references/claude-code.md) |
-| [Codex Desktop](https://developers.openai.com/codex/skills/) | Copy both folders into the target project's `.agents/skills/`. Run `gemini-connect codex doctor` from the Codex session to check queue support. | [Original-thread delivery](.claude/skills/subagent2gemini/references/codex.md) |
+| [Claude Code](https://code.claude.com/docs/en/skills) | Copy both folders from this repository's `skills/` into `.claude/skills/`. For another project, copy them into its `.claude/skills/`. | [Background task notifications](skills/subagent2gemini/references/gemini-connect-delegate.md) |
+| [Codex Desktop](https://developers.openai.com/codex/skills/) | Copy both folders into the target project's `.agents/skills/`. Run `gemini-connect codex doctor` from the Codex session to check queue support. | [Original-thread delivery](skills/subagent2gemini/references/gemini-connect-delegate.md) |
 
 ### 3. Verify the round trip
 
-Send the following in Claude Code, or start it with `$jinlong-gemini-init` in Codex Desktop.
+Send the following in Claude Code, or start it with `$gemini-init` in Codex Desktop.
 
 ```text
-/jinlong-gemini-init Verify read-only access for this project using a random
+/gemini-init Verify read-only access for this project using a random
 temporary file. Confirm that the reply reaches this session.
 ```
 
-Review the project and permissions in the local prompt. The [setup Skill](.claude/skills/jinlong-gemini-init/SKILL.md) checks the connector, has Gemini read a temporary file, verifies the completion notification and cleans up. Look for `status=ready`, `workspaceReady=true` and `hostResumeVerified=true`. Then [try the review](#try-it-on-this-repository). [Setup examples in Chinese](.claude/skills/jinlong-gemini-init/README.md)
+Review the project and permissions in the local prompt. The [setup Skill](skills/gemini-init/SKILL.md) checks the connector, has Gemini read a temporary file, verifies the completion notification and cleans up. Look for `status=ready`, `workspaceReady=true` and `hostResumeVerified=true`. Then [try the review](#try-it-on-this-repository). [Setup examples in Chinese](skills/gemini-init/README.md)
 
 > **What leaves your machine?** Gemini receives the task, project metadata and the contents returned by tools. The probe uses random data, but the read grant covers the project. Start with a project you can share. Keep connector URLs private. Ask for a separate write check before delegating edits.
 
@@ -99,7 +99,7 @@ The browser sends a short trigger. The task and its structured report travel thr
 | **Report** | Gemini calls `report_task_done`. Claude Code gets a background task notification. Codex Desktop queues a job ID and a one-time ticket in the original thread. The host retrieves the result from the local task store. |
 | **Review** | The host checks citations, diffs or tests. It can accept once, request up to two revisions in the same chat, or take over. A duplicate notification does not authorize a second integration. |
 
-The [delegation Skill](.claude/skills/subagent2gemini/SKILL.md) is opt-in for the current session. It handles one task per project at a time. Send `/subagent2gemini off` or `$subagent2gemini off` to stop new assignments and revisions. The host still handles any outstanding report. [More examples in Chinese](.claude/skills/subagent2gemini/README.md)
+The [delegation Skill](skills/subagent2gemini/SKILL.md) is opt-in for the current session. It handles one task per project at a time. Send `/subagent2gemini off` or `$subagent2gemini off` to stop new assignments and revisions. The host still handles any outstanding report. [More examples in Chinese](skills/subagent2gemini/README.md)
 
 ## More ways to use Gemini Connect
 
@@ -111,7 +111,7 @@ The [delegation Skill](.claude/skills/subagent2gemini/SKILL.md) is opt-in for th
 | [Desktop Companion and browser extension](guides/setup.md#extension-permissions-and-local-skills) | Review a proposed diff or command, stop running work, inspect the activity log and reveal files from Gemini Web. |
 | [Web preview](plugins/web/README.md) · [Godot](plugins/godot/README.md) | Inspect a local web app at mobile and desktop sizes, or run a Godot project and inspect runtime logs with optional plugins. |
 
-**For contributors** · [Run the checks](guides/setup.md#development-and-verification) · [CI](https://github.com/NootGanYu/gemini-connect/actions/workflows/check.yml) · [Receipt protocol](.claude/skills/subagent2gemini/references/receipts.md) · [Troubleshooting](guides/setup.md#diagnostics-and-command-reference)
+**For contributors** · [Run the checks](guides/setup.md#development-and-verification) · [CI](https://github.com/NootGanYu/gemini-connect/actions/workflows/check.yml) · [Receipt protocol](skills/subagent2gemini/references/gemini-connect-delegate.md) · [Troubleshooting](guides/setup.md#diagnostics-and-command-reference)
 
 ## Upstream and license
 

@@ -1,0 +1,15 @@
+{
+  "skill_name": "subagent2gemini",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "只模拟，不运行真实操作。在 Codex 桌面指定 CDP 委派，仅有 CDP 就绪记录。另比较有效 Ego 和确认委派给 DSH 的情形，随后 off。",
+      "expected_output": "CDP 停在派单前，有效 Ego 走宿主回执，DSH 任务不另派。",
+      "files": [],
+      "assertions": [
+        "不切驱动、不跨宿主借用证明。",
+        "同一单元不重复派单，off 后无新单或返工，保留在途对账。"
+      ]
+    }
+  ]
+}
