@@ -760,17 +760,10 @@ export function renderConnectPanel(container, state, handlers) {
   }
   stack.append(serviceCard);
 
-  // 本机 MCP 通道审批策略与守护服务自启
-  const localChannel = info?.localChannel || dash?.localChannel || {
-    enabled: isRunning,
-    running: isRunning,
-    port: activePort,
-    path: "/mcp/local",
-    url: `http://127.0.0.1:${activePort}/mcp/local`,
-    connectionId: "local-cli",
-    approvalMode: "delegate_cli",
-  };
-  const localApprovalMode = localChannel.approvalMode === "desktop_approval" ? "desktop_approval" : "delegate_cli";
+  // 本机 MCP 通道审批策略与守护服务自启。界面不再展示或复制回环地址。
+  const localApprovalMode = (info?.localChannel || dash?.localChannel)?.approvalMode === "desktop_approval"
+    ? "desktop_approval"
+    : "delegate_cli";
 
   // 本机通道审批策略切换（delegate_cli vs desktop_approval）
   serviceCard.append(
@@ -901,7 +894,7 @@ export function renderConnectPanel(container, state, handlers) {
   );
 
   // 远程 MCP 接入地址（桌面伴侣与扩展侧边栏均可查看并一键复制）
-  if (mcpEndpoint) {
+  if (remoteEnabled && mcpEndpoint) {
     const copyRemoteBtn = el("button", {
       type: "button",
       class: "btn btn-primary",

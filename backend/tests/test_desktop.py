@@ -160,13 +160,12 @@ class DesktopUiTests(unittest.TestCase):
             webview.start.side_effect = run_ui
             run_desktop_companion(directory, controller=controller)
 
-    def test_tray_copy_mcp_url_copies_local_channel_when_remote_disabled(self):
-        """仅本机模式下托盘「复制 MCP 网址」必须复制本地通道地址并给出反馈。"""
+    def test_tray_copy_mcp_url_does_not_copy_loopback_when_remote_disabled(self):
+        """仅本机模式下托盘「复制 MCP 网址」不得复制无法被 Gemini 使用的回环地址。"""
         webview = MagicMock()
         tray = MagicMock()
         tray.Icon.return_value.visible = True
         copied: list[str] = []
-        notified: list[str] = []
 
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -192,9 +191,11 @@ class DesktopUiTests(unittest.TestCase):
                 self.assertIsNotNone(copy_handler, "托盘菜单必须包含复制 MCP 网址项")
 
                 copy_handler(None, None)
-                self.assertEqual(len(copied), 1, "仅本机模式应回退复制本地通道 URL")
-                self.assertIn("/mcp/local", copied[0])
+                self.assertEqual(copied, [], "仅本机模式不得复制回环 MCP 地址")
                 self.assertEqual(tray.Icon.return_value.notify.call_count, 1)
+                message = tray.Icon.return_value.notify.call_args.args[0]
+                self.assertIn("仅本机", message)
+                self.assertIn("隧道", message)
 
             webview.start.side_effect = run_ui
             run_desktop_companion(directory, controller=controller)
@@ -229,6 +230,48 @@ class DesktopUiTests(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertEqual(result["error"], "旧服务正在关闭中，请稍候再试。")
             self.assertEqual(api.add_folder_path("")["error"], "未选择有效目录。")
+
+    def test_tray_copy_mcp_url_copies_only_remote_endpoint(self):
+        """远程启用时托盘只复制 HTTPS MCP 地址。"""
+        webview = MagicMock()
+        tray = MagicMock()
+        tray.Icon.return_value.visible = True
+        copied: list[str] = []
+        endpoint = "https://demo.example.com/mcp/secret"
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(sys.modules, {"webview": webview, "pystray": tray}),
+            patch("gemini_connect.desktop_ui.sys.platform", "win32"),
+            patch("gemini_connect.desktop_ui.LocalStaticAssetServer"),
+            patch("gemini_connect.desktop_ui._load_tray_image"),
+            patch("gemini_connect.desktop_ui.ApprovalWatcher"),
+            patch("gemini_connect.desktop_ui.copy_to_clipboard", side_effect=copied.append),
+            patch.object(
+                DesktopBridgeApi,
+                "get_desktop_info",
+                return_value={"mcpEndpoint": endpoint, "remoteEnabled": True},
+            ),
+        ):
+            directory = Path(tmp)
+            save_ui_lang_pref(directory, "zh-CN")
+            controller = ServiceController(directory)
+
+            def run_ui(setup, **_kwargs):
+                setup()
+                copy_handler = None
+                for call in tray.MenuItem.call_args_list:
+                    if call.args[0](None) == "复制 MCP 网址":
+                        copy_handler = call.args[1]
+                self.assertIsNotNone(copy_handler, "托盘菜单必须包含复制 MCP 网址项")
+
+                copy_handler(None, None)
+                self.assertEqual(copied, [endpoint])
+                self.assertEqual(tray.Icon.return_value.notify.call_count, 1)
+                self.assertIn(endpoint, tray.Icon.return_value.notify.call_args.args[0])
+
+            webview.start.side_effect = run_ui
+            run_desktop_companion(directory, controller=controller)
 
     def test_extract_approval_code_variants(self):
         hex_code = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718"

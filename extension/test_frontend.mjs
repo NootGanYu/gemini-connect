@@ -552,8 +552,11 @@ function makeDoc(...cards) {
   assert.equal(isWindowsPlatform({ platform: "Linux x86_64" }), false);
   assert.equal(isMacPlatform({ platform: "MacIntel" }), true);
   assert.equal(isMacPlatform({ platform: "Win32" }), false);
-  assert.ok(t("connect.remoteLocalOnlyHint").includes("下方"), "代理向导提示应指向按钮下方");
-  assert.equal(t("connect.remoteLocalOnlyHint").includes("上方"), false);
+  const localOnlyHint = t("connect.remoteLocalOnlyHint");
+  assert.ok(localOnlyHint.includes("仅供本机"), "仅本机提示必须说明回环通道仅供本机客户端");
+  assert.ok(localOnlyHint.includes("HTTPS"), "仅本机提示必须说明 Gemini 网页端需要 HTTPS 隧道或反代");
+  assert.ok(localOnlyHint.includes("gemini-connect setup"), "仅本机提示必须给出扩展端可执行的接入方式");
+  assert.equal(localOnlyHint.includes("下方"), false, "提示不得指向当前模式下不存在的控件");
   assert.equal(
     formatInstallCommand({ isWindows: true, extId: "abcdefghijklmnopabcdefghijklmnop" }),
     "pwsh -ExecutionPolicy Bypass -File scripts\\install.ps1 -ChromeId abcdefghijklmnopabcdefghijklmnop"
@@ -4711,7 +4714,8 @@ function makeDoc(...cards) {
       unsup.parentElement?.children?.[0]?.textContent.includes("Windows"),
       "Windows 自启标题应明确标注 Windows 而非 macOS launchd"
     );
-    assert.ok(t("connect.remoteLocalOnlyHint").includes("below"), "英文代理向导提示应指向按钮下方");
+    assert.ok(t("connect.remoteLocalOnlyHint").includes("Desktop Companion"), "英文仅本机提示应说明桌面伴侣接入方式");
+    assert.ok(t("connect.remoteLocalOnlyHint").includes("HTTPS"), "英文仅本机提示应说明 HTTPS 隧道或反代");
     assert.equal(/[\u4e00-\u9fff]/.test(winConnect.textContent), false, "英文模式接入视图不应包含中文字符");
     await winCtrl.openProxyWizard();
     assert.equal(/[\u4e00-\u9fff]/.test(winDoc.getElementById("wizard-modal").textContent), false, "英文模式代理向导不应包含中文字符");

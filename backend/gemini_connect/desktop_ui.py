@@ -2287,13 +2287,15 @@ def run_desktop_companion(
 
         def copy_endpoint_action(_icon, _item):
             info = api.get_desktop_info()
-            # 远程未开启时退回复制本地 MCP 通道地址，保证菜单始终可用。
-            target = info.get("mcpEndpoint") or (info.get("localChannel") or {}).get("url") or ""
+            # 仅复制远程 HTTPS 地址；本机回环通道不能被 Gemini 网页端使用。
+            target = info.get("mcpEndpoint") or ""
             if target:
                 copy_to_clipboard(target)
                 notify_info(t("desktop.tray_copied", lang=lang, url=target))
-            else:
+            elif info.get("remoteEnabled"):
                 notify_info(t("desktop.tray_no_endpoint", lang=lang))
+            else:
+                notify_info(t("desktop.tray_local_only", lang=lang))
 
         def toggle_pin_action(_icon, _item):
             res = api.set_always_on_top(not api.user_pinned)
