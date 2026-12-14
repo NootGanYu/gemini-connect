@@ -560,7 +560,11 @@ class Resolver:
             checkout = self._file_path_for(a["repo_path"], bound, records)
             project_roots = self.project_roots(records)
             project = self.owner(checkout, project_roots)
-            self.projects.select(project, str(checkout), checkouts=checkouts)
+            # Git may target a subdirectory or a nested repository inside the
+            # project. `owner` already proved the path stays inside exactly one
+            # registered project and rejected stale/replaced checkouts, so only
+            # require the project itself to be available here.
+            self.projects.select(project, checkouts=checkouts)
             rights, paths = scoped_git(a, checkout, self.projects, directory=self.store.directory)
             detail = json.dumps([a.get("action", a.get("subcommand")), *a["args"]], ensure_ascii=False)
             impact_args = {"args": detail}

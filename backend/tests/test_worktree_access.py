@@ -170,6 +170,28 @@ class WorktreeAccessTests(unittest.IsolatedAsyncioTestCase):
                 await self.mcp('search_files', query='fixture', under='nested', include_ignored=include, reject=True)
             self.assertEqual((await self.check(self.main))['blockers'], ['probe_required'])
 
+    async def test_nested_git_repository_inside_project_is_accessible(self):
+        nested = self.main / 'nested'
+        nested.mkdir()
+        subprocess.run(['git', 'init', '-q', nested], check=True)
+        (nested / 'nested.txt').write_text('nested\n')
+        subprocess.run(['git', '-C', nested, 'add', 'nested.txt'], check=True)
+        subprocess.run(['git', '-C', nested, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'nested repo'], check=True)
+        sub = self.main / 'src'
+        sub.mkdir()
+        (sub / 'untracked.txt').write_text('x')
+        async with self.running():
+            status = await self.mcp('git_read', repo_path=str(nested), action='status')
+            self.assertEqual(status['repo_path'], str(nested))
+            self.assertEqual(status['exit_code'], 0)
+            log = await self.mcp('git_read', repo_path=str(nested), action='log', args=['--oneline'])
+            self.assertIn('nested repo', log['stdout'])
+            sub_status = await self.mcp('git_read', repo_path=str(sub), action='status')
+            self.assertEqual(sub_status['repo_path'], str(sub))
+            self.assertEqual(sub_status['exit_code'], 0)
+            self.assertIn('Untracked files', sub_status['stdout'])
+
     async def test_linked_checkout_registration_can_access_primary_and_sibling(self):
         self.projects['demo']['root'] = str(self.a)
         write_json(self.registry, dict(default='other', projects=self.projects))
