@@ -25,6 +25,18 @@ def make_skill(base, name="audit", description="Review code", extra=""):
     return folder
 
 
+def symlinks_available():
+    """Probe once at import so a missing OS privilege skips before the async service starts."""
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            target.mkdir()
+            (Path(tmp) / "link").symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        return False
+    return True
+
+
 def with_service(test):
     async def run(self):
         async with self.app.router.lifespan_context(self.app):
@@ -213,15 +225,13 @@ class LocalSkillsTests(unittest.IsolatedAsyncioTestCase):
         manifest.write_bytes(b"x" * (skill_library.MAX_DOCUMENT + 1))
         await self.call("read_skill", name="audit", reject=True)
 
+    @unittest.skipUnless(symlinks_available(), "filesystem does not allow symlinks")
     @with_service
     async def test_external_link_target_is_pinned_and_nested_links_are_rejected(self):
         first = make_skill(self.home / "custom1", "linked")
         second = make_skill(self.home / "custom2", "linked")
         link = self.user / "linked"
-        try:
-            link.symlink_to(first, target_is_directory=True)
-        except OSError as exc:
-            self.skipTest(str(exc))
+        link.symlink_to(first, target_is_directory=True)
         item = self.item("linked")
         self.assertTrue(item["linked"])
         self.change({"action": "enable", "id": item["id"]}, reject=True)

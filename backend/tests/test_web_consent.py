@@ -87,7 +87,7 @@ class WebConsentTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('node'), 'requires Node.js')
     def test_once_button_bound_to_live_task_and_unique_unambiguous_card(self):
-        js = (Path(__file__).parents[1] / 'gemini_connect' / 'delegate_ego.js').read_text()
+        js = (Path(__file__).parents[1] / 'gemini_connect' / 'delegate_ego.js').read_text(encoding='utf-8')
         scenario = r"""
         const location = new URL('https://gemini.google.com/app/abc');
         const window = {}; window.top = window;

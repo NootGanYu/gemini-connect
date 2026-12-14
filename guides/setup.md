@@ -81,7 +81,7 @@ The default remote authentication mode is `secret-url`. Treat the entire MCP URL
 
 The [initialization Skill](../skills/gemini-init/README.md) uses Ego by default. It verifies the project-specific endpoint and a real read before marking the workspace ready. The [delegation Skill](../skills/subagent2gemini/README.md) uses that proof and the original host's notification channel. Copy the two complete Skill folders from the repository as shown in [Choose your host](../README.md#2-choose-your-host). The desktop installer only bundles the separate local code Skill.
 
-**Platform limits.** The integrated first-use authorization dialog is implemented on macOS. On other platforms, set up permissions manually if prompted. The probe requires safe file operations including `O_NOFOLLOW` and `O_DIRECTORY`. If it reports `safe_probe_unavailable`, this environment cannot complete the verified flow.
+**Platform limits.** The integrated first-use authorization dialog is implemented on macOS. On other platforms, set up permissions manually if prompted. The probe requires safe file operations including `O_NOFOLLOW` and `O_DIRECTORY`. If it reports `safe_probe_unavailable`, this environment cannot complete the verified flow. Native Windows does not provide these primitives, so run the verified flow on a POSIX host (macOS or Linux) or keep using the local channel without that verification.
 
 ### Check a linked worktree
 

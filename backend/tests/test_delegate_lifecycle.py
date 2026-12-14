@@ -8,8 +8,9 @@ from gemini_connect.delegation import DelegationError
 
 class ReadinessTests(unittest.TestCase):
     def setUp(self):
-        self.target = Target(Path.cwd(), 'demo', 'host')
-        self.ready = dict(ok=True, status='ready', blockers=[], root=str(Path.cwd()), project='demo',
+        root = Path.cwd().resolve()
+        self.target = Target(root, 'demo', 'host')
+        self.ready = dict(ok=True, status='ready', blockers=[], root=str(root), project='demo',
                           host='host', browser='ego', required='read', cid=self.target.cid,
                           effective={'read': 'allow', 'write': 'ask'}, workspaceReady=True,
                           hostResumeVerified=True, verified={'read': 'passed', 'write': 'not_tested'})

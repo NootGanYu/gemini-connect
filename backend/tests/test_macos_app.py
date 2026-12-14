@@ -36,6 +36,7 @@ class MacosAppTests(unittest.TestCase):
             ):
                 self.assertEqual(macos_app._default_icon_source(), bundled.resolve())
 
+    @unittest.skipIf(os.name == "nt", "launcher paths use POSIX semantics")
     def test_ensure_app_builds_launcher_and_info_plist(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
             app = macos_app.ensure_app(

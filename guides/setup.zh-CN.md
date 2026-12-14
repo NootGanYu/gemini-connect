@@ -81,7 +81,7 @@ gemini-connect serve
 
 [接入 Skill](../skills/gemini-init/README.md) 默认使用 Ego，核对项目专属端点并验证实际读取能力。[委派 Skill](../skills/subagent2gemini/README.md) 使用这份验证记录和原宿主的通知通道。请按[选择主会话](../README.zh-CN.md#2-选择主会话)的说明复制两个完整的技能目录。桌面安装器只附带独立的本地代码 Skill。
 
-**平台限制。** 首次授权的集成弹窗目前在 macOS 上实现。其他平台出现提示时，需手动配置权限。临时文件验证依赖 `O_NOFOLLOW` 和 `O_DIRECTORY` 等安全文件操作。如遇 `safe_probe_unavailable`，当前环境无法完成这项验证。
+**平台限制。** 首次授权的集成弹窗目前在 macOS 上实现。其他平台出现提示时，需手动配置权限。临时文件验证依赖 `O_NOFOLLOW` 和 `O_DIRECTORY` 等安全文件操作。如遇 `safe_probe_unavailable`，当前环境无法完成这项验证。原生 Windows 不提供这些原语，请改在 POSIX 主机（macOS 或 Linux）上运行验证流程，或继续使用无需这项验证的本机通道。
 
 ### 检查关联工作树
 
