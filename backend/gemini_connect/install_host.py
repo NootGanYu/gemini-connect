@@ -34,7 +34,10 @@ def install(directory, chrome_ids):
     if invalid:
         raise ValueError("Native host paths must not contain a newline.")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if os.name == "nt":
+    # Select the Windows installer from sys.platform so tests can simulate a
+    # platform without writing the real registry. Native Windows CPython always
+    # reports "win32"; Cygwin reports "cygwin" and uses the POSIX manifests.
+    if sys.platform == "win32":
         return install_windows(directory, chrome_ids)
     script = (
         '#!/bin/sh\n'
