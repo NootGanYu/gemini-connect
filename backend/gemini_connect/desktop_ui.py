@@ -2289,10 +2289,11 @@ def run_desktop_companion(
             info = api.get_desktop_info()
             # 仅复制远程 HTTPS 地址；本机回环通道不能被 Gemini 网页端使用。
             target = info.get("mcpEndpoint") or ""
-            if target:
+            remote_enabled = bool(info.get("remoteEnabled"))
+            if remote_enabled and target:
                 copy_to_clipboard(target)
                 notify_info(t("desktop.tray_copied", lang=lang, url=target))
-            elif info.get("remoteEnabled"):
+            elif remote_enabled:
                 notify_info(t("desktop.tray_no_endpoint", lang=lang))
             else:
                 notify_info(t("desktop.tray_local_only", lang=lang))

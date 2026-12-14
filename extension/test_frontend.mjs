@@ -566,6 +566,68 @@ function makeDoc(...cards) {
   assert.equal(sampleProjectPath(false), "/path/to/project");
 }
 
+// 2I. 仅本机模式即使携带陈旧回环地址也不渲染；远程启用才展示 HTTPS 端点
+{
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => new MockElement(tag),
+    createTextNode: (text) => {
+      const node = new MockElement("#text");
+      node.textContent = text;
+      return node;
+    },
+  };
+  const makeState = (remoteEnabled, mcpEndpoint) => ({
+    isDesktop: true,
+    dashboard: {
+      service: { state: "stopped" },
+      connectors: [],
+      localChannel: { port: 47645, approvalMode: "delegate_cli" },
+    },
+    desktopInfo: {
+      lifecycle: "stopped",
+      canControlService: false,
+      remoteEnabled,
+      mcpEndpoint,
+      proxyMode: remoteEnabled ? "self_hosted" : "none",
+      authMode: "secret-url",
+      localChannel: { port: 47645, approvalMode: "delegate_cli" },
+      webFileCards: "auto",
+      pendingLinks: 0,
+    },
+    serviceBusy: false,
+    configBusy: false,
+    autostartBusy: false,
+    oauthPairBusy: false,
+    oauthPairDraft: "",
+    rotateBusy: false,
+  });
+  try {
+    const localOnly = new MockElement("div");
+    renderConnectPanel(localOnly, makeState(false, "http://127.0.0.1:47645/mcp/local"), {});
+    assert.equal(
+      localOnly.querySelector('[data-field="remote-mcp-endpoint"]'),
+      null,
+      "仅本机模式不得渲染陈旧回环 MCP 地址"
+    );
+    assert.ok(
+      localOnly.textContent.includes(t("connect.remoteLocalOnlyHint")),
+      "仅本机模式应展示仅本机说明"
+    );
+
+    const remote = new MockElement("div");
+    const endpoint = "https://demo.example.com/mcp/secret";
+    renderConnectPanel(remote, makeState(true, endpoint), {});
+    assert.equal(
+      remote.querySelector('[data-field="remote-mcp-endpoint"]')?.textContent,
+      endpoint,
+      "远程启用时应展示 HTTPS MCP 地址"
+    );
+  } finally {
+    globalThis.document = prevDoc;
+  }
+}
+
 // ---------- 测试 3：双端 manifest 权限校验 ----------
 {
   const extDir = path.dirname(fileURLToPath(import.meta.url));

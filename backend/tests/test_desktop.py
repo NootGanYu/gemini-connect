@@ -161,11 +161,12 @@ class DesktopUiTests(unittest.TestCase):
             run_desktop_companion(directory, controller=controller)
 
     def test_tray_copy_mcp_url_does_not_copy_loopback_when_remote_disabled(self):
-        """仅本机模式下托盘「复制 MCP 网址」不得复制无法被 Gemini 使用的回环地址。"""
+        """仅本机模式即使载荷里含陈旧回环地址，也不得复制或展示它。"""
         webview = MagicMock()
         tray = MagicMock()
         tray.Icon.return_value.visible = True
         copied: list[str] = []
+        loopback = "http://127.0.0.1:47645/mcp/local"
 
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -175,6 +176,11 @@ class DesktopUiTests(unittest.TestCase):
             patch("gemini_connect.desktop_ui._load_tray_image"),
             patch("gemini_connect.desktop_ui.ApprovalWatcher") as watcher,
             patch("gemini_connect.desktop_ui.copy_to_clipboard", side_effect=copied.append),
+            patch.object(
+                DesktopBridgeApi,
+                "get_desktop_info",
+                return_value={"mcpEndpoint": loopback, "remoteEnabled": False},
+            ),
         ):
             directory = Path(tmp)
             save_ui_lang_pref(directory, "zh-CN")
@@ -196,6 +202,7 @@ class DesktopUiTests(unittest.TestCase):
                 message = tray.Icon.return_value.notify.call_args.args[0]
                 self.assertIn("仅本机", message)
                 self.assertIn("隧道", message)
+                self.assertNotIn(loopback, message)
 
             webview.start.side_effect = run_ui
             run_desktop_companion(directory, controller=controller)
