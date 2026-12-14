@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,16 +26,21 @@ def make_skill(base, name="audit", description="Review code", extra=""):
     return folder
 
 
-def symlinks_available():
-    """Probe once at import so a missing OS privilege skips before the async service starts."""
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "target"
-            target.mkdir()
-            (Path(tmp) / "link").symlink_to(target, target_is_directory=True)
-    except (OSError, NotImplementedError):
-        return False
-    return True
+def needs_symlinks(test):
+    """Probe the test home itself so a missing OS privilege skips before the async lifespan starts."""
+    async def run(self):
+        probe = self.home / ".symlink-probe"
+        try:
+            (probe / "target").mkdir(parents=True)
+            (probe / "link").symlink_to(probe / "target", target_is_directory=True)
+            (probe / "file.txt").write_text("probe", encoding="utf-8")
+            (probe / "file-link.txt").symlink_to(probe / "file.txt")
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"filesystem does not allow symlinks: {exc}")
+        finally:
+            shutil.rmtree(probe, ignore_errors=True)
+        return await test(self)
+    return run
 
 
 def with_service(test):
@@ -225,7 +231,7 @@ class LocalSkillsTests(unittest.IsolatedAsyncioTestCase):
         manifest.write_bytes(b"x" * (skill_library.MAX_DOCUMENT + 1))
         await self.call("read_skill", name="audit", reject=True)
 
-    @unittest.skipUnless(symlinks_available(), "filesystem does not allow symlinks")
+    @needs_symlinks
     @with_service
     async def test_external_link_target_is_pinned_and_nested_links_are_rejected(self):
         first = make_skill(self.home / "custom1", "linked")
