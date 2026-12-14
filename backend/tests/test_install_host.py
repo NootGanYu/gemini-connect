@@ -43,8 +43,17 @@ class InstallHostTests(unittest.TestCase):
                 "gemini_connect.install_host.sys.platform", "win32"
             ), patch.dict(sys.modules, winreg=registry):
                 install(state, ["a" * 32])
-            self.assertEqual(registry.CreateKeyEx.call_count, len(WINDOWS_BROWSERS))
-            registry.SetValueEx.assert_called()
+            self.assertEqual(
+                sorted(call.args[1] for call in registry.CreateKeyEx.call_args_list),
+                sorted(rf"Software\{vendor}\NativeMessagingHosts\{HOST}" for vendor in WINDOWS_BROWSERS),
+            )
+            values = [call.args[4] for call in registry.SetValueEx.call_args_list]
+            self.assertEqual(len(values), len(WINDOWS_BROWSERS))
+            self.assertEqual(
+                {Path(value).name for value in values},
+                {f"{family}-host.json" for family in WINDOWS_BROWSERS.values()},
+            )
+            self.assertTrue(all(Path(value).parent == state for value in values))
             self.assertTrue((state / "chromium-host.json").is_file())
             self.assertTrue((state / "native-host.cmd").is_file())
 
