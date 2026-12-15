@@ -2184,6 +2184,27 @@ class DesktopBridgeApiV2Tests(unittest.TestCase):
                 bad = api.apply_permission_preset("demo", "not-a-preset", connection_id=REMOTE_SECRET_CONNECTION_ID)
                 self.assertFalse(bad["ok"])
 
+            # 3) Issue #14: health probe failure must keep enforcement="active" and saved policies when control.sqlite3 exists
+            with patch("gemini_connect.native_host.health", return_value=(None, {})):
+                degraded = api.dispatch({"v": 1, "op": "dashboard.get"})["data"]
+                self.assertEqual(degraded["service"]["state"], "offline")
+                self.assertEqual(degraded["enforcement"], "active")
+                self.assertEqual(len(degraded["connections"]), 1)
+                self.assertEqual(len(degraded["policies"]), 1)
+                self.assertEqual(degraded["policies"][0]["policy"]["read"], "allow")
+                offline_preset = api.dispatch(
+                    {
+                        "v": 1,
+                        "op": "policy.applyPreset",
+                        "projectId": "demo",
+                        "connectionId": REMOTE_SECRET_CONNECTION_ID,
+                        "preset": "readonly",
+                        "revision": 2,
+                    }
+                )
+                self.assertFalse(offline_preset["ok"])
+                self.assertEqual(offline_preset["error"]["code"], "unavailable")
+
 
 if __name__ == "__main__":
     unittest.main()
