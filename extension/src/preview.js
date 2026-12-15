@@ -18,6 +18,7 @@ const transport = {
   decideApproval: (id, decision) => mock.decideApproval(id, decision),
   listActivity: (cursor = null) => mock.listActivity(cursor),
   addWorkspace: (path, name = "", makeDefault = false) => mock.addWorkspace(path, name, makeDefault),
+  setDefaultWorkspace: (projectId) => mock.setDefaultWorkspace(projectId),
   revealPath: (path, projectId = null) => mock.revealPath(path, projectId),
   resolveFileCard: (fileRef) => mock.resolveFileCard(fileRef),
   revealFileCard: (fileRef) => mock.revealFileCard(fileRef),

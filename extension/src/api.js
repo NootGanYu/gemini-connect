@@ -195,6 +195,11 @@ export async function removeWorkspace(projectId) {
   return request("projects.remove", { projectId: pid });
 }
 
+export async function setDefaultWorkspace(projectId) {
+  const pid = String(projectId ?? "").trim();
+  return request("projects.setDefault", { projectId: pid });
+}
+
 export const stopCall = (id) => request("calls.stop", { id });
 
 export const enqueueNote = (text, mode = "note", cid = "*") =>

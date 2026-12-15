@@ -105,6 +105,11 @@ export async function removeWorkspace(projectId) {
   return realApi.removeWorkspace(projectId);
 }
 
+export async function setDefaultWorkspace(projectId) {
+  if (!IS_LIVE) return (await ensureMock()).setDefaultWorkspace(projectId);
+  return realApi.setDefaultWorkspace(projectId);
+}
+
 export async function saveProjectPolicy(projectId, policy, revision) {
   if (!IS_LIVE) return (await ensureMock()).saveProjectPolicy(projectId, policy, revision);
   return realApi.saveProjectPolicy(projectId, policy, revision);

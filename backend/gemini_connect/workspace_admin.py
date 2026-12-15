@@ -61,6 +61,11 @@ def native_remove(catalog, request, *, directory=None):
     return native_workspace_request(catalog, message, directory=directory)
 
 
+def native_set_default(catalog, request, *, directory=None):
+    message = {"op": "projects.setDefault", "projectId": request["projectId"]}
+    return native_workspace_request(catalog, message, directory=directory)
+
+
 def native_workspace_request(catalog, message, *, directory=None):
     endpoint = catalog.get("workspaceEndpoint")
     if not endpoint:
@@ -142,6 +147,8 @@ class WorkspaceAdmin:
                     fields, required_key = set(), None
                 elif action == "projects.remove":
                     fields, required_key = {"projectId"}, "projectId"
+                elif action == "projects.setDefault":
+                    fields, required_key = {"projectId"}, "projectId"
                 elif action in ("init.inspect", "init.authorize"):
                     fields, required_key = {"path", "projectId", "required"}, "path"
                     if request.get("required") not in ("read", "write"):
@@ -168,6 +175,8 @@ class WorkspaceAdmin:
                         data = await asyncio.to_thread(self.record_extension_heartbeat)
                     elif action == "projects.remove":
                         data = await asyncio.to_thread(self.remove, request["projectId"])
+                    elif action == "projects.setDefault":
+                        data = await asyncio.to_thread(self.set_default, request["projectId"])
                     else:
                         data = await asyncio.to_thread(self.add, request["path"], request.get("name", ""),
                                                        request.get("makeDefault", False))
@@ -328,6 +337,31 @@ class WorkspaceAdmin:
 
         self._persist_projects(current, entries, default, on_tx=on_tx)
         return {"id": name, "path": str(root), "tasks": list(entries[name]["tasks"]), "isDefault": name == default}
+
+    def set_default(self, project_id):
+        """将已登记的工作区设为默认工作目录，写盘并热更新运行时配置与 catalog。"""
+        if not isinstance(project_id, str) or not NAME.fullmatch(project_id):
+            raise WorkspaceError("invalid_name", t("workspace.invalid_id", directory=self.directory))
+        current = self.projects.config
+        entries = dict(current["projects"])
+        if project_id not in entries:
+            message = t("workspace.not_found", directory=self.directory, project_id=project_id)
+            raise WorkspaceError("not_found", message)
+
+        def on_tx(db):
+            if self.on_default:
+                self.on_default(db, project_id)
+
+        self._persist_projects(current, entries, project_id, on_tx=on_tx)
+        spec = entries[project_id]
+        return {
+            "id": project_id,
+            "projectId": project_id,
+            "path": spec["root"],
+            "tasks": list(spec.get("tasks") or {}),
+            "isDefault": True,
+            "defaultProjectId": project_id,
+        }
 
     def remove(self, project_id):
         """从已登记工作区列表中移除指定项目（不删除磁盘上的任何真实目录与文件）。"""

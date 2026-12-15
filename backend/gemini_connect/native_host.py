@@ -21,7 +21,13 @@ from .permission_scope import (
 from .settings import read_json, state_dir
 from .skill_library import skill_control
 
-from .workspace_admin import WorkspaceError, native_add, native_remove, native_workspace_request
+from .workspace_admin import (
+    WorkspaceError,
+    native_add,
+    native_remove,
+    native_set_default,
+    native_workspace_request,
+)
 from .path_reveal import RevealError, desktop_available, show_target
 
 MAX_REQUEST = 8192
@@ -289,6 +295,7 @@ def dispatch(request, directory=None):
             "skills.update": {"projectId", "connectionId", "revision", "change"},
             "projects.add": {"path"},
             "projects.remove": {"projectId"},
+            "projects.setDefault": {"projectId"},
             "path.reveal": {"path"},
             "fileCards.resolve": {"fileRef"},
             "fileCards.reveal": {"fileRef"},
@@ -399,6 +406,8 @@ def dispatch(request, directory=None):
             data = native_add(store.catalog(instance), request, directory=directory)
         elif op == "projects.remove":
             data = native_remove(store.catalog(instance), request, directory=directory)
+        elif op == "projects.setDefault":
+            data = native_set_default(store.catalog(instance), request, directory=directory)
         elif op == "policy.save":
             catalog = store.catalog(instance)
             plugin_keys = {item["permissionKey"] for item in catalog.get("plugins", [])}
