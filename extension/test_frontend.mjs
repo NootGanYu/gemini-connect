@@ -1977,7 +1977,7 @@ function makeDoc(...cards) {
     assert.equal(scene.editor.value, "\ufeffGemini Connect\ufeff ", "激活后不应残留多余 '@'");
   }
 
-  // 8C. 用户起名非默认值，但菜单中恰好仅有 1 个自定义 MCP -> 自动识别、选中并持久记住
+  // 8C. 用户起名非默认值，但菜单中恰好仅有 1 个自定义 MCP -> 自动识别并挂载，但不持久化覆盖用户配置名
   {
     const scene = makeGeminiMentionScene(
       ["Gmail, Email", "Google Docs, Docs", "My Workstation MCP", "查看所有关联应用"],
@@ -2012,8 +2012,11 @@ function makeDoc(...cards) {
     assert.equal(res.status, "activated");
     assert.equal(res.autoDetected, true);
     assert.equal(res.name, "My Workstation MCP");
-    assert.equal(savedName, "My Workstation MCP", "自动识别成功后应自动记住连接名");
+    assert.equal(savedName, "", "自动探测不得将菜单项名称持久化为用户连接器名");
     assert.equal(scene.editor.value, "\ufeffMy Workstation MCP\ufeff ");
+    const deRes = ov.deactivateConnector();
+    assert.equal(deRes.removedFromEditor, true, "自动识别挂载的芯片应能被一键取消激活移除");
+    assert.equal(scene.editor.value, "");
     ov.destroy();
   }
 
@@ -2314,6 +2317,313 @@ function makeDoc(...cards) {
     assert.equal(failRes.status, "menu_timeout", "无菜单时应返回 menu_timeout");
     const restoredParagraphs = failScene.qEd.children.map((p) => p.textContent);
     assert.deepEqual(restoredParagraphs, ["第一段说明", "", "第二段补充"], "激活失败时必须原样还原含空行的多段正文");
+  }
+
+  // 8G. Issue #12 回归：@ 菜单首项为内置 skill（无「查看所有 skill」footer）、关联应用分组内含连接器时，
+  // 不得将 skill 当作连接器候选、不得点击/跳转、不得持久化自动探测名，且已保存为 skill 的用户应自动恢复
+  {
+    const makeGroupedGeminiScene = ({
+      customApps = ["Gemini Connect"],
+      groupLabel = "关联应用",
+      includeAppFooter = true,
+      delayGroupMs = 0,
+      extraTopItems = [],
+      extraGroupLinks = [],
+    } = {}) => {
+      const doc = makeDoc();
+      globalThis.document = doc;
+      globalThis.location = { pathname: "/app" };
+      const pill = new MockElement("div", { "data-gemini-connect-composer": "1" });
+      pill._rect = { left: 320, top: 760, width: 760, height: 64, right: 1080, bottom: 824 };
+      const editor = new MockElement("textarea", { "aria-label": "为 Gemini 输入提示" });
+      editor.value = "";
+      editor._rect = { left: 360, top: 770, width: 620, height: 40, right: 980, bottom: 810 };
+      pill.append(editor);
+      doc.body.children[0].append(pill);
+
+      let menuEl = null;
+      const clicked = [];
+      let navigatedTo = null;
+      const closeMenu = () => {
+        if (menuEl) {
+          menuEl.remove();
+          menuEl = null;
+        }
+      };
+
+      const appendAppsGroup = (targetMenu) => {
+        const group = new MockElement("div", { role: "group", "aria-label": groupLabel });
+        const labels = ["Gemini Notebook, 笔记本", "Verify AI, 验证", ...customApps];
+        if (includeAppFooter) labels.push("查看所有关联应用, 管理关联应用");
+        for (const label of labels) {
+          const it = makeMenuItem(label);
+          it.addEventListener("click", () => {
+            const title = label.split(/[,，]/)[0].trim();
+            clicked.push(title);
+            editor.value = String(editor.value || "").replace(/^@\s?/, `\ufeff${title}\ufeff `);
+            closeMenu();
+          });
+          group.append(it);
+        }
+        for (const linkSpec of extraGroupLinks) {
+          if (linkSpec.wrapAncestor) {
+            const anchor = new MockElement("a", { href: linkSpec.href });
+            const innerItem = makeMenuItem(linkSpec.label);
+            innerItem.addEventListener("click", () => {
+              clicked.push(linkSpec.label);
+              navigatedTo = linkSpec.href;
+              closeMenu();
+            });
+            anchor.append(innerItem);
+            group.append(anchor);
+          } else {
+            const linkItem = new MockElement("a", { role: "menuitem", href: linkSpec.href }, linkSpec.label);
+            linkItem._rect = { left: 420, top: 360, width: 280, height: 34, right: 700, bottom: 394 };
+            linkItem.addEventListener("click", () => {
+              clicked.push(linkSpec.label);
+              navigatedTo = linkSpec.href;
+              closeMenu();
+            });
+            group.append(linkItem);
+          }
+        }
+        targetMenu.append(group);
+      };
+
+      editor.addEventListener("input", () => {
+        if (/^@(?:\s|$)/.test(String(editor.value || "")) && !menuEl) {
+          menuEl = new MockElement("div", { role: "menu" });
+          menuEl._rect = { left: 360, top: 420, width: 320, height: 280, right: 680, bottom: 700 };
+          const skillItem = makeMenuItem("skill, 可重复使用的指令，让回答更贴合需求");
+          skillItem.addEventListener("click", () => {
+            clicked.push("skill");
+            navigatedTo = "https://gemini.google.com/customize/skills";
+            closeMenu();
+          });
+          menuEl.append(skillItem);
+          for (const extra of extraTopItems) {
+            const extraItem = makeMenuItem(extra);
+            extraItem.addEventListener("click", () => {
+              clicked.push(extra);
+              navigatedTo = "https://gemini.google.com/customize/other";
+              closeMenu();
+            });
+            menuEl.append(extraItem);
+          }
+          doc.body.append(menuEl);
+          if (delayGroupMs > 0) {
+            const refMenu = menuEl;
+            setTimeout(() => {
+              if (menuEl === refMenu) appendAppsGroup(refMenu);
+            }, delayGroupMs);
+          } else {
+            appendAppsGroup(menuEl);
+          }
+        }
+      });
+
+      return { doc, pill, editor, clicked, getNavigatedTo: () => navigatedTo, closeMenu };
+    };
+
+    const makeDemoDash = () => ({
+      service: { state: "ready", version: "1.3.1", port: 47645 },
+      enforcement: "active",
+      capabilities: { workspaceAdd: true },
+      projects: [{ id: "demo-app", path: "/workspace/demo-app", tasks: [], isDefault: true }],
+      connections: [{ id: "conn-1", label: "Gemini · demo" }],
+      policies: [],
+      plugins: [],
+      pendingCount: 0,
+      activeCalls: [],
+      lastToolCall: null,
+    });
+
+    // 1) 分组解析：内置 skill 与分组外项均不进入 apps / customApps / autoDetectApps；自身与外层导航链接也不进入 apps
+    {
+      const scene = makeGroupedGeminiScene({
+        customApps: ["Gemini Connect", "skill-bridge"],
+        extraTopItems: ["未分组入口"],
+        extraGroupLinks: [
+          { label: "管理技能", href: "https://gemini.google.com/customize/skills" },
+          { label: "扩展目录", href: "https://gemini.google.com/apps" },
+          { label: "外层链接项", href: "https://gemini.google.com/extensions", wrapAncestor: true },
+        ],
+      });
+      scene.editor.value = "@";
+      scene.editor.dispatchEvent({ type: "input" });
+      const parsed = extractConnectorMenuCandidates(scene.doc);
+      assert.equal(parsed.hasAppsGroup, true, "应识别 group=\"关联应用\"");
+      assert.deepEqual(parsed.skills.map((s) => s.name), ["skill", "管理技能"], "内置 skill 与 skills 链接应归入 skills 分区");
+      assert.deepEqual(parsed.apps.map((a) => a.name), ["Gemini Notebook", "Verify AI", "Gemini Connect", "skill-bridge"]);
+      assert.deepEqual(parsed.customApps.map((c) => c.name), ["Gemini Connect", "skill-bridge"], "以 skill- 开头的合法自定义连接器不应被误杀");
+      assert.deepEqual(parsed.autoDetectApps.map((c) => c.name), ["Gemini Connect", "skill-bridge"]);
+      scene.closeMenu();
+    }
+
+    // 2) 直接以 targetName="skill" 调用 activateGeminiConnector 不得点击 skill 或触发跳转
+    {
+      const scene = makeGroupedGeminiScene({ customApps: ["Gemini Connect"] });
+      const res = await activateGeminiConnector({
+        doc: scene.doc,
+        pillEl: scene.pill,
+        targetName: "skill",
+        timeoutMs: 200,
+      });
+      assert.equal(res.status, "not_found");
+      assert.deepEqual(scene.clicked, [], "targetName=skill 时绝不得点击菜单项");
+      assert.equal(scene.getNavigatedTo(), null, "绝不得触发页面跳转");
+      scene.closeMenu();
+    }
+
+    // 3) 关联应用分组内无自定义 MCP 时，自动探测绝不得命中分组外的 skill 或写入配置
+    {
+      const scene = makeGroupedGeminiScene({ customApps: [] });
+      let savedName = "";
+      const ov = mountGeminiConnectOverlay({
+        shadowMode: "open",
+        transport: {
+          mode: "extension",
+          defaultConnectorName: "Gemini Connect",
+          getConnectorName: async () => savedName,
+          setConnectorName: async (v) => { savedName = v; },
+          getDashboard: async () => makeDemoDash(),
+          listApprovals: async () => ({ items: [] }),
+          listActivity: async () => ({ items: [], nextCursor: null }),
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const res = await ov.activateConnector();
+      assert.equal(res.status, "not_found");
+      assert.deepEqual(scene.clicked, [], "无自定义 MCP 时绝不得点击内置 skill");
+      assert.equal(scene.getNavigatedTo(), null);
+      assert.equal(savedName, "");
+      scene.closeMenu();
+      ov.destroy();
+    }
+
+    // 4) 已持久化为 skill 的老用户（全局键 + 项目映射均被污染）：启动时自动清空恢复默认 Gemini Connect，点击激活正常挂载且不跳转
+    {
+      const scene = makeGroupedGeminiScene({ customApps: ["Gemini Connect"] });
+      let savedName = "skill";
+      const connectorMap = { "demo-app": "skill" };
+      const ov = mountGeminiConnectOverlay({
+        shadowMode: "open",
+        transport: {
+          mode: "extension",
+          defaultConnectorName: "Gemini Connect",
+          getConnectorName: async () => savedName,
+          setConnectorName: async (v) => { savedName = v; },
+          getConnectorMap: async () => ({ ...connectorMap }),
+          setConnectorForProject: async (pid, v) => { connectorMap[pid] = v; },
+          getDashboard: async () => makeDemoDash(),
+          listApprovals: async () => ({ items: [] }),
+          listActivity: async () => ({ items: [], nextCursor: null }),
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const bottom = scene.doc.querySelector('[data-gemini-connect-host="bottom"]');
+      const actBtn = bottom._shadow.querySelector('[data-action="activate-connector"]');
+      assert.equal(actBtn?.getAttribute("aria-label"), "激活工具：Gemini Connect", "被污染为 skill 的用户应自动恢复默认连接名");
+      assert.equal(savedName, "", "全局存储中的 skill 应被自动清理");
+      assert.equal(connectorMap["demo-app"], "", "项目映射中的 skill 应被自动清理");
+
+      const res = await ov.activateConnector();
+      assert.equal(res.status, "activated");
+      assert.equal(res.name, "Gemini Connect");
+      assert.deepEqual(scene.clicked, ["Gemini Connect"]);
+      assert.equal(scene.getNavigatedTo(), null);
+      assert.equal(scene.editor.value, "\ufeffGemini Connect\ufeff ");
+      scene.closeMenu();
+      ov.destroy();
+    }
+
+    // 5) 关联应用分组内含 1 个非默认名自定义 MCP（即使没有 app footer）：仅自动探测分组内该项且不持久化、按钮文案一致、二次调用不重复挂载
+    {
+      const scene = makeGroupedGeminiScene({ customApps: ["My Local MCP"], includeAppFooter: false });
+      let savedName = "";
+      const ov = mountGeminiConnectOverlay({
+        shadowMode: "open",
+        transport: {
+          mode: "extension",
+          defaultConnectorName: "Gemini Connect",
+          getConnectorName: async () => savedName,
+          setConnectorName: async (v) => { savedName = v; },
+          getDashboard: async () => makeDemoDash(),
+          listApprovals: async () => ({ items: [] }),
+          listActivity: async () => ({ items: [], nextCursor: null }),
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const res = await ov.activateConnector();
+      assert.equal(res.status, "activated");
+      assert.equal(res.autoDetected, true);
+      assert.equal(res.name, "My Local MCP");
+      assert.deepEqual(scene.clicked, ["My Local MCP"]);
+      assert.equal(scene.getNavigatedTo(), null);
+      assert.equal(savedName, "", "自动探测不得将 My Local MCP 持久化为用户配置名");
+      const bottom = scene.doc.querySelector('[data-gemini-connect-host="bottom"]');
+      const actBtn = bottom._shadow.querySelector('[data-action="activate-connector"]');
+      assert.equal(actBtn?.getAttribute("aria-label"), "取消激活：My Local MCP", "已激活按钮 aria-label 应与实际挂载连接名一致");
+      const dupRes = await ov.activateConnector();
+      assert.equal(dupRes.status, "already_active", "自动探测挂载后重复调用 activateConnector 不应重复插入芯片");
+      assert.equal(dupRes.name, "My Local MCP");
+      assert.deepEqual(scene.clicked, ["My Local MCP"]);
+      scene.closeMenu();
+      ov.destroy();
+    }
+
+    // 6) skill 项先于「关联应用」分组渲染时，轮询应等待分组出现再命中 Gemini Connect
+    {
+      const scene = makeGroupedGeminiScene({ customApps: ["Gemini Connect"], delayGroupMs: 40 });
+      const res = await activateGeminiConnector({
+        doc: scene.doc,
+        pillEl: scene.pill,
+        targetName: "Gemini Connect",
+        timeoutMs: 400,
+      });
+      assert.equal(res.status, "activated");
+      assert.equal(res.name, "Gemini Connect");
+      assert.deepEqual(scene.clicked, ["Gemini Connect"]);
+      assert.equal(scene.getNavigatedTo(), null);
+      scene.closeMenu();
+    }
+
+    // 7) 繁体中文 / 扩展程序 / 英文 See all 底部管理项不得被自动探测误点；同一 group 内同时存在 skillFooter 与 appFooter 时仍隔离 skill
+    {
+      const doc = makeDoc();
+      globalThis.document = doc;
+      const menu = new MockElement("div", { role: "menu" });
+      const zhTwGroup = new MockElement("div", { role: "group", "aria-label": "已連結的應用程式" });
+      zhTwGroup.append(
+        makeMenuItem("Gmail, Email"),
+        makeMenuItem("查看所有已連結的應用程式"),
+        makeMenuItem("管理擴充功能"),
+        makeMenuItem("See all connected apps")
+      );
+      menu.append(zhTwGroup);
+      doc.body.append(menu);
+      const parsedTw = extractConnectorMenuCandidates(doc);
+      assert.equal(parsedTw.hasAppsGroup, true);
+      assert.deepEqual(parsedTw.customApps, [], "繁中/扩展程序/See all 底部管理项绝不得成为自定义 MCP 候选");
+      assert.deepEqual(parsedTw.autoDetectApps, []);
+      menu.remove();
+
+      const sharedMenu = new MockElement("div", { role: "menu" });
+      const sharedGroup = new MockElement("div", { role: "group", "aria-label": "关联应用" });
+      sharedGroup.append(
+        makeMenuItem("custom-skill-helper, Custom skill"),
+        makeMenuItem("查看所有 skill"),
+        makeMenuItem("Gmail, Email"),
+        makeMenuItem("查看所有关联应用")
+      );
+      sharedMenu.append(sharedGroup);
+      doc.body.append(sharedMenu);
+      const parsedShared = extractConnectorMenuCandidates(doc);
+      assert.deepEqual(parsedShared.skills.map((s) => s.name), ["custom-skill-helper"], "同组内位于查看所有 skill 之前的项应隔离至 skills");
+      assert.deepEqual(parsedShared.customApps, []);
+      assert.deepEqual(parsedShared.autoDetectApps, []);
+      sharedMenu.remove();
+    }
   }
 }
 
