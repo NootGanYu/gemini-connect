@@ -188,6 +188,7 @@ export function createConsoleController({
     addingWorkspace: false,
     removingProjectConfirmId: null,
     removingProjectId: null,
+    settingDefaultProjectId: null,
     fineMatrixOpen: false,
     riskConfirm: null,
     policyDraft: null,
@@ -1297,7 +1298,7 @@ export function createConsoleController({
 
     async onConfirmRemoveProject(projectId) {
       const targetId = String(projectId ?? "").trim();
-      if (!targetId || state.removingProjectId) return;
+      if (!targetId || state.removingProjectId || state.settingDefaultProjectId) return;
       state.removingProjectId = targetId;
       renderWorkspacesPanel($("panel-workspaces"), state, handlers);
       try {
@@ -1313,6 +1314,39 @@ export function createConsoleController({
         state.removingProjectId = null;
         renderWorkspacesPanel($("panel-workspaces"), state, handlers);
         showToast(error?.message || t("panel.workspaceRemoveFailed"), "error");
+      }
+    },
+
+    async onSetDefaultProject(projectId) {
+      const targetId = String(projectId ?? "").trim();
+      if (!targetId || state.settingDefaultProjectId || state.removingProjectId) return;
+      state.settingDefaultProjectId = targetId;
+      renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+      try {
+        await backend.setDefaultWorkspace(targetId);
+        state.selectedProjectId = targetId;
+        await refreshAll(true);
+        const dash = state.dashboard;
+        if (dash && !state.transportError) {
+          for (const p of dash.projects ?? []) {
+            p.isDefault = p.id === targetId;
+          }
+          const hasPolicy = (dash.policies ?? []).some(
+            (entry) =>
+              entry.projectId === targetId &&
+              (!state.selectedConnectionId || entry.policy?.connectionId === state.selectedConnectionId)
+          );
+          showToast(
+            t(hasPolicy ? "panel.workspaceDefaultSet" : "panel.workspaceDefaultSetNeedPreset", { id: targetId })
+          );
+        } else {
+          showToast(t("panel.workspaceDefaultSet", { id: targetId }));
+        }
+      } catch (error) {
+        showToast(error?.message || t("panel.workspaceDefaultFailed"), "error");
+      } finally {
+        state.settingDefaultProjectId = null;
+        renderWorkspacesPanel($("panel-workspaces"), state, handlers);
       }
     },
 
@@ -1810,6 +1844,9 @@ export function createConsoleController({
           state.loading ||
           state.decidingIds.size > 0 ||
           state.policySaveState === "saving" ||
+          Boolean(state.settingDefaultProjectId) ||
+          Boolean(state.removingProjectId) ||
+          Boolean(state.addingWorkspace) ||
           state.wizard.open
         ) {
           return;

@@ -1754,6 +1754,47 @@ export class MockWorkbenchBackend {
     };
   }
 
+  async setDefaultWorkspace(projectId) {
+    await this._delay(Math.min(this.latencyMs, 60));
+    this._checkTransport();
+    const dash = this.state.dashboard;
+    if (!dash || dash.service?.state !== "ready") {
+      throw makeErr("unavailable", "本机权限服务未就绪。");
+    }
+    const id = String(projectId ?? "").trim();
+    if (!id) {
+      throw makeErr("invalid_project", "请指定要切换的工作区名称。");
+    }
+    const target = dash.projects.find((p) => p.id === id);
+    if (!target) {
+      throw makeErr("not_found", `未找到工作区：${id}`);
+    }
+    for (const p of dash.projects) {
+      p.isDefault = p.id === id;
+    }
+    this.state.activities.unshift({
+      id: `act_ws_def_${Date.now()}`,
+      approvalId: null,
+      connectionId: dash.connections?.[0]?.id ?? "",
+      source: "Gemini Connect",
+      projectId: id,
+      action: "projects.setDefault",
+      actionLabel: "切换当前工作目录",
+      status: "succeeded",
+      createdAt: new Date().toISOString(),
+      summary: `已将当前工作目录切换为「${id}」`,
+      log: `path=${target.path}\nisDefault=true`,
+    });
+    return {
+      id: target.id,
+      projectId: target.id,
+      path: target.path,
+      tasks: Array.isArray(target.tasks) ? [...target.tasks] : [],
+      isDefault: true,
+      defaultProjectId: target.id,
+    };
+  }
+
   async revealPath(rawPath, projectId = null) {
     await this._delay(Math.min(this.latencyMs, 40));
     this._checkTransport();

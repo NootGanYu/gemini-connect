@@ -5379,6 +5379,64 @@ function makeDoc(...cards) {
     }
 
     ctrl.destroy();
+
+    // 22. Issue #15 回归：Web 扩展与桌面端一键切换当前工作目录（设为默认 + 无规则提示 + 离线失败反馈）
+    for (const isDesktopMode of [false, true]) {
+      const doc = makeConsoleDoc20();
+      const mock = new MockWorkbenchBackend("ready", { latencyMs: 0 });
+      mock.state.dashboard.projects = [
+        { id: "alpha", path: "D:/repo/alpha", tasks: [], isDefault: true },
+        { id: "beta", path: "D:/repo/beta", tasks: [], isDefault: false },
+      ];
+      mock.state.dashboard.policies = [
+        {
+          projectId: "alpha",
+          revision: 1,
+          policy: {
+            connectionId: mock.state.dashboard.connections[0].id,
+            read: "allow",
+            write: "ask",
+            delete: "deny",
+            push: "deny",
+            power: "deny",
+            command: "ask",
+            tasks: {},
+            plugins: {},
+          },
+        },
+      ];
+
+      const ctrl = createConsoleController({ doc, backend: mock, isDesktop: isDesktopMode, isLive: true, enableTimers: false });
+      await ctrl.refreshAll(true);
+      doc.getElementById("tab-workspaces").click();
+      const wsPanel = doc.getElementById("panel-workspaces");
+
+      const setDefaultBtns = wsPanel.querySelectorAll('[data-action="set-default-workspace"]');
+      const alphaSetBtn = setDefaultBtns.find((b) => b.getAttribute("data-project-id") === "alpha") ?? null;
+      const betaSetBtn = setDefaultBtns.find((b) => b.getAttribute("data-project-id") === "beta") ?? null;
+      assert.equal(alphaSetBtn, null, "当前默认工作区不应渲染切换按钮");
+      assert.ok(betaSetBtn, `isDesktop=${isDesktopMode} 时非默认工作区应渲染「设为当前目录」按钮`);
+
+      betaSetBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(mock.state.dashboard.projects.find((p) => p.id === "beta")?.isDefault, true, "beta 应成为新的默认项目");
+      assert.equal(mock.state.dashboard.projects.find((p) => p.id === "alpha")?.isDefault, false, "alpha 应取消默认标记");
+      assert.equal(ctrl.state.selectedProjectId, "beta", "切换后应选中新默认项目");
+      assert.equal(mock.state.dashboard.policies.length, 1, "旧项目 alpha 权限规则应保留");
+      assert.ok(doc.getElementById("toast").textContent.includes("尚未授权"), "新项目无规则时应提示选择权限预设");
+
+      // 服务离线时切换应明确报错且不修改默认项目
+      mock.state.dashboard.service.state = "offline";
+      const alphaRetryBtn = wsPanel.querySelectorAll('[data-action="set-default-workspace"]').find(
+        (b) => b.getAttribute("data-project-id") === "alpha"
+      );
+      assert.ok(alphaRetryBtn, "切换后原默认项目 alpha 应出现切换按钮");
+      alphaRetryBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(mock.state.dashboard.projects.find((p) => p.id === "beta")?.isDefault, true, "离线失败时不得修改当前默认项目");
+      assert.equal(doc.getElementById("toast").dataset.tone, "error", "离线失败时应展示错误提示");
+      ctrl.destroy();
+    }
   }
 }
 
@@ -5423,4 +5481,4 @@ function makeDoc(...cards) {
   assert.equal(mock.state.desktopMeta.configuredLocalPort, null, "null 清空后 configuredLocalPort 应为 null");
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + pinned island across chat, list and reload + workspaceAdd/remove 0/1/many & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat + console_4_views_and_proxy_wizard + r1_frontend_fixes + r2_mock_port_validation)");
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + pinned island across chat, list and reload + workspaceAdd/remove 0/1/many & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat + console_4_views_and_proxy_wizard + r1_frontend_fixes + r2_mock_port_validation + issue_15_set_default_workspace)");
