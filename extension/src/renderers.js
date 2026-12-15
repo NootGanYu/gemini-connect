@@ -1324,7 +1324,22 @@ export function renderWorkspacesPanel(container, state, handlers) {
 
     const confirmingRemove = canRemove && state.removingProjectConfirmId === project.id;
     const removingThis = state.removingProjectId === project.id;
+    const settingThis = state.settingDefaultProjectId === project.id;
     const actions = el("div", { class: "project-actions" });
+
+    if (!project.isDefault && !confirmingRemove && typeof handlers?.onSetDefaultProject === "function") {
+      const setDefaultBtn = el("button", {
+        type: "button",
+        class: "btn",
+        "data-action": "set-default-workspace",
+        "data-project-id": project.id,
+        disabled: Boolean(state.settingDefaultProjectId || state.removingProjectId),
+        title: t("workspaces.setDefaultTitle", { id: project.id }),
+        text: settingThis ? t("workspaces.settingDefault") : t("workspaces.setDefault"),
+      });
+      setDefaultBtn.addEventListener("click", () => handlers.onSetDefaultProject?.(project.id));
+      actions.append(setDefaultBtn);
+    }
 
     if (confirmingRemove) {
       const confirmBtn = el("button", {
@@ -1351,7 +1366,7 @@ export function renderWorkspacesPanel(container, state, handlers) {
         class: "btn btn-danger",
         "data-action": "remove-workspace",
         "data-project-id": project.id,
-        disabled: Boolean(state.removingProjectId),
+        disabled: Boolean(state.removingProjectId || state.settingDefaultProjectId),
         title: t("workspaces.removeTitle", { id: project.id }),
         text: t("workspaces.remove"),
       });

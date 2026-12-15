@@ -17,6 +17,7 @@ import {
   listApprovals,
   saveProjectPolicy,
   sendExtensionHeartbeat,
+  setDefaultWorkspace,
   setLanguage,
   stopCall,
 } from "./api.js";
@@ -224,6 +225,8 @@ async function handleOperation(message, sender) {
       return addWorkspace(message.path, message.name, message.makeDefault);
     case "projects.remove":
       return removeWorkspace(message.projectId);
+    case "projects.setDefault":
+      return setDefaultWorkspace(message.projectId);
     case "policy.save":
       return saveProjectPolicy(message.projectId, message.policy, message.revision);
     case "connector.url":

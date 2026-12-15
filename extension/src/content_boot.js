@@ -121,6 +121,7 @@
     sendHeartbeat: () => sendOp("extension.heartbeat"),
     addWorkspace: (path, name = "", makeDefault = false) => sendOp("projects.add", { path, name, makeDefault }),
     removeWorkspace: (projectId) => sendOp("projects.remove", { projectId }),
+    setDefaultWorkspace: (projectId) => sendOp("projects.setDefault", { projectId }),
     getDashboard: () => sendOp("dashboard.get"),
     enabledSkills: (projectId, connectionId) => sendOp("skills.enabled", { projectId, connectionId }),
     saveProjectPolicy: (projectId, policy, revision) =>
