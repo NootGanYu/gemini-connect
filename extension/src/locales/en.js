@@ -676,7 +676,7 @@ export default Object.freeze({
   "overlay.toastDeactivatedRemoved": "Deactivated and removed \"{name}\"",
   "overlay.toastDeactivated": "Deactivated \"{name}\"",
   "overlay.toastAlreadyAttached": "\"{name}\" is already attached to this input; ready to send",
-  "overlay.toastAutoDetected": "Auto-detected and activated \"{name}\" (remembered)",
+  "overlay.toastAutoDetected": "Auto-detected and activated \"{name}\"",
   "overlay.toastActivated": "Activated \"{name}\"; ready to ask",
   "overlay.toastMultipleConns": "Multiple custom connectors found; pick one to remember",
   "overlay.toastNoEditor": "Gemini input box not found; switch to a chat input area first",
