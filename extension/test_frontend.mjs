@@ -5379,6 +5379,53 @@ function makeDoc(...cards) {
     }
 
     ctrl.destroy();
+
+    // 22. Issue #14 回归：桌面端健康探测失败时不得同时显示「在线 + 本机权限拦截尚未接入」，且不得把空策略渲染成「全部禁止」
+    {
+      const doc = makeConsoleDoc20();
+      const mock = new MockWorkbenchBackend("ready", { latencyMs: 0 });
+      mock.state.desktopMeta.lifecycle = "running";
+      mock.getDashboard = async () => ({
+        service: { state: "offline" },
+        enforcement: "not_installed",
+        registry: "ready",
+        capabilities: { uiLanguage: true },
+        projects: [{ id: "multi-platform-commerce", path: "D:/repo/multi-platform-commerce", tasks: [], isDefault: true }],
+        plugins: [],
+        connections: [],
+        policies: [],
+        pendingCount: 0,
+        activeCalls: [],
+        lastToolCall: null,
+        connectors: [],
+        ownerNotes: [],
+        mode: "local",
+      });
+
+      const ctrl = createConsoleController({ doc, backend: mock, isDesktop: true, isLive: true, enableTimers: false });
+      await ctrl.refreshAll(true);
+
+      const pill = doc.getElementById("service-pill");
+      const label = doc.getElementById("service-label");
+      const banner = doc.getElementById("global-banner");
+      assert.notEqual(pill.dataset.state, "ready", "探测离线时桌面端状态药丸不得显示 ready");
+      assert.equal(label.textContent, "离线", "探测离线时桌面端不得显示在线");
+      assert.equal(banner.hidden, false, "桌面端进程运行中但服务未就绪时应展示提示横幅");
+      assert.ok(!banner.textContent.includes("尚未接入"), "不得复用「本机权限拦截尚未接入」文案");
+      assert.ok(banner.textContent.includes("未就绪"), "应提示服务尚未就绪");
+
+      doc.getElementById("tab-workspaces").click();
+      const wsPanel = doc.getElementById("panel-workspaces");
+      assert.ok(!wsPanel.textContent.includes("全部禁止"), "降级无法读取规则时不得渲染与真实规则不符的「全部禁止」");
+      assert.ok(wsPanel.querySelector('[data-notice="rules-unavailable"]'), "应渲染无法读取当前规则提示");
+      assert.ok(wsPanel.querySelector('[data-action="retry-rules"]'), "应提供重试按钮");
+
+      await ctrl.handlers.onApplyPreset("full_trust");
+      const toast = doc.getElementById("toast");
+      assert.ok(!toast.textContent.includes("预览："), "不得弹出「预览：已切换为完全信任」静默吞掉保存");
+      assert.equal(ctrl.state.policySaveState, "error", "降级时点击预设应显式报错而非假成功");
+      ctrl.destroy();
+    }
   }
 }
 
@@ -5423,4 +5470,4 @@ function makeDoc(...cards) {
   assert.equal(mock.state.desktopMeta.configuredLocalPort, null, "null 清空后 configuredLocalPort 应为 null");
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + pinned island across chat, list and reload + workspaceAdd/remove 0/1/many & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat + console_4_views_and_proxy_wizard + r1_frontend_fixes + r2_mock_port_validation)");
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + pinned island across chat, list and reload + workspaceAdd/remove 0/1/many & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat + console_4_views_and_proxy_wizard + r1_frontend_fixes + r2_mock_port_validation + issue_14_degraded_status)");
