@@ -105,15 +105,17 @@ def dashboard(directory, store, instance, service):
     catalog_data = {}
     try:
         data = (
-            store.catalog(instance) if store else read_json(directory / "projects.json", {"projects": {}, "default": None})
+            store.catalog(instance)
+            if (store and instance)
+            else read_json(directory / "projects.json", {"projects": {}, "default": None})
         )
         if isinstance(data, dict):
             catalog_data = data
         capabilities = dict(data.get("capabilities", {}), workspaceAdd=bool(data.get("workspaceEndpoint")),
                             workspaceRemove=bool(data.get("workspaceEndpoint")),
                             pathReveal=bool(data.get("revealSupported")) and desktop_available(),
-                            fileCards=bool(data.get("fileCardsSupported")) and desktop_available()) if store else {}
-        plugins = data.get("plugins", []) if store else []
+                            fileCards=bool(data.get("fileCardsSupported")) and desktop_available()) if (store and instance) else {}
+        plugins = data.get("plugins", []) if (store and instance) else []
         for name, p in list(data["projects"].items())[:64]:
             projects.append(
                 {
@@ -138,8 +140,20 @@ def dashboard(directory, store, instance, service):
         for item in plugins
         if isinstance(item, dict) and item.get("permissionKey")
     ]
+    if not (store and instance):
+        plugin_keys = sorted({
+            k
+            for row in summary["policies"]
+            for k in (row["policy"].get("plugins") or {})
+            if isinstance(row["policy"], dict)
+        })
     projects_by_id = catalog_data.get("projects", {}) if isinstance(catalog_data, dict) else {}
-    commands_enabled = bool(capabilities.get("command"))
+    commands_enabled = bool(capabilities.get("command")) or (
+        not (store and instance) and any(
+            isinstance(row["policy"], dict) and "command" in row["policy"]
+            for row in summary["policies"]
+        )
+    )
     for row in summary["policies"]:
         proj_spec = projects_by_id.get(row["projectId"], {}) if isinstance(projects_by_id, dict) else {}
         proj_tasks = proj_spec.get("tasks", {}) if isinstance(proj_spec, dict) else {}
@@ -320,7 +334,7 @@ def dispatch(request, directory=None):
             return error("invalid_request", t("native.invalid_fields", directory=directory))
         instance, service = health(directory)
         path = directory / "control.sqlite3"
-        store = Store(path, note_instance=instance) if instance and path.is_file() else None
+        store = Store(path, note_instance=instance or "") if path.is_file() else None
         if store and (op in ("policy.save", "policy.applyPreset") or op.startswith("skills.")):
             target = request["policy"] if op == "policy.save" else request
             cid = target.get("connectionId") if isinstance(target, dict) else None
@@ -347,6 +361,20 @@ def dispatch(request, directory=None):
                 "webFileCards": saved_cfg["web_file_cards"],
             }
         elif not store:
+            return error("unavailable", t("native.service_unavailable", directory=directory))
+        elif op == "connector.url":
+            from .connector_setup import ConnectorError, full_url
+
+            try:
+                url = full_url(directory, request["projectId"])
+            except ConnectorError as exc:
+                return error(exc.reason, exc.detail or exc.reason)
+            data = {"projectId": request["projectId"], "url": url}
+        elif op == "approvals.list":
+            data = store.approvals(request.get("cursor"))
+        elif op == "activity.list":
+            data = store.activity(request["cursor"])
+        elif not instance:
             return error("unavailable", t("native.service_unavailable", directory=directory))
         elif op.startswith("skills."):
             data = skill_control(store, instance, request)
@@ -380,14 +408,6 @@ def dispatch(request, directory=None):
             data = native_remove(store.catalog(instance), request, directory=directory)
         elif op == "projects.setDefault":
             data = native_set_default(store.catalog(instance), request, directory=directory)
-        elif op == "connector.url":
-            from .connector_setup import ConnectorError, full_url
-
-            try:
-                url = full_url(directory, request["projectId"])
-            except ConnectorError as exc:
-                return error(exc.reason, exc.detail or exc.reason)
-            data = {"projectId": request["projectId"], "url": url}
         elif op == "policy.save":
             catalog = store.catalog(instance)
             plugin_keys = {item["permissionKey"] for item in catalog.get("plugins", [])}
@@ -433,12 +453,8 @@ def dispatch(request, directory=None):
             data["preset"] = preset
         elif op == "calls.stop":
             data = store.stop_call(instance, request["id"])
-        elif op == "approvals.list":
-            data = store.approvals(request.get("cursor"))
-        elif op == "approvals.decide":
-            data = store.decide(request["id"], request["decision"], instance=instance)
         else:
-            data = store.activity(request["cursor"])
+            data = store.decide(request["id"], request["decision"], instance=instance)
         return {"v": 1, "ok": True, "data": data}
     except (Problem, WorkspaceError, RevealError) as exc:
         return error(exc.code, str(exc))

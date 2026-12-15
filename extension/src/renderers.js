@@ -1188,16 +1188,6 @@ export function renderWorkspacesPanel(container, state, handlers) {
   const plugins = Array.isArray(dash.plugins) ? dash.plugins : [];
   const notInstalled = dash.enforcement !== "active";
 
-  if (notInstalled && svcReady) {
-    stack.append(
-      el("div", {
-        class: "policy-notice",
-        "data-tone": "preview",
-        text: t("perm.notEnforcedBanner"),
-      })
-    );
-  }
-
   // 1. 已授权工作区列表 + 添加文件夹
   const canAdd = Boolean(isDesktop || dash.capabilities?.workspaceAdd);
   const canRemove =
@@ -1444,7 +1434,27 @@ export function renderWorkspacesPanel(container, state, handlers) {
     );
   }
 
-  if (!notInstalled && !editingLocal && !connections.length) {
+  if (notInstalled || (!svcReady && !editingLocal && !connections.length)) {
+    const errBox = el("div", { class: "policy-notice", "data-tone": "warn", "data-notice": "rules-unavailable" }, [
+      el("div", { text: t("perm.rulesUnavailableNotice") }),
+    ]);
+    if (typeof handlers?.onRefreshAll === "function") {
+      const retryBtn = el("button", {
+        type: "button",
+        class: "btn",
+        "data-action": "retry-rules",
+        text: t("perm.rulesUnavailableRetry"),
+        style: "margin-top:6px;",
+      });
+      retryBtn.addEventListener("click", () => handlers.onRefreshAll?.());
+      errBox.append(retryBtn);
+    }
+    stack.append(errBox);
+    container.append(stack);
+    return;
+  }
+
+  if (!editingLocal && !connections.length) {
     stack.append(el("div", { class: "policy-notice", "data-notice": "no-remote", text: t("workspaces.noRemote") }));
     container.append(stack);
     return;

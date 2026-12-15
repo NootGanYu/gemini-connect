@@ -446,13 +446,18 @@ export function createConsoleController({
       return;
     }
 
-    const ready =
-      state.dashboard?.service?.state === "ready" || state.desktopInfo?.lifecycle === "running";
+    const ready = state.dashboard?.service?.state === "ready";
     pill.dataset.state = ready ? "ready" : state.desktopInfo?.lifecycle === "error" ? "error" : "offline";
     label.textContent = ready ? t("panel.online") : t("panel.offline");
 
     if (!ready) {
-      banner.hidden = true;
+      if (state.desktopInfo?.lifecycle === "running") {
+        banner.dataset.tone = "warn";
+        banner.textContent = t("panel.serviceNotReadyBanner");
+        banner.hidden = false;
+      } else {
+        banner.hidden = true;
+      }
     } else if (state.dashboard?.enforcement === "not_installed") {
       banner.dataset.tone = "warn";
       banner.textContent = t("panel.readonlyBanner");
@@ -761,7 +766,7 @@ export function createConsoleController({
       state.approvals = appRes.items ?? [];
       state.approvalsUnsupported = Boolean(appRes.unsupported);
       state.approvalsError =
-        appRes.error && dash.enforcement === "active"
+        appRes.error && dash.enforcement === "active" && dash.service?.state === "ready"
           ? appRes.error.message || t("panel.fetchApprovalsFailed")
           : null;
       const freshActivities = actRes.items ?? [];
@@ -774,7 +779,7 @@ export function createConsoleController({
       }
       state.activityUnsupported = Boolean(actRes.unsupported);
       state.activityError =
-        actRes.error && dash.enforcement === "active"
+        actRes.error && dash.enforcement === "active" && dash.service?.state === "ready"
           ? actRes.error.message || t("panel.fetchActivityFailed")
           : null;
 
@@ -1402,8 +1407,11 @@ export function createConsoleController({
       if (!dash || !state.selectedProjectId || !state.selectedConnectionId) return;
       const { selectedProjectId, selectedConnectionId } = state;
       if (dash.enforcement !== "active") {
-        showToast(t("panel.previewAutoAll"));
+        state.policySaveState = "error";
+        state.policySaveCode = "unavailable";
+        state.policySaveMessage = t("perm.rulesUnavailableNotice");
         renderWorkspacesPanel($("panel-workspaces"), state, handlers);
+        showToast(state.policySaveMessage, "error");
         return;
       }
       state.policySaveState = "saving";
