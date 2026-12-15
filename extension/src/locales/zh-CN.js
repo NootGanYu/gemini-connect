@@ -676,7 +676,7 @@ export default Object.freeze({
   "overlay.toastDeactivatedRemoved": "已取消激活并移除「{name}」",
   "overlay.toastDeactivated": "已取消激活「{name}」",
   "overlay.toastAlreadyAttached": "当前输入框已挂载「{name}」，可直接发送",
-  "overlay.toastAutoDetected": "已自动识别并激活「{name}」（已记住）",
+  "overlay.toastAutoDetected": "已自动识别并激活「{name}」",
   "overlay.toastActivated": "已激活「{name}」，可直接提问",
   "overlay.toastMultipleConns": "检测到多个自定义连接，请点选一次以记住",
   "overlay.toastNoEditor": "未找到 Gemini 输入框，请先切到对话输入区域",

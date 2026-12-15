@@ -3435,10 +3435,10 @@ function isSkillFooterText(text) {
 function isAppFooterText(text) {
   const s = String(text ?? "").trim().toLowerCase();
   return (
-    /^查看所有关联应用/.test(s) ||
-    /^查看所有应用/.test(s) ||
-    /^view all\s*(connected\s*)?(apps|extensions)/.test(s) ||
-    /^manage\s*(connected\s*)?(apps|extensions)/.test(s)
+    /^查看所有(?:已)?(?:关联的?应用|应用|扩展程序|連結的應用程式|應用程式|擴充功能)/.test(s) ||
+    /^管理(?:已)?(?:关联的?应用|应用|扩展程序|連結的應用程式|應用程式|擴充功能)/.test(s) ||
+    /^(?:view|see)\s+all\s*(?:connected\s*)?(?:apps|extensions)/.test(s) ||
+    /^manage\s*(?:all\s*)?(?:connected\s*)?(?:apps|extensions)/.test(s)
   );
 }
 
@@ -3450,6 +3450,83 @@ function isNonConnectorMenuText(text) {
   return NON_CONNECTOR_MENU_RE.test(String(text ?? "").trim());
 }
 
+const BUILTIN_SKILL_DESC_RE = /(?:可重复使用的指令|reusable\s+instructions?)/i;
+const BUILTIN_SKILL_PREFIX_RE = /^skills?(?:\s*[,，:：]|\s+[-–—](?:\s+|$))/i;
+
+function isBuiltinSkillName(name) {
+  return /^skills?$/i.test(normalizeConnectorName(name));
+}
+
+function isDisallowedConnectorName(value) {
+  const norm = normalizeConnectorName(value);
+  if (!norm) return false;
+  return (
+    isNonConnectorMenuText(norm) ||
+    isBuiltinSkillName(norm) ||
+    BUILTIN_SKILL_PREFIX_RE.test(norm) ||
+    BUILTIN_SKILL_DESC_RE.test(norm)
+  );
+}
+
+function sanitizeConnectorName(value) {
+  const raw = normalizeConnectorName(value);
+  return !raw || isDisallowedConnectorName(raw) ? "" : raw;
+}
+
+function isNavigationHref(href) {
+  const s = String(href ?? "").trim();
+  if (!s) return false;
+  return !s.startsWith("#") && !/^javascript:/i.test(s);
+}
+
+function isBuiltinSkillMenuItem({ name, rawText, aria, href }) {
+  if (isBuiltinSkillName(name)) return true;
+  if (/(?:^|\/)(?:customize\/)?skills?(?:[/?#]|$)/i.test(String(href ?? ""))) return true;
+  const combined = `${rawText || ""}\n${aria || ""}`;
+  if (BUILTIN_SKILL_DESC_RE.test(combined)) return true;
+  return (
+    BUILTIN_SKILL_PREFIX_RE.test(String(rawText ?? "").trim()) ||
+    BUILTIN_SKILL_PREFIX_RE.test(String(aria ?? "").trim())
+  );
+}
+
+function getGroupLabelText(groupEl, doc) {
+  if (!groupEl) return "";
+  const direct = (groupEl.getAttribute?.("aria-label") || "").trim();
+  if (direct) return direct;
+  const labelledBy = (groupEl.getAttribute?.("aria-labelledby") || "").trim();
+  if (labelledBy) {
+    const root = typeof groupEl.getRootNode === "function" ? groupEl.getRootNode() : null;
+    const parts = labelledBy
+      .split(/\s+/)
+      .map((id) => {
+        const node =
+          (typeof root?.getElementById === "function" ? root.getElementById(id) : null) ||
+          (typeof doc?.getElementById === "function" ? doc.getElementById(id) : null);
+        return (node?.textContent || "").trim();
+      })
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join(" ");
+  }
+  return "";
+}
+
+function isConnectedAppsGroupLabel(text) {
+  const s = String(text ?? "").trim().toLowerCase();
+  if (!s) return false;
+  return (
+    /^(?:(?:已)?关联的?应用|(?:已)?連結的應用程式|扩展程序|擴充功能)$/.test(s) ||
+    /^(?:connected\s+)?apps?$/.test(s) ||
+    /^extensions?$/.test(s)
+  );
+}
+
+function isSkillGroupLabel(text) {
+  const s = String(text ?? "").trim().toLowerCase();
+  if (!s) return false;
+  return /^skills?$/.test(s) || /^(?:我的\s*)?技能$/.test(s);
+}
+
 export function parseMentionMenuItem(elNode) {
   if (!elNode) return null;
   const aria = (elNode.getAttribute?.("aria-label") || "").trim();
@@ -3457,6 +3534,13 @@ export function parseMentionMenuItem(elNode) {
   const rawText = rawInner || aria;
   if (!rawText) return null;
 
+  const ancestorLink = elNode.closest?.("a[href]") || elNode.closest?.("a");
+  const selfOrAncestorHref =
+    (elNode.getAttribute?.("href") || "").trim() ||
+    (ancestorLink?.getAttribute?.("href") || "").trim();
+  const childLink = elNode.querySelector?.("a[href]") || elNode.querySelector?.("a");
+  const childHref = (childLink?.getAttribute?.("href") || "").trim();
+  const href = selfOrAncestorHref || childHref;
   const isSkillFooter = isSkillFooterText(rawText) || isSkillFooterText(aria);
   const isAppFooter = isAppFooterText(rawText) || isAppFooterText(aria);
 
@@ -3478,13 +3562,21 @@ export function parseMentionMenuItem(elNode) {
   }
   if (!titleText) return null;
 
+  const isBuiltinSkill =
+    !isSkillFooter &&
+    !isAppFooter &&
+    isBuiltinSkillMenuItem({ name: titleText, rawText, aria, href });
+
   return {
     el: elNode,
     name: titleText,
     rawText,
+    href,
+    isNavigationLink: isNavigationHref(selfOrAncestorHref),
     isSkillFooter,
     isAppFooter,
     isFooterNav: isSkillFooter || isAppFooter,
+    isBuiltinSkill,
   };
 }
 
@@ -3529,13 +3621,39 @@ export function extractConnectorMenuCandidates(doc, { excludeNodes = null } = {}
     rawNodes = querySelectorAllDeep(doc, '[role="menuitem"], [role="option"]').filter(filterNode);
   }
   const parsed = rawNodes
-    .map(parseMentionMenuItem)
+    .map((node) => {
+      const item = parseMentionMenuItem(node);
+      if (!item) return null;
+      return { ...item, groupEl: node.closest?.('[role="group"]') || null };
+    })
     .filter((p) => p && !isNonConnectorMenuText(p.name) && !isNonConnectorMenuText(p.rawText));
   if (parsed.length === 0) {
-    return { all: [], apps: [], customApps: [], skills: [] };
+    return { all: [], apps: [], customApps: [], autoDetectApps: [], skills: [], hasAppsGroup: false };
   }
 
-  // 根据 Gemini 官方 @ 菜单锚点（查看所有 skill / 查看所有关联应用）切分区段
+  // 优先按「关联应用」role="group" 分组识别 apps；无分组结构时回退至 footer 位置切分
+  const appsGroups = new Set();
+  const skillGroups = new Set();
+  for (const p of parsed) {
+    if (!p.groupEl) continue;
+    const label = getGroupLabelText(p.groupEl, doc);
+    if (isConnectedAppsGroupLabel(label)) {
+      appsGroups.add(p.groupEl);
+    } else if (isSkillGroupLabel(label)) {
+      skillGroups.add(p.groupEl);
+    }
+  }
+  for (const p of parsed) {
+    if (!p.groupEl) continue;
+    if (p.isAppFooter) {
+      appsGroups.add(p.groupEl);
+      skillGroups.delete(p.groupEl);
+    } else if (p.isSkillFooter && !appsGroups.has(p.groupEl)) {
+      skillGroups.add(p.groupEl);
+    }
+  }
+
+  const hasAppsGroup = appsGroups.size > 0;
   const skillFooterIdx = parsed.findIndex((p) => p.isSkillFooter);
   const appFooterIdx = parsed.findIndex((p) => p.isAppFooter);
 
@@ -3543,19 +3661,57 @@ export function extractConnectorMenuCandidates(doc, { excludeNodes = null } = {}
   for (let i = 0; i < parsed.length; i++) {
     const p = parsed[i];
     if (p.isFooterNav) continue;
+    let inAppsGroup = Boolean(p.groupEl && appsGroups.has(p.groupEl));
     let section = "app";
-    if (skillFooterIdx >= 0 && i < skillFooterIdx) {
+    if (p.isBuiltinSkill) {
       section = "skill";
-    } else if (appFooterIdx >= 0 && i > appFooterIdx) {
+      inAppsGroup = false;
+    } else if (p.isNavigationLink) {
       section = "other";
+      inAppsGroup = false;
+    } else if (hasAppsGroup) {
+      if (inAppsGroup) {
+        if (skillFooterIdx >= 0 && i < skillFooterIdx) {
+          section = "skill";
+          inAppsGroup = false;
+        } else if (appFooterIdx >= 0 && i > appFooterIdx) {
+          section = "other";
+          inAppsGroup = false;
+        } else {
+          section = "app";
+        }
+      } else if ((p.groupEl && skillGroups.has(p.groupEl)) || (skillFooterIdx >= 0 && i < skillFooterIdx)) {
+        section = "skill";
+      } else {
+        section = "other";
+      }
+    } else {
+      if ((p.groupEl && skillGroups.has(p.groupEl)) || (skillFooterIdx >= 0 && i < skillFooterIdx)) {
+        section = "skill";
+      } else if (appFooterIdx >= 0 && i > appFooterIdx) {
+        section = "other";
+      }
     }
-    items.push({ ...p, section });
+    items.push({ ...p, section, inAppsGroup });
   }
 
   const apps = items.filter((it) => it.section === "app");
   const skills = items.filter((it) => it.section === "skill");
   const customApps = apps.filter((it) => !BUILTIN_GEMINI_APPS.has(it.name.toLowerCase()));
-  return { all: items, apps, customApps, skills };
+  let autoDetectApps = [];
+  if (hasAppsGroup) {
+    autoDetectApps = customApps.filter((it) => it.inAppsGroup);
+  } else if (appFooterIdx >= 0) {
+    autoDetectApps = customApps;
+  }
+  return {
+    all: items,
+    apps,
+    customApps,
+    autoDetectApps,
+    skills,
+    hasAppsGroup,
+  };
 }
 
 export function findComposerEditor(doc, pillEl = null) {
@@ -4237,6 +4393,9 @@ export async function activateGeminiConnector({
     return { status: "no_editor" };
   }
   const wanted = normalizeConnectorName(targetName);
+  if (wanted && isDisallowedConnectorName(wanted)) {
+    return { status: "not_found", wanted, availableApps: [] };
+  }
   if (wanted && hasConnectorMentionInEditor(editor, wanted)) {
     moveCaretToEnd(editor, doc);
     return { status: "already_active", name: wanted };
@@ -4247,7 +4406,7 @@ export async function activateGeminiConnector({
   const hasLeadingAt = /^@(?:\s|$)/.test(initialText);
   let menu = hasLeadingAt
     ? extractConnectorMenuCandidates(doc)
-    : { all: [], apps: [], customApps: [], skills: [] };
+    : { all: [], apps: [], customApps: [], autoDetectApps: [], skills: [], hasAppsGroup: false };
   let inserted = { method: "reused", insertedText: "" };
   let stashedDraft = "";
   const rootEl = doc.documentElement;
@@ -4264,7 +4423,7 @@ export async function activateGeminiConnector({
   };
 
   try {
-    if (menu.all.length === 0) {
+    if (menu.apps.length === 0) {
       // 若页面上有残留的无关菜单（如「上传和工具」子菜单），先发 Escape 关闭避免遮挡 @ 列表
       const openMenus = [...doc.querySelectorAll('[role="menu"]')].filter(isElementVisibleForMention);
       if (openMenus.length > 0) {
@@ -4308,7 +4467,7 @@ export async function activateGeminiConnector({
       let poked = false;
       while (Date.now() <= deadline) {
         menu = extractConnectorMenuCandidates(doc, { excludeNodes: preExistingNodes });
-        if (menu.all.length > 0) break;
+        if (menu.apps.length > 0) break;
         if (!poked && Date.now() - startedAt >= 240) {
           poked = true;
           if (getEditorPlainText(editor).startsWith("@")) {
@@ -4333,21 +4492,21 @@ export async function activateGeminiConnector({
     if (wantedLower) {
       matched =
         menu.apps.find((it) => it.name.toLowerCase() === wantedLower) ||
-        menu.all.find((it) => it.name.toLowerCase() === wantedLower) ||
         menu.customApps.find((it) => it.name.toLowerCase().includes(wantedLower)) ||
         null;
     }
 
     if (!matched) {
-      if (menu.customApps.length === 1) {
-        matched = menu.customApps[0];
+      const autoCandidates = menu.autoDetectApps || [];
+      if (autoCandidates.length === 1) {
+        matched = autoCandidates[0];
         autoDetected = true;
-      } else if (menu.customApps.length > 1) {
+      } else if (autoCandidates.length > 1) {
         rollbackStashedOrAt();
         dismissFloatingMenus(doc);
         return {
           status: "needs_choice",
-          candidates: menu.customApps.map((it) => it.name),
+          candidates: autoCandidates.map((it) => it.name),
         };
       } else {
         rollbackStashedOrAt();
@@ -4706,6 +4865,7 @@ export function mountGeminiConnectOverlay({
     connectorProjectId: "",
     activatingConnector: false,
     connectorDraftActive: false, // 当前输入框内是否实时挂载着目标芯片
+    activeDraftConnectorName: "", // 本次激活实际挂载到输入框的连接器名（仅内存态，不持久化）
     activatedChatPaths: new Set(), // 当前已挂载过工具的会话路径（持久化至 localStorage）
     deactivatedChatPaths: new Set(), // 主动取消激活的会话路径（持久化至 localStorage，覆盖后端会话记录兜底）
     pendingHomeActivatedAt: 0, // 首页激活后等待首条消息跳转到具体会话时承接状态
@@ -4845,23 +5005,51 @@ export function mountGeminiConnectOverlay({
   state.connectorNameDraft = defaultConnectorName;
 
   function effectiveConnectorName() {
-    const cleaned = normalizeConnectorName(state.connectorName);
-    if (cleaned && !isNonConnectorMenuText(cleaned)) return cleaned;
+    const cleaned = sanitizeConnectorName(state.connectorName);
+    if (cleaned) return cleaned;
     // 当前项目没有专属名称时回退全局默认名（旧单连接器用户行为不变）。
     return defaultConnectorName;
   }
 
   function projectConnectorName(projectId) {
     if (!projectId) return "";
-    return normalizeConnectorName(state.connectorMap?.[projectId] || "");
+    return sanitizeConnectorName(state.connectorMap?.[projectId] || "");
+  }
+
+  function sanitizeConnectorMap(rawMap, persistFix = false) {
+    if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) return {};
+    const out = {};
+    const dirtyIds = [];
+    for (const [pid, val] of Object.entries(rawMap)) {
+      const raw = normalizeConnectorName(val);
+      const cleaned = sanitizeConnectorName(raw);
+      if (raw && !cleaned) {
+        dirtyIds.push(pid);
+        continue;
+      }
+      out[pid] = cleaned;
+    }
+    if (persistFix && dirtyIds.length > 0) {
+      if (typeof transport.setConnectorForProject === "function") {
+        for (const pid of dirtyIds) {
+          Promise.resolve(transport.setConnectorForProject(pid, "")).catch(() => {});
+        }
+      } else if (transport.mode !== "extension") {
+        try {
+          localStorage.setItem("gemini_connect_connector_map_v1", JSON.stringify(out));
+        } catch {}
+      }
+    }
+    return out;
   }
 
   function applyProjectConnectorName(forceDraft = false) {
     const projectId = state.selectedProjectId;
     const projectChanged = state.connectorProjectId !== projectId;
     state.connectorProjectId = projectId;
+    const cleanGlobal = sanitizeConnectorName(state.globalConnectorName);
     if (!projectId) {
-      state.connectorName = state.globalConnectorName || "";
+      state.connectorName = cleanGlobal;
       if (forceDraft || !state.connectorNameDraft) {
         state.connectorNameDraft = state.connectorName || defaultConnectorName;
       }
@@ -4869,10 +5057,10 @@ export function mountGeminiConnectOverlay({
     }
     const registered = state.selectedConnectionId === `remote-secret:${projectId}`
       ? state.dashboard?.connectors?.find(c => c.project === projectId) : null;
-    let forProject = normalizeConnectorName(registered?.name) || projectConnectorName(projectId);
+    let forProject = sanitizeConnectorName(registered?.name) || projectConnectorName(projectId);
     // 老用户迁移：完全没有项目映射时，把旧全局连接器名一次性归到当前项目。
-    if (!forProject && state.globalConnectorName && Object.keys(state.connectorMap || {}).length === 0) {
-      forProject = state.globalConnectorName;
+    if (!forProject && cleanGlobal && Object.keys(state.connectorMap || {}).length === 0) {
+      forProject = cleanGlobal;
       state.connectorMap = { ...(state.connectorMap || {}), [projectId]: forProject };
       if (typeof transport.setConnectorForProject === "function") {
         Promise.resolve(transport.setConnectorForProject(projectId, forProject)).catch(() => {});
@@ -4891,8 +5079,7 @@ export function mountGeminiConnectOverlay({
   }
 
   function setConnectorName(nextName) {
-    const raw = normalizeConnectorName(nextName);
-    const cleaned = isNonConnectorMenuText(raw) ? "" : raw;
+    const cleaned = sanitizeConnectorName(nextName);
     state.connectorName = cleaned;
     state.connectorNameDraft = cleaned || defaultConnectorName;
     const projectId = state.selectedProjectId;
@@ -4924,7 +5111,7 @@ export function mountGeminiConnectOverlay({
     Promise.resolve(transport.getConnectorMap())
       .then((saved) => {
         if (destroyed) return;
-        state.connectorMap = saved && typeof saved === "object" ? saved : {};
+        state.connectorMap = sanitizeConnectorMap(saved, true);
         applyProjectConnectorName(true);
         scanWebConsent();
         renderTop();
@@ -4934,7 +5121,7 @@ export function mountGeminiConnectOverlay({
   } else if (transport.mode !== "extension") {
     try {
       const map = JSON.parse(localStorage.getItem("gemini_connect_connector_map_v1") || "{}");
-      state.connectorMap = map && typeof map === "object" ? map : {};
+      state.connectorMap = sanitizeConnectorMap(map, true);
     } catch {}
   }
   if (typeof transport.getConnectorName === "function") {
@@ -4942,7 +5129,7 @@ export function mountGeminiConnectOverlay({
       .then((saved) => {
         if (destroyed) return;
         const raw = normalizeConnectorName(saved);
-        const cleaned = isNonConnectorMenuText(raw) ? "" : raw;
+        const cleaned = sanitizeConnectorName(raw);
         if (raw && !cleaned && typeof transport.setConnectorName === "function") {
           Promise.resolve(transport.setConnectorName("")).catch(() => {});
         }
@@ -4955,15 +5142,19 @@ export function mountGeminiConnectOverlay({
       .catch(() => {});
   } else if (transport.mode !== "extension") {
     try {
-      const saved = normalizeConnectorName(localStorage.getItem("gemini_connect_connector_name") || "");
-      state.globalConnectorName = saved;
+      const raw = normalizeConnectorName(localStorage.getItem("gemini_connect_connector_name") || "");
+      const cleaned = sanitizeConnectorName(raw);
+      if (raw && !cleaned) {
+        localStorage.setItem("gemini_connect_connector_name", "");
+      }
+      state.globalConnectorName = cleaned;
       applyProjectConnectorName(true);
     } catch {}
   }
   if (typeof transport.onConnectorNameChange === "function") {
     unsubConnectorStorage = transport.onConnectorNameChange((nextVal) => {
       if (destroyed) return;
-      const cleaned = normalizeConnectorName(nextVal);
+      const cleaned = sanitizeConnectorName(nextVal);
       if (cleaned === state.globalConnectorName) return;
       state.globalConnectorName = cleaned;
       applyProjectConnectorName(false);
@@ -4975,7 +5166,7 @@ export function mountGeminiConnectOverlay({
   if (typeof transport.onConnectorMapChange === "function") {
     unsubConnectorMapStorage = transport.onConnectorMapChange((nextMap) => {
       if (destroyed) return;
-      state.connectorMap = nextMap && typeof nextMap === "object" ? nextMap : {};
+      state.connectorMap = sanitizeConnectorMap(nextMap, false);
       applyProjectConnectorName(true);
       scanWebConsent();
       renderTop();
@@ -5750,8 +5941,15 @@ export function mountGeminiConnectOverlay({
   function syncConnectorActiveState(triggerRender = true) {
     const prev = isConnectorActiveNow();
     const editor = findComposerEditor(document, cachedFound?.pill || null);
-    const inDraft = Boolean(editor && hasConnectorMentionInEditor(editor, effectiveConnectorName()));
+    const primaryName = effectiveConnectorName();
+    const activeName = state.activeDraftConnectorName;
+    const inDraft = Boolean(
+      editor &&
+        (hasConnectorMentionInEditor(editor, primaryName) ||
+          (activeName && activeName !== primaryName && hasConnectorMentionInEditor(editor, activeName)))
+    );
     state.connectorDraftActive = inDraft;
+    if (editor && !inDraft) state.activeDraftConnectorName = "";
     if (inDraft && isHomeUrlPath(location.pathname || "/")) {
       state.pendingHomeActivatedAt = Date.now();
     }
@@ -5766,7 +5964,12 @@ export function mountGeminiConnectOverlay({
   }
 
   function triggerDeactivateConnector() {
-    const targetName = effectiveConnectorName();
+    const editor = findComposerEditor(document, cachedFound?.pill || null);
+    const activeName = state.activeDraftConnectorName;
+    const targetName =
+      activeName && editor && hasConnectorMentionInEditor(editor, activeName)
+        ? activeName
+        : effectiveConnectorName();
     const curPath = location.pathname || "/";
     const res = deactivateGeminiConnector({
       doc: document,
@@ -5774,6 +5977,7 @@ export function mountGeminiConnectOverlay({
       targetName,
     });
     state.connectorDraftActive = false;
+    state.activeDraftConnectorName = "";
     state.pendingHomeActivatedAt = 0;
     unmarkChatPathActivated(curPath);
     state.connectorPicker = null;
@@ -5787,7 +5991,15 @@ export function mountGeminiConnectOverlay({
 
   async function triggerActivateConnector(overrideName = "") {
     if (state.activatingConnector) return { status: "busy" };
-    const targetName = normalizeConnectorName(overrideName) || effectiveConnectorName();
+    const cleanOverride = sanitizeConnectorName(overrideName);
+    const pillEl = cachedFound?.pill || findComposerPill(document)?.pill || null;
+    const editor = findComposerEditor(document, pillEl);
+    const activeName = state.activeDraftConnectorName;
+    const reuseActiveName =
+      !cleanOverride && activeName && editor && hasConnectorMentionInEditor(editor, activeName)
+        ? activeName
+        : "";
+    const targetName = cleanOverride || reuseActiveName || effectiveConnectorName();
     state.activatingConnector = true;
     const activationPath = location.pathname;
     const activationCid = state.selectedConnectionId;
@@ -5797,16 +6009,14 @@ export function mountGeminiConnectOverlay({
     try {
       const res = await activateGeminiConnector({
         doc: document,
-        pillEl: cachedFound?.pill || findComposerPill(document)?.pill || null,
+        pillEl,
         targetName,
       });
       if (destroyed || location.pathname !== activationPath || state.selectedConnectionId !== activationCid) return res;
       if (res.status === "activated" || res.status === "already_active") {
-        if (res.autoDetected && res.name) {
-          setConnectorName(res.name);
-        }
         const wasActivated = isConnectorActiveNow();
         state.connectorDraftActive = true;
+        state.activeDraftConnectorName = res.name || targetName;
         const curPath = location.pathname || "/";
         if (isHomeUrlPath(curPath)) {
           state.pendingHomeActivatedAt = Date.now();
@@ -8909,7 +9119,10 @@ export function mountGeminiConnectOverlay({
     const right = el("div", { class: "gc-bar-right" });
     if (svcState === "ready" && !needsPair) {
       const isActivated = isConnectorActiveNow();
-      const targetConnName = effectiveConnectorName();
+      const targetConnName =
+        isActivated && state.activeDraftConnectorName
+          ? state.activeDraftConnectorName
+          : effectiveConnectorName();
       const compactActivated = isActivated && !state.activatingConnector;
       const morphElapsed = state.activateMorph
         ? Math.max(0, performance.now() - state.activateMorph.startedAt)
