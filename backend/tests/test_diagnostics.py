@@ -125,14 +125,20 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(statuses["daemon.config_sync"], "pass")
         self.assertEqual(statuses["connectors.configured"], "fail")
 
-    def test_secret_permissions_warn_and_token_is_redacted(self):
+    def test_secret_token_is_redacted(self):
         self._projects()
         token = ensure_secret_url_token(self.state)
+        report = diagnostics.check_doctor(self.state, probe_cdp=False)
+        self.assertNotIn(token, json.dumps(report, ensure_ascii=False))
+
+    @unittest.skipIf(os.name == "nt", "Windows has no POSIX group/other permission bits")
+    def test_secret_permissions_warn(self):
+        self._projects()
+        ensure_secret_url_token(self.state)
         os.chmod(self.state / "secret_url.json", 0o644)
         report = diagnostics.check_doctor(self.state, probe_cdp=False)
         statuses = {check["id"]: check["status"] for check in report["checks"]}
         self.assertEqual(statuses["permissions.secrets"], "warn")
-        self.assertNotIn(token, json.dumps(report, ensure_ascii=False))
 
     def test_cdp_probe(self):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CdpHandler)

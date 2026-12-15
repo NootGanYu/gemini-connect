@@ -175,7 +175,10 @@ class CodexHostTests(unittest.TestCase):
         self.complete()
         output = next(self.state.rglob(self.job+'.output'))
         other = output.rename(self.root / 'outside')
-        output.symlink_to(other)
+        try:
+            output.symlink_to(other)
+        except OSError as exc:
+            self.skipTest(f"filesystem does not allow symlinks: {exc}")
         self.assertFalse(self.receive()['ok'])
         self.assertFalse(any('consume' in c for c in self.calls))
 

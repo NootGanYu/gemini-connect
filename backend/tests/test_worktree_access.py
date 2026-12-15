@@ -37,14 +37,14 @@ class WorktreeAccessTests(unittest.IsolatedAsyncioTestCase):
         self.a, self.b = self.base / 'feature one', self.base / 'feature-two'
         self.main.mkdir()
         self.git('init', '-q')
-        (self.main / 'file.txt').write_text('original\n')
+        (self.main / 'file.txt').write_bytes(b'original\n')
         self.git('add', 'file.txt')
         self.git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
                  '-c', 'commit.gpgsign=false', 'commit', '-qm', '初始化工作树测试仓库')
         for tree in (self.a, self.b):
             self.git('worktree', 'add', '-q', '--detach', tree)
         for tree in (self.main, self.a, self.b):
-            (tree / 'file.txt').write_text(tree.name + '\n')
+            (tree / 'file.txt').write_bytes((tree.name + '\n').encode())
         (self.a / 'only.txt').write_text('untracked')
         self.state = self.base / 'state'
         self.registry = self.state / 'projects.json'
@@ -280,6 +280,8 @@ class WorktreeAccessTests(unittest.IsolatedAsyncioTestCase):
         async with self.running():
             await self.assert_registration_conflict(candidate, 'overlap')
 
+    @unittest.skipUnless(hasattr(os, 'O_NOFOLLOW') and hasattr(os, 'O_DIRECTORY'),
+                         'safe probes require directory descriptors')
     async def test_refresh_preserves_error_without_registration_metadata(self):
         async with self.running():
             def inspect(*args, **kwargs):
@@ -292,6 +294,8 @@ class WorktreeAccessTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result['registeredRoot'], str(self.main))
             self.dispatch.assert_not_called()
 
+    @unittest.skipUnless(hasattr(os, 'O_NOFOLLOW') and hasattr(os, 'O_DIRECTORY'),
+                         'safe probes require directory descriptors')
     async def test_refresh_rejects_an_explicit_registration_change(self):
         async with self.running():
             def inspect(*args, **kwargs):
