@@ -5690,53 +5690,6 @@ function makeDoc(...cards) {
 
     ctrl.destroy();
 
-    // 22. Issue #14 回归：桌面端健康探测失败时不得同时显示「在线 + 本机权限拦截尚未接入」，且不得把空策略渲染成「全部禁止」
-    {
-      const doc = makeConsoleDoc20();
-      const mock = new MockWorkbenchBackend("ready", { latencyMs: 0 });
-      mock.state.desktopMeta.lifecycle = "running";
-      mock.getDashboard = async () => ({
-        service: { state: "offline" },
-        enforcement: "not_installed",
-        registry: "ready",
-        capabilities: { uiLanguage: true },
-        projects: [{ id: "multi-platform-commerce", path: "D:/repo/multi-platform-commerce", tasks: [], isDefault: true }],
-        plugins: [],
-        connections: [],
-        policies: [],
-        pendingCount: 0,
-        activeCalls: [],
-        lastToolCall: null,
-        connectors: [],
-        ownerNotes: [],
-        mode: "local",
-      });
-
-      const ctrl = createConsoleController({ doc, backend: mock, isDesktop: true, isLive: true, enableTimers: false });
-      await ctrl.refreshAll(true);
-
-      const pill = doc.getElementById("service-pill");
-      const label = doc.getElementById("service-label");
-      const banner = doc.getElementById("global-banner");
-      assert.notEqual(pill.dataset.state, "ready", "探测离线时桌面端状态药丸不得显示 ready");
-      assert.equal(label.textContent, "离线", "探测离线时桌面端不得显示在线");
-      assert.equal(banner.hidden, false, "桌面端进程运行中但服务未就绪时应展示提示横幅");
-      assert.ok(!banner.textContent.includes("尚未接入"), "不得复用「本机权限拦截尚未接入」文案");
-      assert.ok(banner.textContent.includes("未就绪"), "应提示服务尚未就绪");
-
-      doc.getElementById("tab-workspaces").click();
-      const wsPanel = doc.getElementById("panel-workspaces");
-      assert.ok(!wsPanel.textContent.includes("全部禁止"), "降级无法读取规则时不得渲染与真实规则不符的「全部禁止」");
-      assert.ok(wsPanel.querySelector('[data-notice="rules-unavailable"]'), "应渲染无法读取当前规则提示");
-      assert.ok(wsPanel.querySelector('[data-action="retry-rules"]'), "应提供重试按钮");
-
-      await ctrl.handlers.onApplyPreset("full_trust");
-      const toast = doc.getElementById("toast");
-      assert.ok(!toast.textContent.includes("预览："), "不得弹出「预览：已切换为完全信任」静默吞掉保存");
-      assert.equal(ctrl.state.policySaveState, "error", "降级时点击预设应显式报错而非假成功");
-      ctrl.destroy();
-    }
-
     // 22. Issue #15 回归：Web 扩展与桌面端一键切换当前工作目录（设为默认 + 无规则提示 + 离线失败反馈）
     for (const isDesktopMode of [false, true]) {
       const doc = makeConsoleDoc20();
@@ -5792,6 +5745,53 @@ function makeDoc(...cards) {
       await new Promise((r) => setTimeout(r, 20));
       assert.equal(mock.state.dashboard.projects.find((p) => p.id === "beta")?.isDefault, true, "离线失败时不得修改当前默认项目");
       assert.equal(doc.getElementById("toast").dataset.tone, "error", "离线失败时应展示错误提示");
+      ctrl.destroy();
+    }
+
+    // 22. Issue #14 回归：桌面端健康探测失败时不得同时显示「在线 + 本机权限拦截尚未接入」，且不得把空策略渲染成「全部禁止」
+    {
+      const doc = makeConsoleDoc20();
+      const mock = new MockWorkbenchBackend("ready", { latencyMs: 0 });
+      mock.state.desktopMeta.lifecycle = "running";
+      mock.getDashboard = async () => ({
+        service: { state: "offline" },
+        enforcement: "not_installed",
+        registry: "ready",
+        capabilities: { uiLanguage: true },
+        projects: [{ id: "multi-platform-commerce", path: "D:/repo/multi-platform-commerce", tasks: [], isDefault: true }],
+        plugins: [],
+        connections: [],
+        policies: [],
+        pendingCount: 0,
+        activeCalls: [],
+        lastToolCall: null,
+        connectors: [],
+        ownerNotes: [],
+        mode: "local",
+      });
+
+      const ctrl = createConsoleController({ doc, backend: mock, isDesktop: true, isLive: true, enableTimers: false });
+      await ctrl.refreshAll(true);
+
+      const pill = doc.getElementById("service-pill");
+      const label = doc.getElementById("service-label");
+      const banner = doc.getElementById("global-banner");
+      assert.notEqual(pill.dataset.state, "ready", "探测离线时桌面端状态药丸不得显示 ready");
+      assert.equal(label.textContent, "离线", "探测离线时桌面端不得显示在线");
+      assert.equal(banner.hidden, false, "桌面端进程运行中但服务未就绪时应展示提示横幅");
+      assert.ok(!banner.textContent.includes("尚未接入"), "不得复用「本机权限拦截尚未接入」文案");
+      assert.ok(banner.textContent.includes("未就绪"), "应提示服务尚未就绪");
+
+      doc.getElementById("tab-workspaces").click();
+      const wsPanel = doc.getElementById("panel-workspaces");
+      assert.ok(!wsPanel.textContent.includes("全部禁止"), "降级无法读取规则时不得渲染与真实规则不符的「全部禁止」");
+      assert.ok(wsPanel.querySelector('[data-notice="rules-unavailable"]'), "应渲染无法读取当前规则提示");
+      assert.ok(wsPanel.querySelector('[data-action="retry-rules"]'), "应提供重试按钮");
+
+      await ctrl.handlers.onApplyPreset("full_trust");
+      const toast = doc.getElementById("toast");
+      assert.ok(!toast.textContent.includes("预览："), "不得弹出「预览：已切换为完全信任」静默吞掉保存");
+      assert.equal(ctrl.state.policySaveState, "error", "降级时点击预设应显式报错而非假成功");
       ctrl.destroy();
     }
   }
