@@ -480,7 +480,7 @@ class BatchProjectFileTests(unittest.IsolatedAsyncioTestCase):
 
         # 20 files read succeeds; 21 files fails.
         for i in range(16, 20):
-            (self.checkout / f"w{i}.txt").write_text(f"extra {i}", encoding="utf-8")
+            (self.checkout / f"w{i}.txt").write_bytes(f"extra {i}".encode("utf-8"))
         reads_20 = [{"path": f"w{i}.txt"} for i in range(20)]
         res_r = await self.call("read_project_files", files=reads_20)
         self.assertEqual(len(res_r["results"]), 20)
@@ -493,7 +493,7 @@ class BatchProjectFileTests(unittest.IsolatedAsyncioTestCase):
         for i in range(16):
             p = self.checkout / f"p{i}.txt"
             content = "\n".join(f"line_{i}_{j}" for j in range(5)) + "\n"
-            p.write_text(content, encoding="utf-8")
+            p.write_bytes(content.encode("utf-8"))
             patches_16.append({
                 "path": f"p{i}.txt",
                 "expected_sha256": sha(content),
@@ -510,11 +510,11 @@ class BatchProjectFileTests(unittest.IsolatedAsyncioTestCase):
         over_edits = []
         for i in range(16):
             p = self.checkout / f"p{i}.txt"
-            cur = p.read_text(encoding="utf-8")
+            cur = p.read_bytes().decode("utf-8")
             count = 6 if i == 0 else 5
             if i == 0:
-                p.write_text(cur + "line_0_5\n", encoding="utf-8")
-                cur = p.read_text(encoding="utf-8")
+                p.write_bytes((cur + "line_0_5\n").encode("utf-8"))
+                cur = p.read_bytes().decode("utf-8")
             over_edits.append({
                 "path": f"p{i}.txt",
                 "expected_sha256": sha(cur),
