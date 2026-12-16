@@ -174,7 +174,7 @@ class BatchProjectFileTests(unittest.IsolatedAsyncioTestCase):
         cases = [
             [first, {"path": str(self.checkout.parent / "outside.txt"), "content": ""}],
             [first, {"path": str(self.checkout / "first.txt"), "content": ""}],
-            [{"path": f"large-{i}.txt", "content": "中" * 30_000} for i in range(3)],
+            [{"path": f"large-{i}.txt", "content": "中" * 30_000} for i in range(6)],
         ]
         for files in cases:
             with self.subTest(paths=[item["path"] for item in files]):
@@ -451,3 +451,74 @@ class BatchProjectFileTests(unittest.IsolatedAsyncioTestCase):
                 }],
             )
         self.assertNotIn("line(s) 2", str(escaped_err.exception))
+
+    async def test_expanded_batch_limits_and_rejections(self):
+        self.policy()
+        # 16 files write (within 512 KiB) succeeds; 17 files fails.
+        writes_16 = [{"path": f"w{i}.txt", "content": f"hello {i}"} for i in range(16)]
+        res_w = await self.call("write_project_files", files=writes_16)
+        self.assertEqual(len(res_w["results"]), 16)
+        self.assertTrue(all(item["ok"] for item in res_w["results"]))
+        with self.assertRaises((ToolError, ValueError)):
+            await self.call("write_project_files", files=[*writes_16, {"path": "w16.txt", "content": "x"}])
+
+        # Total size within 512 KiB succeeds; exceeding 512 KiB fails cleanly without partial write.
+        chunk_64k = "a" * (64 * 1024)
+        writes_512k = [{"path": f"big{i}.txt", "content": chunk_64k} for i in range(8)]
+        res_512k = await self.call("write_project_files", files=writes_512k)
+        self.assertEqual(len(res_512k["results"]), 8)
+        self.assertTrue(all(item["ok"] for item in res_512k["results"]))
+        with self.assertRaises((ToolError, ValueError)):
+            await self.call(
+                "write_project_files",
+                files=[
+                    *[{"path": f"over{i}.txt", "content": chunk_64k} for i in range(8)],
+                    {"path": "over8.txt", "content": "x"},
+                ],
+            )
+        self.assertFalse((self.checkout / "over0.txt").exists())
+
+        # 20 files read succeeds; 21 files fails.
+        for i in range(16, 20):
+            (self.checkout / f"w{i}.txt").write_text(f"extra {i}", encoding="utf-8")
+        reads_20 = [{"path": f"w{i}.txt"} for i in range(20)]
+        res_r = await self.call("read_project_files", files=reads_20)
+        self.assertEqual(len(res_r["results"]), 20)
+        self.assertTrue(all(item["ok"] for item in res_r["results"]))
+        with self.assertRaises((ToolError, ValueError)):
+            await self.call("read_project_files", files=[*reads_20, {"path": "a.txt"}])
+
+        # 16 files / 80 edits patch succeeds; 17 files or 81 edits fails.
+        patches_16 = []
+        for i in range(16):
+            p = self.checkout / f"p{i}.txt"
+            content = "\n".join(f"line_{i}_{j}" for j in range(5)) + "\n"
+            p.write_text(content, encoding="utf-8")
+            patches_16.append({
+                "path": f"p{i}.txt",
+                "expected_sha256": sha(content),
+                "edits": [{"old_text": f"line_{i}_{j}", "new_text": f"LINE_{i}_{j}"} for j in range(5)],
+            })
+        res_p = await self.call("patch_project_files", files=patches_16)
+        self.assertTrue(res_p["written"])
+        self.assertEqual(len(res_p["files"]), 16)
+
+        with self.assertRaises((ToolError, ValueError)):
+            await self.call("patch_project_files", files=[*patches_16, self.edits[0]])
+
+        # 81 edits across <=16 files fails validation.
+        over_edits = []
+        for i in range(16):
+            p = self.checkout / f"p{i}.txt"
+            cur = p.read_text(encoding="utf-8")
+            count = 6 if i == 0 else 5
+            if i == 0:
+                p.write_text(cur + "line_0_5\n", encoding="utf-8")
+                cur = p.read_text(encoding="utf-8")
+            over_edits.append({
+                "path": f"p{i}.txt",
+                "expected_sha256": sha(cur),
+                "edits": [{"old_text": f"LINE_{i}_{j}" if j < 5 else "line_0_5", "new_text": f"x_{i}_{j}"} for j in range(count)],
+            })
+        with self.assertRaises((ToolError, ValueError)):
+            await self.call("patch_project_files", files=over_edits)

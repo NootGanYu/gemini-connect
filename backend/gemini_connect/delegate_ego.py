@@ -69,10 +69,11 @@ class EgoPage:
         self._saw_generating = False
         self.page_ended = False
 
-    def send(self, task_id, prompt):
+    def send(self, task_id, prompt, *, preserve_consents=False):
         self._reset_progress()
-        self.allowed_once.clear()
-        self.allowed_always.clear()
+        if not preserve_consents:
+            self.allowed_once.clear()
+            self.allowed_always.clear()
         self.task_id = task_id
         session = _invoke('send', taskId=task_id, session=self.session, prompt=prompt,
                           connector=self.connector, mode=self.mode, timeout=self.send_timeout)

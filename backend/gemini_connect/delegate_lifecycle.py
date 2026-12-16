@@ -99,6 +99,9 @@ class Watch:
             raise DelegationError('send_not_allowed', '准备超时或已开始派发。')
         self.sending = now
 
+    def reset_page_end(self):
+        self.ended = None
+
     def observe(self, task, now, *, confirmed=False, page_ended=False, lost=False,
                 denied: Identity | None = None, accepting=False):
         # denied 只能来自已认证的任务级拒绝事件，不接受网页文本或项目级审计猜测。

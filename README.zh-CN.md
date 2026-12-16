@@ -111,6 +111,8 @@ backend/tests/test_delegate_recovery.py。
 | [桌面伴侣和浏览器扩展](guides/setup.zh-CN.md#扩展权限与本地-skills) | 审批文件差异和命令、叫停运行中的任务、查看活动记录，或从网页文件卡片定位本地文件。 |
 | [Web 预览](plugins/web/README.md) · [Godot](plugins/godot/README.md) | 通过可选插件检查本地网页的手机和桌面布局，或运行 Godot 项目并查看运行日志。 |
 
+> **单轮工具调用预算：** Gemini 网页端单条消息存在约 40 次 MCP 工具调用上限。请优先使用批量读写改（`read_project_files` 最多 20 个文件、`patch_project_files` 最多 16 个文件 / 80 处修改、`write_project_files` 最多 16 个文件 / 512 KiB）。接近上限时先做最小验证并在回复内输出结构化进度摘要（提示回复「继续」），不要在项目仓库内生成临时检查点文件；委派模式下，若页面停在空闲态且本轮确有工具推进，驱动默认自动续跑最多 3 轮（可通过 `--max-continues` 调整或设为 `0` 关闭）。
+
 **参与开发** · [运行检查](guides/setup.zh-CN.md#开发与验证) · [持续集成](https://github.com/NootGanYu/gemini-connect/actions/workflows/check.yml) · [回执流程](skills/subagent2gemini/references/gemini-connect-delegate.md) · [排查接入问题](guides/setup.zh-CN.md#诊断与命令参考)
 
 ## 上游与许可

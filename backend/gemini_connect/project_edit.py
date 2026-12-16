@@ -22,7 +22,7 @@ from .files import before_publish, commit_temp_file, prepare_write_target, write
 MAX_FILE = 8 * 1024 * 1024
 RESPONSE_LIMIT = 48_000
 WRITE_FILE_LIMIT = 96 * 1024
-WRITE_BATCH_LIMIT = 256 * 1024
+WRITE_BATCH_LIMIT = 512 * 1024
 _writers = threading.Lock()
 
 
@@ -62,14 +62,14 @@ class WriteFile(BaseModel, extra="forbid"):
 
 
 def _limit_batch_edits(files):
-    if sum(len(item.edits) for item in files) > 36:
-        raise ValueError("A patch batch may contain at most 36 edits.")
+    if sum(len(item.edits) for item in files) > 80:
+        raise ValueError("A patch batch may contain at most 80 edits.")
     return files
 
 
 def _limit_batch_bytes(files):
     if sum(len(item.content.encode("utf-8")) for item in files) > WRITE_BATCH_LIMIT:
-        raise ValueError("A write batch may contain at most 256 KiB of UTF-8 text.")
+        raise ValueError("A write batch may contain at most 512 KiB of UTF-8 text.")
     return files
 
 
@@ -574,10 +574,10 @@ def add_edit_tools(mcp, projects):
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def read_project_files(
-        files: Annotated[list[FilePage], Field(min_length=1, max_length=12)],
+        files: Annotated[list[FilePage], Field(min_length=1, max_length=20)],
         project: str | None = None, worktree: str | None = None,
     ) -> dict:
-        """Batch-read up to 12 local project UTF-8 file ranges in one call (批量读取本机项目多个代码/文本文件). Each result includes its full-file sha256 for apply_patch, numbered range and next_line. Paths stay in the selected checkout; a failed file is reported separately without losing other results."""
+        """Batch-read up to 20 local project UTF-8 file ranges in one call (批量读取本机项目多个代码/文本文件). Each result includes its full-file sha256 for apply_patch, numbered range and next_line. Paths stay in the selected checkout; a failed file is reported separately without losing other results."""
         return await asyncio.to_thread(_read_batch, projects, files, project, worktree)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
@@ -591,24 +591,24 @@ def add_edit_tools(mcp, projects):
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def patch_project_files(
-        files: Annotated[list[PatchFile], Field(min_length=1, max_length=8), AfterValidator(_limit_batch_edits)],
+        files: Annotated[list[PatchFile], Field(min_length=1, max_length=16), AfterValidator(_limit_batch_edits)],
         dry_run: bool = False, project: str | None = None, worktree: str | None = None,
     ) -> dict[str, Any]:
-        """Patch 1–8 local UTF-8 files (8 MiB/file, 1–12 edits/file, 36 edits total).
+        """Patch 1–16 local UTF-8 files (8 MiB/file, 1–12 edits/file, 80 edits total).
         Use expected_sha256 and exact old_text. dry_run previews only.
         Report all invalid files without writing; attempt rollback on publish failure.
-        批量补丁：1–8 个本机 UTF-8 文件，每个最多 8 MiB、1–12 处修改，合计最多 36 处。
+        批量补丁：1–16 个本机 UTF-8 文件，每个最多 8 MiB、1–12 处修改，合计最多 80 处。
         校验失败汇总报错、不写盘；替换中途失败尽力回滚。"""
         return await asyncio.to_thread(_patch_batch, projects, files, dry_run, project, worktree)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def write_project_files(
-        files: Annotated[list[WriteFile], Field(min_length=1, max_length=6), AfterValidator(_limit_batch_bytes)],
+        files: Annotated[list[WriteFile], Field(min_length=1, max_length=16), AfterValidator(_limit_batch_bytes)],
         project: str | None = None, worktree: str | None = None,
     ) -> dict[str, Any]:
-        """Write 1–6 local UTF-8 files (96 KiB/file, 256 KiB total).
+        """Write 1–16 local UTF-8 files (96 KiB/file, 512 KiB total).
         Batch validation failure writes nothing. Existing files require overwrite=true.
         Returns per-file results; a file failure does not roll back successful writes.
-        批量写入 1–6 个本机 UTF-8 文件，单个最多 96 KiB，合计最多 256 KiB。
+        批量写入 1–16 个本机 UTF-8 文件，单个最多 96 KiB，合计最多 512 KiB。
         整批校验失败不写盘；单项失败不影响其余文件，不回滚成功项。"""
         return await asyncio.to_thread(_write_batch, projects, files, project, worktree)

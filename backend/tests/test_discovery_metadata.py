@@ -45,7 +45,7 @@ class DiscoveryMetadataTests(unittest.TestCase):
             self.assertEqual(mcp.instructions, SERVER_INSTRUCTIONS)
             self.assertEqual(mcp._mcp_server.instructions, SERVER_INSTRUCTIONS)
 
-            for keyword in ("local code", "本地代码", "本机项目目录", "file_access_scope", "cloud sandbox", "inline backticks", "file manager"):
+            for keyword in ("local code", "本地代码", "本机项目目录", "file_access_scope", "cloud sandbox", "inline backticks", "file manager", "40 次工具调用", "结构化进度摘要"):
                 self.assertIn(keyword, mcp.instructions)
             self.assertEqual("window_screenshot" in mcp.instructions, sys.platform == "win32")
 

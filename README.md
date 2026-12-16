@@ -111,6 +111,8 @@ The [delegation Skill](skills/subagent2gemini/SKILL.md) is opt-in for the curren
 | [Desktop Companion and browser extension](guides/setup.md#extension-permissions-and-local-skills) | Review a proposed diff or command, stop running work, inspect the activity log and reveal files from Gemini Web. |
 | [Web preview](plugins/web/README.md) · [Godot](plugins/godot/README.md) | Inspect a local web app at mobile and desktop sizes, or run a Godot project and inspect runtime logs with optional plugins. |
 
+> **Turn tool-call budget:** Gemini Web enforces roughly 40 MCP tool calls per user message. Batch multi-file reads (`read_project_files`, up to 20 files), patches (`patch_project_files`, up to 16 files / 80 edits), and writes (`write_project_files`, up to 16 files / 512 KiB) to save calls. When approaching the limit, run minimal verification and output an in-reply progress summary (asking the user to reply "继续" / continue) rather than creating temporary checkpoint files. In delegation mode, the driver automatically sends up to 3 continue turns by default (`--max-continues`, `0` disables) when tool progress stalls at an idle page.
+
 **For contributors** · [Run the checks](guides/setup.md#development-and-verification) · [CI](https://github.com/NootGanYu/gemini-connect/actions/workflows/check.yml) · [Receipt protocol](skills/subagent2gemini/references/gemini-connect-delegate.md) · [Troubleshooting](guides/setup.md#diagnostics-and-command-reference)
 
 ## Upstream and license
