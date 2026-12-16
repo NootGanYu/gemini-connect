@@ -22,9 +22,10 @@ description: >-
 
 1. **先确认范围**：每次新对话首次访问或切换项目时，先调用 `file_access_scope` 获取默认本机项目目录、Git 分支、未提交改动、项目说明文件和可用预设任务。
 2. **只读探查优先**：使用 `search_files`、`list_directory`、`read_lines`、`read_project_files`、`read_file` 或 `git_read` 读取真实内容后再给方案或动手改代码。
-3. **精准修改代码**：修改已有文本/代码文件时优先使用 `apply_patch`（传入读取得到的 `expected_sha256`），新建或整文件写入再使用 `write_file`；涉及多文件改动时优先使用 `patch_project_files` 或 `write_project_files` 减少工具调用次数。
-4. **可控命令执行**：常规读写和 Git 查询优先使用专用文件与 Git 工具；确需运行测试、构建或脚本时调用 `run_command` 或 `run_task`，超时或后台任务使用 `command_status` 查看输出，必要时调用 `stop_command` 停止。
-5. **清晰配合本机审批与全局提示**：
+3. **精准修改代码**：修改已有文本/代码文件时优先使用 `apply_patch`（传入读取得到的 `expected_sha256`），新建或整文件写入再使用 `write_file`；涉及多文件读写改时优先大批量打包调用 `read_project_files`（最多 20 个文件）、`patch_project_files`（最多 16 个文件 / 80 处修改）或 `write_project_files`（最多 16 个文件 / 512 KiB）以减少工具调用次数。
+4. **单轮预算与检查点收口**：Gemini 单条用户消息存在约 40 次工具调用上限。若任务较长或收到接近上限的软预算提醒，应先执行最小验证（如定向单测、构建或类型检查），**不要在用户项目仓库内生成临时检查点文件**，改为在回复中输出结构化进度摘要（已完成项、验证结果、剩余清单），并提示用户回复「继续」。
+5. **可控命令执行**：常规读写和 Git 查询优先使用专用文件与 Git 工具；确需运行测试、构建或脚本时调用 `run_command` 或 `run_task`，超时或后台任务使用 `command_status` 查看输出，必要时调用 `stop_command` 停止。
+6. **清晰配合本机审批与全局提示**：
    - 若写文件、删除、Git 变更或运行命令返回 `status="pending"`，先简明说明将修改哪个本机项目路径或执行哪条命令，请用户在本机 Gemini Connect 审批卡片中确认，再凭返回的请求 ID 调用 `approval_status` 获取结果。
    - 若工具返回包含顶级 `_owner_messages`（来自控制台的全局提示），请按最新补充或转向指令调整后续动作；若同时包含 `interrupted_by_owner: true`，说明本次调用已被用户叫停，请立即先响应用户新指令。
    - 仅在执行当前任务需要时调用工具，不要为了等待用户插话或维持连接而循环轮询。

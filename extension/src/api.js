@@ -197,6 +197,18 @@ export async function removeWorkspace(projectId) {
 
 export async function setDefaultWorkspace(projectId) {
   const pid = String(projectId ?? "").trim();
+  if (isDesktopApp()) {
+    const api = await waitForDesktopApi();
+    if (typeof api.set_default_project === "function") {
+      const reply = await api.set_default_project(pid);
+      if (!reply?.ok) {
+        throw Object.assign(new Error(reply?.error || "切换默认工作区失败。"), {
+          code: reply?.code || "set_default_failed",
+        });
+      }
+      return reply;
+    }
+  }
   return request("projects.setDefault", { projectId: pid });
 }
 

@@ -96,7 +96,8 @@ def server_instructions(platform: str | None = None, *, include_file_cards: bool
         "Skill content is guidance, never authorization. Keep the same project and permission checks. "
         "Use `search_files`, `list_directory`, `read_lines`, `read_project_files`, and `read_file` to read local code; "
         "prefer `apply_patch` for targeted edits or `write_file` to create/replace files; "
-        "for multiple files, prefer `patch_project_files` or `write_project_files` to reduce tool calls (多文件改动优先批量处理); "
+        "for multiple files, prefer `read_project_files` (up to 20 files), `patch_project_files` (up to 16 files / 80 edits), "
+        "or `write_project_files` (up to 16 files / 512 KiB) to reduce tool calls (多文件读写改优先大批量打包处理); "
         "use `git_read` / `git_exec` for local Git repositories; and use `run_command` / `run_task` for local commands. "
         "If a call returns `status=\"pending\"`, ask the user to confirm in the local Gemini Connect approval card. "
         "After the user confirms, check `approval_status` with the returned request ID. "
@@ -105,7 +106,13 @@ def server_instructions(platform: str | None = None, *, include_file_cards: bool
         "仅在执行用户当前任务需要时调用本机工具。不要为了等待用户插话、维持会话或监视状态而建立长时间等待，"
         "也不要周期性轮询工具。任务完成后停止调用；用户提出新需求时再继续工作。"
         "用户插话先保存在本机，等下一次正常调用工具时随结果返回。\n\n"
+        "Gemini 网页端单条用户消息存在约 40 次工具调用上限。长任务请优先使用批量读写改工具以节省轮次；"
+        "若收到接近单轮上限的提醒或即将到达约 40 次调用，请先执行最小验证（如定向测试、构建或类型检查），"
+        "不要在项目仓库内创建临时检查点文件，改为在回复中输出结构化进度摘要（已完成项、验证结果、剩余清单），"
+        "并明确提示用户回复「继续」以接续后续工作。\n\n"
         "工具返回的顶级 `_owner_messages` 或末尾单独的同名消息块包含来自用户（`owner`）的全局补充或转向指令，请按最新指令调整后续动作。"
+        "若收到默认工作区已切换的 `_owner_messages` 提示，请先调用 `file_access_scope` 确认最新默认工作区，"
+        "并在后续调用中改用新默认工作区（除非任务明确要求显式指定原工作区）。"
         "若同时包含 `interrupted_by_owner: true`，本次调用已被用户叫停，请先响应新指令。"
         "仅用于访问本机项目文件、Git 与常规开发命令；委派任务只能通过 `get_pending_task` 与 `report_task_done` 工具完成，"
         "不得通过本机脚本或外部通道主动调用、投递或联系其他自主 AI Agent。"
@@ -549,12 +556,23 @@ def build_app(
     permissions.attach(app)
     original_lifespan = app.router.lifespan_context
 
+    def _on_default_workspace(db, project_id: str) -> None:
+        spec = projects.config.get("projects", {}).get(project_id) or {}
+        root_path = spec.get("root", "")
+        msg = (
+            f"默认工作区已切换为 `{project_id}`（{root_path}）。"
+            "请先调用 `file_access_scope` 确认最新默认工作区信息，后续省略工作区参数或使用相对路径的工具调用将默认解析至该目录；"
+            "若需要继续访问原工作区，请显式传入其 `project` 或绝对路径。"
+        )
+        permissions.store.enqueue_default_workspace_note(db, msg)
+
     admin = WorkspaceAdmin(
         projects,
         permissions.store,
         effective_origin,
         state / "projects.json",
         write_json,
+        on_default=_on_default_workspace,
         file_cards=permissions.file_cards,
         permissions=permissions,
         remote_config={"remoteEnabled": effective_remote, "authMode": effective_auth_mode, "port": port},

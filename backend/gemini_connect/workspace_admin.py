@@ -348,8 +348,10 @@ class WorkspaceAdmin:
             message = t("workspace.not_found", directory=self.directory, project_id=project_id)
             raise WorkspaceError("not_found", message)
 
+        changed = current.get("default") != project_id
+
         def on_tx(db):
-            if self.on_default:
+            if changed and self.on_default:
                 self.on_default(db, project_id)
 
         self._persist_projects(current, entries, project_id, on_tx=on_tx)

@@ -40,9 +40,11 @@ def receipt_mode(args):
     required = _REQUIRED.get(action, set())
     allowed = required | ({'parent_request_id'} if action == 'prepare' else set())
     if (not eligible or args.force or args.app_name is not None or args.fresh_tab or args.new_chat
+            or getattr(args, 'max_continues', 3) < 0
             or not required <= fields <= allowed
             or (action and (args.wait or args.title or args.acceptance or args.timeout != 900
-                            or args.acceptance_timeout != 180 or args.max_acceptance_attempts != 3))
+                            or args.acceptance_timeout != 180 or args.max_acceptance_attempts != 3
+                            or getattr(args, 'max_continues', 3) != 3))
             or (action == 'prepare' and args.request_id is not None)
             or (action and action != 'prepare' and not args.request_id)
             or ((action or args.request_id is not None) and not args.session_id)
@@ -96,6 +98,10 @@ def _dispatch(book, args, directory, page, prompt, handle, started):
     handle['stage'] = 'prepare'
     active = None
     waiting_for_user = False
+    max_continues = max(0, int(getattr(args, 'max_continues', 3)))
+    continues_used = 0
+    turn_started_wall = time.time()
+    watch = None
 
     @cache
     def check(_target):
@@ -116,15 +122,16 @@ def _dispatch(book, args, directory, page, prompt, handle, started):
     budget = Budget(total=budget.total - elapsed, prepare=budget.prepare - elapsed)
 
     def send(task_id, parent, timeout):
-        nonlocal active
+        nonlocal active, turn_started_wall
         handle.update(task_id=task_id, stage='send', nextAction='recover')
         active = page(parent)
         active.send_timeout = timeout
         active.required = args.require
+        turn_started_wall = time.time()
         cli.send_trigger(active, task_id, args.project, ego=True)
 
     def signals(key):
-        nonlocal waiting_for_user
+        nonlocal waiting_for_user, continues_used, turn_started_wall
         events = book.bus.observation_signals(key.task_id, key.project, key.cid)
         if not events['denied'] and not waiting_for_user:
             block = active.detect_block()
@@ -137,8 +144,32 @@ def _dispatch(book, args, directory, page, prompt, handle, started):
             if block and not waiting_for_user:
                 handle['stage'] = 'blocked'
                 raise HumanBlock(block)
+        has_local_wait = (
+            book.bus.has_active_tool_call(key.project, key.cid)
+            or book.bus.has_pending_approval(key.project, key.cid)
+        )
+        page_ended = not waiting_for_user and not has_local_wait and getattr(active, 'page_ended', False)
+        if page_ended and continues_used < max_continues and not events['denied'] and not events['accepting']:
+            task = book.bus.get(key.task_id)
+            in_retry = (
+                task.get('acceptance_attempts', 0) > 0
+                or (watch is not None and (watch.accepting is not None or watch.attempts > 0))
+            )
+            if (
+                not in_retry
+                and task.get('status') in ('claimed', 'running')
+                and task.get('project') == key.project
+                and task.get('claimed_by') == key.cid
+                and book.bus.latest_tool_activity(key.project, key.cid, since=turn_started_wall) is not None
+            ):
+                continues_used += 1
+                turn_started_wall = time.time()
+                cli.send_continue(active, key.task_id, args.project, ego=True)
+                if watch is not None:
+                    watch.reset_page_end()
+                return dict(denied=None, accepting=False, page_ended=False)
         return dict(denied=key if events['denied'] else None, accepting=events['accepting'],
-                    page_ended=not waiting_for_user and getattr(active, 'page_ended', False))
+                    page_ended=page_ended)
 
     watch = book.dispatch(request, prompt, readiness=check, send=send, budget=budget,
                           conversation=lambda task: page(task).chat_url(), enqueue_options=cli._enqueue_options(args))

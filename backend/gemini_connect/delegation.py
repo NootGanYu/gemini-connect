@@ -276,6 +276,43 @@ class DelegationBus:
                 return dict(denied=phase == "claim_denied", accepting=False)
             return dict(denied=phase == "report_denied", accepting=phase == "acceptance_started")
 
+    def has_active_tool_call(self, project: str, cid: str) -> bool:
+        """Return whether an MCP tool call is currently executing for (project, cid)."""
+        if not project or not cid:
+            return False
+        with self.store.tx() as db:
+            row = db.execute(
+                "SELECT 1 FROM active_tool_calls "
+                "WHERE project=? AND cid=? AND action!='get_pending_task' LIMIT 1",
+                (project, cid),
+            ).fetchone()
+            return row is not None
+
+    def has_pending_approval(self, project: str, cid: str) -> bool:
+        """Return whether a local approval request is pending for (project, cid)."""
+        if not project or not cid:
+            return False
+        with self.store.tx() as db:
+            row = db.execute(
+                "SELECT 1 FROM approvals WHERE project=? AND cid=? AND status='pending' LIMIT 1",
+                (project, cid),
+            ).fetchone()
+            return row is not None
+
+    def latest_tool_activity(self, project: str, cid: str, *, since: float = 0.0) -> float | None:
+        """Return latest wall-clock timestamp of executed MCP tool activity for (project, cid) after `since`."""
+        with self.store.tx() as db:
+            row = db.execute(
+                "SELECT MAX(created) AS ts FROM activity "
+                "WHERE project=? AND cid=? AND created>? "
+                "AND action NOT IN ('get_pending_task', 'policy.save') "
+                "AND status IN ('succeeded', 'failed', 'running', 'timed_out', 'interrupted')",
+                (project, cid, since),
+            ).fetchone()
+            if row is not None and row["ts"] is not None:
+                return float(row["ts"])
+            return None
+
     @staticmethod
     def _probe_key(row, relative: Path) -> str:
         # Reclaiming rotates the key. Neither the lease nor the path enters the audit log.

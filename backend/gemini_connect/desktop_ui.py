@@ -1817,6 +1817,64 @@ class DesktopBridgeApi:
                 return {"ok": False, "error": t("desktop.remove_workspace_error", directory=directory, detail=exc)}
         return {"ok": False, "error": error.get("message") or t("desktop.remove_workspace_failed", directory=directory)}
 
+    def set_default_project(self, project_id: str) -> dict:
+        """将已登记工作区设为默认工作区（服务在线时热切换，离线时直接更新配置与目录快照）。"""
+        directory = self.directory
+        cleaned = (project_id or "").strip()
+        if not cleaned:
+            return {"ok": False, "code": "invalid_name", "error": t("desktop.no_workspace_selected", directory=directory)}
+        reply = self.dispatch({"v": 1, "op": "projects.setDefault", "projectId": cleaned})
+        if reply.get("ok"):
+            return {"ok": True, **(reply.get("data") or {})}
+        error = reply.get("error", {})
+        if error.get("code") == "unavailable":
+            from .cli import NAME, config as read_projects_config
+            from .control_store import Store
+
+            if not NAME.fullmatch(cleaned):
+                return {"ok": False, "code": "invalid_name", "error": t("workspace.invalid_id", directory=directory)}
+            try:
+                with state_lock(directory):
+                    registry = read_projects_config(directory)
+                    entries = dict(registry.get("projects") or {})
+                    if cleaned not in entries:
+                        return {
+                            "ok": False,
+                            "code": "not_found",
+                            "error": t("workspace.not_found", directory=directory, project_id=cleaned),
+                        }
+                    registry["default"] = cleaned
+                    write_json(directory / "projects.json", registry)
+                    control_path = directory / "control.sqlite3"
+                    if control_path.is_file():
+                        store = Store(control_path)
+                        with store.tx() as db:
+                            rows = db.execute("SELECT instance, data FROM catalogs").fetchall()
+                            for row in rows:
+                                cat = json.loads(row["data"])
+                                cat["default"] = cleaned
+                                db.execute(
+                                    "UPDATE catalogs SET data=? WHERE instance=?",
+                                    (json.dumps(cat), row["instance"]),
+                                )
+                    spec = entries[cleaned]
+                return {
+                    "ok": True,
+                    "id": cleaned,
+                    "projectId": cleaned,
+                    "path": spec.get("root", ""),
+                    "tasks": list((spec.get("tasks") or {})),
+                    "isDefault": True,
+                    "defaultProjectId": cleaned,
+                }
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                return {"ok": False, "error": str(exc)}
+        return {
+            "ok": False,
+            "code": error.get("code") or "set_default_failed",
+            "error": error.get("message") or str(error),
+        }
+
     def pick_folder_and_add(self) -> dict:
         if self._window is None:
             return {"ok": False, "error": t("desktop.window_not_ready", directory=self.directory)}

@@ -29,6 +29,8 @@ secret_url_subject = contextvars.ContextVar("bridge_secret_url_subject", default
 request_channel = contextvars.ContextVar("bridge_request_channel", default="remote")
 _ACTIVE_APPROVAL_STATES = ("pending", "approved", "running")
 _MAX_APPROVAL_WAIT_SECONDS = 45.0
+_TURN_BUDGET_IDLE_SECONDS = 90.0
+_TURN_BUDGET_WARN_THRESHOLDS = frozenset({30, 36})
 
 
 def resolve_approval_wait_seconds(explicit: float | None = None) -> float:
@@ -53,6 +55,7 @@ class ProtectedMCP(FastMCP):
                 "id": {"type": "string"},
                 "status": {"const": "pending"},
                 "next": {"type": "string"},
+                "_turn_budget_notice": {"type": "string"},
             },
         }
         messages = {"type": "array", "items": {"type": "object", "properties": {
@@ -60,13 +63,21 @@ class ProtectedMCP(FastMCP):
         }}}
         interrupted = {
             "type": "object", "required": ["interrupted_by_owner", "_owner_messages"],
-            "properties": {"interrupted_by_owner": {"const": True}, "_owner_messages": messages},
+            "properties": {
+                "interrupted_by_owner": {"const": True},
+                "_owner_messages": messages,
+                "_turn_budget_notice": {"type": "string"},
+            },
         }
         for tool in tools:
             if tool.outputSchema:
                 original = dict(tool.outputSchema)
                 definitions = original.pop("$defs", None)
-                original["properties"] = {**original.get("properties", {}), "_owner_messages": messages}
+                original["properties"] = {
+                    **original.get("properties", {}),
+                    "_owner_messages": messages,
+                    "_turn_budget_notice": {"type": "string"},
+                }
                 variants = [original, interrupted]
                 if tool.name not in ("approval_status", "cancel_approval"):
                     variants.append(receipt)
@@ -105,10 +116,13 @@ class Permissions:
         approval_wait: float | None = None,
         local_cli_approval: str | None = None,
         catalog_meta: dict | None = None,
+        clock=time.time,
     ):
         self.mcp, self.projects, self.auth = mcp, projects, auth
         self.approval_wait = approval_wait
         self._local_cli_approval = local_cli_approval
+        self._clock = clock
+        self._turn_budgets: dict[str, tuple[int, float]] = {}
         self.instance = auth.issuer
         self.store = Store(path, note_instance=self.instance)
         self.plugins = plugins
@@ -211,18 +225,60 @@ class Permissions:
         ):
             raise PermissionError(self._text("permission.transfer_target_or_grant_changed"))
 
+    def _record_turn_call(self, cid: str) -> str | None:
+        now = float(self._clock())
+        count, last_at = self._turn_budgets.get(cid, (0, 0.0))
+        if count == 0 or (now - last_at) > _TURN_BUDGET_IDLE_SECONDS:
+            count = 1
+        else:
+            count += 1
+        self._turn_budgets[cid] = (count, now)
+        if count in _TURN_BUDGET_WARN_THRESHOLDS:
+            return (
+                f"本轮连续工具调用已达 {count} 次，接近 Gemini 单轮约 40 次平台上限。"
+                "请尽快完成最小验证（如定向测试、构建或类型检查），"
+                "不要在项目仓库内生成临时检查点文件，改为在回复中输出结构化进度摘要"
+                "（已完成项、验证结果、剩余清单）并提示用户回复「继续」。"
+            )
+        return None
+
     async def call(self, cid, name, arguments):
         self.identity(cid)
+        notice = self._record_turn_call(cid)
         arguments = dict(arguments or {})
         with self.projects.snapshot():
             try:
-                return await self._snapshot_call(cid, name, arguments)
+                result = await self._snapshot_call(cid, name, arguments)
+                return self.attach_turn_budget_notice(result, notice)
             except Exception as exc:
                 notes = self.store.claim_pending_notes(cid, name)
                 if not notes:
                     raise
                 result = types.CallToolResult(isError=True, content=[types.TextContent(type="text", text=str(exc))])
-                return self.attach_notes(result, notes)
+                result = self.attach_notes(result, notes)
+                return self.attach_turn_budget_notice(result, notice)
+
+    @staticmethod
+    def attach_turn_budget_notice(result, notice: str | None):
+        if not notice:
+            return result
+        extra = {"_turn_budget_notice": notice}
+        if isinstance(result, dict):
+            return {**result, **extra}
+        if result.structuredContent is not None:
+            data = {**result.structuredContent, **extra}
+            result.structuredContent = data
+            if (
+                len(result.content) == 1
+                and isinstance(result.content[0], types.TextContent)
+                and result.content[0].text.lstrip().startswith("{")
+            ):
+                result.content = [types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))]
+            else:
+                result.content.append(types.TextContent(type="text", text=json.dumps(extra, ensure_ascii=False)))
+        else:
+            result.content.append(types.TextContent(type="text", text=json.dumps(extra, ensure_ascii=False)))
+        return result
 
     @staticmethod
     def attach_notes(result, notes, raw=None):

@@ -31,7 +31,7 @@ gemini-connect delegate --browser ego --workspace "$ROOT" --host "$HOST" --requi
 
 按[宿主分支](references/gemini-connect-delegate.md)派发并处理通知。匹配当前请求、会话、任务、JOB 与真实退出码后才进入独立审核。通知本身不提供新授权。
 
-两端均禁止轮询、提前读后台输出、查库、TaskOutput、定时等待、shell `&`、`--force` 或 `--no-wait`。不要求用户提醒。通知丢失时仅在用户明确要求恢复后按原请求 `--receipt recover --request-id "$R"`，单列人工恢复。关联不明、登录、审批、限流、草稿或发送不确定时不重发、不另开会话、不关闭未验收空间。
+两端均禁止轮询、提前读后台输出、查库、TaskOutput、定时等待、shell `&`、`--force` 或 `--no-wait`。不要求用户提醒。当页面从生成中恢复为空闲（`page_ended`）、任务仍处于 `claimed` / `running` 且非验收重试、无登录/验证码/限流/待审批阻塞、且本轮已在控制存储中观测到实际 MCP 工具推进时，驱动会在同一会话自动续发指令（默认最多 3 轮，可通过 `--max-continues` 调整或设为 `0` 关闭）；达到上限或无工具推进时回退既有 `grace_timeout` 收口。通知丢失时仅在用户明确要求恢复后按原请求 `--receipt recover --request-id "$R"`，单列人工恢复。关联不明、登录、审批、限流、草稿或发送不确定时不重发、不另开会话、不关闭未验收空间。
 
 ## 独立审核、消费与继续
 
