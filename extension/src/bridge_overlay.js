@@ -1154,6 +1154,73 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
   cursor: wait;
 }
 
+.gc-proj-def-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.gc-proj-def-btn:hover:not(:disabled) {
+  background: var(--cobalt-soft);
+  border-color: var(--cobalt);
+  color: var(--cobalt);
+}
+.gc-proj-def-btn:disabled {
+  opacity: 0.45;
+  cursor: wait;
+}
+
+.gc-bar-ws {
+  display: inline-flex;
+  align-items: center;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2, rgba(128, 128, 128, 0.08));
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.gc-bar-ws:hover {
+  color: var(--ink);
+  border-color: var(--cobalt);
+}
+
+.gc-connector-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--warn, #d97706);
+  background: rgba(217, 119, 6, 0.08);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.gc-connector-notice-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .gc-proj-confirm-row {
   display: flex;
   align-items: center;
@@ -4837,12 +4904,15 @@ export function mountGeminiConnectOverlay({
     // 移除工作区二次确认/提交状态
     removingProjectConfirmId: null,
     removingProjectId: null,
+    settingDefaultProjectId: null,
+    connectorBoundSwitchNotice: null,
 
     selectedConnectionId: "",
     policyProjectId: "",
     remoteOverride: "",
     selectionEpoch: 0,
     selectedProjectId: "",
+    lastObservedDefaultProjectId: "",
     policyDraft: null,
     policyBaseline: null,
     policyRevision: 0,
@@ -6134,6 +6204,132 @@ export function mountGeminiConnectOverlay({
     }
   }
 
+  function clearTransientMcpActivity() {
+    state.recentMcpCall = null;
+    state.domMcpCalling = false;
+    state.glowActiveSince = 0;
+    state.lastGlowMeta = null;
+    state.glowFade = null;
+  }
+
+  function detectBoundProjectConnectorRestriction(targetProjectId) {
+    const dash = state.dashboard;
+    if (!dash) return null;
+    const connectors = Array.isArray(dash.connectors) ? dash.connectors : [];
+    if (connectors.length === 0) return null;
+
+    const connections = Array.isArray(dash.connections) ? dash.connections : [];
+    const hasGeneralRemote = connections.some(
+      (c) => c && c.id && c.id !== "local-cli" && !String(c.id).startsWith("remote-secret:")
+    );
+
+    const pillEl = cachedFound?.pill || findComposerPill(document)?.pill || null;
+    const editor = findComposerEditor(document, pillEl);
+    let boundConnector = null;
+
+    // 1) 优先检查编辑器内当前已挂载或内存记录的 @连接器 名称
+    const activeNames = [];
+    if (state.activeDraftConnectorName) activeNames.push(state.activeDraftConnectorName);
+    for (const c of connectors) {
+      if (c?.name && editor && hasConnectorMentionInEditor(editor, c.name)) {
+        activeNames.push(c.name);
+      }
+    }
+    for (const rawName of activeNames) {
+      const norm = normalizeConnectorName(rawName).toLowerCase();
+      const matched = connectors.find(
+        (c) => c?.name && normalizeConnectorName(c.name).toLowerCase() === norm
+      );
+      if (matched && matched.project) {
+        boundConnector = matched;
+        break;
+      }
+    }
+
+    // 2) 检查当前 Gemini 对话历史中最近一次 @连接器 提及（从最新用户消息倒序查找）
+    if (!boundConnector && document?.querySelectorAll) {
+      const turns = [...document.querySelectorAll("user-query, [data-message-author-role='user']")];
+      for (let i = turns.length - 1; i >= 0 && !boundConnector; i -= 1) {
+        const txt = String(turns[i]?.textContent ?? "").toLowerCase();
+        if (!txt) continue;
+        for (const c of connectors) {
+          const cname = String(c?.name ?? "").trim().toLowerCase();
+          if (cname && txt.includes(cname)) {
+            boundConnector = c;
+            break;
+          }
+        }
+      }
+    }
+
+    // 3) 回退检查最近一条有效远程工具活动（跳过 local-cli 与 policy.save；若最新为通用连接则停止，不穿透旧历史）
+    if (!boundConnector) {
+      const recentItems = [
+        ...(Array.isArray(dash.activeCalls) ? dash.activeCalls : []),
+        ...(Array.isArray(state.activities) ? state.activities : []),
+      ];
+      for (const item of recentItems) {
+        const cid = String(item?.connectionId || "");
+        if (!cid || cid === "local-cli") continue;
+        if (item?.action === "policy.save") continue;
+        if (cid.startsWith("remote-secret:")) {
+          const proj = cid.slice("remote-secret:".length);
+          if (proj) {
+            boundConnector = connectors.find((c) => c.project === proj) || { project: proj, name: "" };
+          }
+        }
+        break;
+      }
+    }
+
+    // 4) 若系统没有可用通用远程连接且存在其他项目连接器，且目标切换与某绑定项目不同
+    if (!boundConnector && !hasGeneralRemote) {
+      const other = connectors.find((c) => c.project && c.project !== targetProjectId);
+      if (other) boundConnector = other;
+    }
+
+    if (!boundConnector || !boundConnector.project || boundConnector.project === targetProjectId) {
+      return null;
+    }
+    const targetConn = connectors.find((c) => c.project === targetProjectId);
+    const targetConnectorName = targetConn ? sanitizeConnectorName(targetConn.name) : "";
+    return {
+      targetProjectId,
+      boundProjectId: boundConnector.project,
+      boundConnectorName: boundConnector.name || boundConnector.project,
+      targetConnectorName,
+    };
+  }
+
+  async function setDefaultWorkspaceFromOverlay(projectId) {
+    const targetId = String(projectId ?? "").trim();
+    if (!targetId || state.settingDefaultProjectId || typeof transport.setDefaultWorkspace !== "function") return;
+    state.settingDefaultProjectId = targetId;
+    renderTop();
+    try {
+      await transport.setDefaultWorkspace(targetId);
+      if (destroyed) return;
+      clearTransientMcpActivity();
+      state.selectedProjectId = targetId;
+      state.lastObservedDefaultProjectId = targetId;
+      state.projectMenuOpen = false;
+      state.riskConfirm = null;
+      await refreshAll(true, false);
+      if (destroyed) return;
+      state.connectorBoundSwitchNotice = detectBoundProjectConnectorRestriction(targetId);
+      renderAll();
+      showToast(tr("overlay.wsDefaultUpdatedToast", { id: targetId }), "ok");
+    } catch (err) {
+      if (destroyed) return;
+      showToast(err?.message || tr("overlay.wsDefaultFailed"), "error");
+    } finally {
+      if (!destroyed) {
+        state.settingDefaultProjectId = null;
+        renderTop();
+      }
+    }
+  }
+
   async function confirmRemoveWorkspace(projectId) {
     const targetId = String(projectId ?? "").trim();
     if (!targetId || state.removingProjectId || !canRemoveWorkspace(state.dashboard)) return;
@@ -6414,6 +6610,24 @@ export function mountGeminiConnectOverlay({
   function syncPolicySelection(forceReset = false) {
     const dash = state.dashboard;
     if (!dash) return;
+    const nextDefaultId = dash.projects.find((p) => p.isDefault)?.id ?? "";
+    if (
+      state.lastObservedDefaultProjectId &&
+      nextDefaultId &&
+      nextDefaultId !== state.lastObservedDefaultProjectId
+    ) {
+      state.selectedProjectId = nextDefaultId;
+      clearTransientMcpActivity();
+      state.connectorBoundSwitchNotice = detectBoundProjectConnectorRestriction(nextDefaultId);
+    } else if (
+      state.connectorBoundSwitchNotice &&
+      nextDefaultId &&
+      nextDefaultId === state.connectorBoundSwitchNotice.boundProjectId
+    ) {
+      state.connectorBoundSwitchNotice = null;
+    }
+    state.lastObservedDefaultProjectId = nextDefaultId;
+
     const project = dash.projects.find(p => p.id === state.selectedProjectId) ??
       dash.projects.find(p => p.isDefault) ?? dash.projects[0];
     state.selectedProjectId = project?.id ?? "";
@@ -7586,28 +7800,58 @@ export function mountGeminiConnectOverlay({
             renderAll();
           });
 
-          if (!allowWorkspaceRemove) {
+          const canSetDefaultHere = !p.isDefault && typeof transport.setDefaultWorkspace === "function";
+          const settingThisDefault = state.settingDefaultProjectId === p.id;
+          const setDefaultBtn = canSetDefaultHere
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  class: "gc-proj-def-btn",
+                  "data-action": "set-default-workspace",
+                  "data-project-id": p.id,
+                  disabled: Boolean(state.settingDefaultProjectId || state.removingProjectId),
+                  title: tr("overlay.wsSetDefaultTitle", { id: p.id }),
+                  text: settingThisDefault ? tr("overlay.wsSettingDefaultShort") : tr("overlay.wsSetDefaultShort"),
+                }
+              )
+            : null;
+          if (setDefaultBtn) {
+            setDefaultBtn.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              setDefaultWorkspaceFromOverlay(p.id);
+            });
+          }
+
+          if (!allowWorkspaceRemove && !setDefaultBtn) {
             menu.append(item);
           } else {
-            const delBtn = el(
-              "button",
-              {
-                type: "button",
-                class: "gc-proj-del-btn",
-                "data-action": "request-workspace-remove",
-                "data-project-id": p.id,
-                disabled: Boolean(state.removingProjectId),
-                title: tr("overlay.removeWsBtnTitle", { id: p.id }),
-                "aria-label": tr("overlay.removeWsBtnAria", { id: p.id }),
-              },
-              [svgIcon("trash", 12)]
-            );
-            delBtn.addEventListener("click", (ev) => {
-              ev.stopPropagation();
-              state.removingProjectConfirmId = p.id;
-              renderTop();
-            });
-            menu.append(el("div", { class: "gc-proj-row" }, [item, delBtn]));
+            const delBtn = allowWorkspaceRemove
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "gc-proj-del-btn",
+                    "data-action": "request-workspace-remove",
+                    "data-project-id": p.id,
+                    disabled: Boolean(state.removingProjectId || state.settingDefaultProjectId),
+                    title: tr("overlay.removeWsBtnTitle", { id: p.id }),
+                    "aria-label": tr("overlay.removeWsBtnAria", { id: p.id }),
+                  },
+                  [svgIcon("trash", 12)]
+                )
+              : null;
+            if (delBtn) {
+              delBtn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                state.removingProjectConfirmId = p.id;
+                renderTop();
+              });
+            }
+            const rowChildren = [item];
+            if (setDefaultBtn) rowChildren.push(setDefaultBtn);
+            if (delBtn) rowChildren.push(delBtn);
+            menu.append(el("div", { class: "gc-proj-row" }, rowChildren));
           }
         }
         if (allowWorkspaceAdd) {
@@ -7687,6 +7931,8 @@ export function mountGeminiConnectOverlay({
     } else if (isSettings) {
       const updateBanner = renderUpdateBannerNode();
       if (updateBanner) body.append(updateBanner);
+      const boundNoticeNode = renderConnectorBoundSwitchNotice();
+      if (boundNoticeNode) body.append(boundNoticeNode);
       const notInstalled = dash.enforcement !== "active";
       if (dash.service?.state !== "ready") {
         body.append(renderSetupGuideContent());
@@ -8686,6 +8932,47 @@ export function mountGeminiConnectOverlay({
     return activeEl?.getAttribute?.("data-gc-note-input") === "1";
   }
 
+  function renderConnectorBoundSwitchNotice() {
+    if (!state.connectorBoundSwitchNotice) return null;
+    const notice = state.connectorBoundSwitchNotice;
+    const noticeActs = [];
+    if (notice.targetConnectorName) {
+      const activateTargetBtn = el("button", {
+        type: "button",
+        class: "gc-btn-primary",
+        "data-action": "activate-target-connector",
+        "data-connector-name": notice.targetConnectorName,
+        text: tr("overlay.connectorBoundSwitchAction", { name: notice.targetConnectorName }),
+      });
+      activateTargetBtn.addEventListener("click", async () => {
+        state.connectorBoundSwitchNotice = null;
+        renderTop();
+        await triggerActivateConnector(notice.targetConnectorName);
+      });
+      noticeActs.push(activateTargetBtn);
+    }
+    const dismissNoticeBtn = el("button", {
+      type: "button",
+      class: "gc-btn-ghost",
+      "data-action": "dismiss-connector-notice",
+      text: tr("overlay.cancel"),
+    });
+    dismissNoticeBtn.addEventListener("click", () => {
+      state.connectorBoundSwitchNotice = null;
+      renderTop();
+    });
+    noticeActs.push(dismissNoticeBtn);
+    return el("div", { class: "gc-connector-notice", "data-role": "connector-bound-switch-notice" }, [
+      el("div", {
+        text: tr("overlay.connectorBoundSwitchNotice", { bound: notice.boundConnectorName || notice.boundProjectId }),
+      }),
+      !notice.targetConnectorName
+        ? el("div", { text: tr("overlay.connectorBoundNoTarget", { target: notice.targetProjectId }) })
+        : null,
+      el("div", { class: "gc-connector-notice-acts" }, noticeActs),
+    ]);
+  }
+
   function renderTop() {
     const activeEl = topRoot.getRootNode?.()?.activeElement;
     const keepNoteFocus = activeEl?.getAttribute?.("data-gc-note-input") === "1";
@@ -8706,6 +8993,10 @@ export function mountGeminiConnectOverlay({
     if (pickerNode) stack.append(pickerNode);
     const drawerNode = renderDrawer();
     if (drawerNode) stack.append(drawerNode);
+    if (state.drawerTab !== "settings") {
+      const floatingBoundNotice = renderConnectorBoundSwitchNotice();
+      if (floatingBoundNotice) stack.append(floatingBoundNotice);
+    }
     const approvalNode = renderApprovalCard();
     if (approvalNode) {
       stack.append(approvalNode);
@@ -9065,6 +9356,22 @@ export function mountGeminiConnectOverlay({
     }
 
     const needsPair = svcState === "ready" && needsRemotePairing(dash);
+
+    if (svcState === "ready" && !needsPair && !(mcpSignal.active && mcpSignal.label)) {
+      const defaultProj = dash?.projects?.find((p) => p.isDefault) || dash?.projects?.[0];
+      if (defaultProj?.id) {
+        const wsBtn = el("button", {
+          type: "button",
+          class: "gc-bar-ws",
+          "data-action": "open-settings-workspace",
+          "data-default-project": defaultProj.id,
+          title: tr("overlay.barWorkspaceTitle", { id: defaultProj.id }),
+          text: defaultProj.id,
+        });
+        wsBtn.addEventListener("click", () => openOrToggleDrawer("settings"));
+        midExtras.push(wsBtn);
+      }
+    }
 
     if (svcState === "error" || svcState === "offline" || needsPair) {
       const guideBtn = el(
@@ -10093,6 +10400,13 @@ export function mountGeminiConnectOverlay({
         apps: state.approvals.map((a) => `${a.id}:${a.status}`),
         notes: (state.dashboard?.ownerNotes ?? []).map((n) => [n.id, n.status, n.from]),
         acts: state.activities.slice(0, 8).map((a) => `${a.id}:${a.status}`),
+        boundNotice: state.connectorBoundSwitchNotice
+          ? [
+              state.connectorBoundSwitchNotice.boundProjectId,
+              state.connectorBoundSwitchNotice.targetProjectId,
+              state.connectorBoundSwitchNotice.targetConnectorName,
+            ]
+          : null,
       });
       if (!silent || nextSig !== lastSilentSig) {
         lastSilentSig = nextSig;

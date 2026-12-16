@@ -1294,6 +1294,18 @@ export function renderWorkspacesPanel(container, state, handlers) {
   const editingLocal = Boolean(local && state.selectedConnectionId === local.id);
   const commandsEnabled = Boolean(dash.capabilities?.command);
 
+  const hasBoundConnector = Array.isArray(dash.connectors) && dash.connectors.length > 0;
+  if (hasBoundConnector) {
+    stack.append(
+      el("div", {
+        class: "policy-notice",
+        "data-tone": "info",
+        "data-role": "connector-binding-hint",
+        text: t("workspaces.connectorBindingHint"),
+      })
+    );
+  }
+
   const wsList = el("div", { class: "ws-list", "data-section": "workspace-list" });
   for (const project of projects) {
     const selected = project.id === selectedProject.id;

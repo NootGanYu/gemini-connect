@@ -2205,6 +2205,56 @@ class DesktopBridgeApiV2Tests(unittest.TestCase):
                 self.assertFalse(offline_preset["ok"])
                 self.assertEqual(offline_preset["error"]["code"], "unavailable")
 
+    def test_set_default_project_offline_fallback_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir()
+            alpha, beta = root / "alpha", root / "beta"
+            alpha.mkdir()
+            beta.mkdir()
+            projects_map = {
+                "alpha": {"root": str(alpha), "tasks": {}, "instructions": []},
+                "beta": {"root": str(beta), "tasks": {}, "instructions": []},
+            }
+            (state / "projects.json").write_text(
+                json.dumps({"default": "alpha", "projects": projects_map}),
+                encoding="utf-8",
+            )
+            origin = "https://desktop-default.example.com"
+            store = Store(state / "control.sqlite3", note_instance=origin)
+            store.register_catalog(
+                origin,
+                {"default": "alpha", "projects": projects_map, "plugins": [], "capabilities": {"command": True}},
+                {secret_connection_id(): "Remote"},
+            )
+            api = DesktopBridgeApi(state, controller=ServiceController(state))
+
+            with patch("gemini_connect.native_host.health", return_value=(None, {})):
+                res = api.set_default_project("beta")
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["defaultProjectId"], "beta")
+                self.assertTrue(res["isDefault"])
+
+                saved = json.loads((state / "projects.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved["default"], "beta")
+                with store.tx() as db:
+                    row = db.execute("SELECT data FROM catalogs WHERE instance=?", (origin,)).fetchone()
+                self.assertEqual(json.loads(row["data"])["default"], "beta")
+
+                # Service startup after offline switch resolves default to beta.
+                restarted = Projects(state / "projects.json", root, state)
+                selected_name, _, selected_checkout = restarted.select()
+                self.assertEqual(selected_name, "beta")
+                self.assertEqual(selected_checkout, beta.resolve())
+
+                missing = api.set_default_project("missing")
+                self.assertFalse(missing["ok"])
+                self.assertEqual(missing["code"], "not_found")
+                self.assertIsInstance(missing["error"], str)
+                saved_after = json.loads((state / "projects.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved_after["default"], "beta")
+
 
 if __name__ == "__main__":
     unittest.main()
