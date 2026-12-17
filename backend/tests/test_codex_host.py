@@ -290,3 +290,297 @@ class CodexHostTests(unittest.TestCase):
             self.assertTrue(retry['ok'], retry)
             self.assertEqual(book.status(self.request)['job'], retry['job'])
             self.assertEqual(book.status(self.request)['parent'], parent)
+
+    def test_parallel_waits_for_first_only_and_rejects_replay(self):
+        from gemini_connect.settings import write_json
+
+        write_json(self.state / 'runtime.json', dict(parallelDelegation=1))
+        ready = dict(ok=True, status='ready', blockers=[], root=str(self.root), project='demo',
+                     cid='remote-secret:demo', host=host.HOST, required='read', browser='ego',
+                     workspaceReady=True, hostResumeVerified=True, verified={'read':'passed'},
+                     effective={'read':'allow'})
+        original = host._control
+
+        def control(directory, argv):
+            return ready if argv[0] == 'readiness' else original(directory, argv)
+
+        def launch(argv, **kwargs):
+            # Complete only the second worker. Neither job may wait for its sibling.
+            if self.worker.call_count == 2:
+                with patch.dict(os.environ, kwargs['env']):
+                    self.assertTrue(os.environ['GEMINI_CONNECT_FIRST_TICKET'])
+                    host.worker(self.state, argv[-1])
+
+        self.worker.side_effect = launch
+        base = ['parallel', *self.args, '--plan-ref', 'read-pair']
+        run = [*base, '--prompt-file', str(self.prompt), '--prompt-file', str(self.prompt), '--wait-first']
+        with patch.object(host, '_control', side_effect=control):
+            result = self.invoke(*run)
+            self.assertTrue(result['ok'], result)
+            slow, fast = result['jobs']
+            self.assertEqual(result['first']['job'], fast['job'])
+            self.assertEqual(result['first']['nextAction'], 'review')
+            self.assertEqual(self.invoke('status', '--job', slow['job'])['stage'], 'started')
+            self.assertEqual(len(self.queues), 1)
+            ticket = re.search(r'--ticket ([a-f0-9]{32})', self.queues[0][-1])[1]
+            self.assertNotIn(ticket, str(result))
+            again = self.invoke('receive', '--job', fast['job'], '--ticket', ticket)
+            self.assertEqual(again['nextAction'], 'inspect')
+            self.assertEqual(self.invoke(*run)['reason'], 'plan_already_started')
+            self.assertEqual(self.worker.call_count, 2)
+            self.assertEqual(len(self.invoke(*base, '--status')['requests']), 2)
+            self.assertEqual(self.invoke(*base, '--cancel')['requests'][0]['phase'], 'cancelled')
+            with patch.dict(os.environ, CODEX_THREAD_ID=str(uuid.uuid4()), CODEX_SESSION_ID=''):
+                self.assertFalse(self.invoke(*base, '--status')['ok'])
+
+    def ready_control(self):
+        ready = dict(ok=True, status='ready', blockers=[], root=str(self.root), project='demo',
+                     cid='remote-secret:demo', host=host.HOST, required='read', browser='ego',
+                     workspaceReady=True, hostResumeVerified=True, verified={'read': 'passed'},
+                     effective={'read': 'allow'})
+        original = host._control
+
+        def control(directory, argv):
+            return ready if argv[0] == 'readiness' else original(directory, argv)
+
+        return patch.object(host, '_control', side_effect=control)
+
+    def parallel_book(self):
+        from gemini_connect.delegate_lifecycle import Target
+        from gemini_connect.delegate_recovery import Receipts
+        from gemini_connect.workspace_probe import task_bus
+
+        return Receipts(task_bus(self.state), Target(self.root, 'demo', host.HOST),
+                        host.session_id(self.thread))
+
+    def test_parallel_resume_reuses_confirmed_jobs_without_restarting(self):
+        from gemini_connect.settings import write_json
+
+        write_json(self.state / 'runtime.json', dict(parallelDelegation=1))
+        base = ['parallel', *self.args, '--plan-ref', 'resume-confirmed']
+        run = [*base, '--prompt-file', str(self.prompt), '--prompt-file', str(self.prompt)]
+        with self.ready_control():
+            started = self.invoke(*run)
+            self.assertTrue(started['ok'], started)
+            self.assertEqual(self.worker.call_count, 2)
+            ids = [item['request_id'] for item in started['jobs']]
+            book = self.parallel_book()
+            with book.bus.store.tx() as db:
+                db.execute("UPDATE delegation_receipts SET phase='dispatching', send_state='confirmed', "
+                           "task_id=? WHERE request_id=?", (self.task, ids[0]))
+            result = self.invoke(*run, '--resume')
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['jobs'], started['jobs'])
+            self.assertEqual([item['request_id'] for item in result['pending']], [ids[1]])
+            self.assertEqual(result['pending'][0]['reason'], 'job_bound_not_started')
+            self.assertEqual(self.worker.call_count, 2)
+            self.assertEqual(book.status(ids[0])['send_state'], 'confirmed')
+            self.assertEqual(book.status(ids[1])['send_state'], 'not_sent')
+            self.assertEqual(book.status(ids[1])['job'], started['jobs'][1]['job'])
+
+    def test_parallel_resume_redispatches_not_sent_once(self):
+        from gemini_connect.settings import write_json
+
+        write_json(self.state / 'runtime.json', dict(parallelDelegation=1))
+        base = ['parallel', *self.args, '--plan-ref', 'resume-unsent']
+        run = [*base, '--prompt-file', str(self.prompt), '--prompt-file', str(self.prompt)]
+        launched = []
+
+        def fail_second(argv, **kwargs):
+            launched.append(argv[-1])
+            if len(launched) == 2:
+                raise OSError('bootstrap failed')
+
+        self.worker.side_effect = fail_second
+        with self.ready_control():
+            partial = self.invoke(*run)
+            self.assertFalse(partial['ok'])
+            self.assertEqual(partial['reason'], 'launch_interrupted')
+            self.assertEqual(self.worker.call_count, 2)
+            requests = partial['requests']
+            first_id, second_id = requests[0]['request_id'], requests[1]['request_id']
+            first_job = requests[0]['job']
+            self.assertTrue(first_job)
+            self.assertIsNone(requests[1]['job'])
+            book = self.parallel_book()
+            with book.bus.store.tx() as db:
+                db.execute("UPDATE delegation_receipts SET phase='dispatching', send_state='confirmed', "
+                           "task_id=? WHERE request_id=?", (self.task, first_id))
+            self.worker.side_effect = None
+            resumed = self.invoke(*run, '--resume')
+            self.assertTrue(resumed['ok'], resumed)
+            self.assertEqual(self.worker.call_count, 3)
+            jobs = {item['request_id']: item['job'] for item in resumed['jobs']}
+            self.assertEqual(jobs[first_id], first_job)
+            self.assertIsNotNone(jobs[second_id])
+            self.assertNotEqual(jobs[second_id], first_job)
+            self.assertEqual(book.status(second_id)['job'], jobs[second_id])
+            self.assertEqual(book.status(second_id)['send_state'], 'not_sent')
+            self.assertEqual(resumed['pending'], [])
+            again = self.invoke(*run, '--resume')
+            self.assertTrue(again['ok'], again)
+            self.assertEqual(self.worker.call_count, 3)
+            self.assertEqual(again['jobs'], resumed['jobs'])
+
+    def test_parallel_resume_holds_unknown_send_without_retry(self):
+        from gemini_connect.settings import write_json
+
+        write_json(self.state / 'runtime.json', dict(parallelDelegation=1))
+        base = ['parallel', *self.args, '--plan-ref', 'resume-unknown']
+        run = [*base, '--prompt-file', str(self.prompt), '--prompt-file', str(self.prompt)]
+        with self.ready_control():
+            started = self.invoke(*run)
+            self.assertTrue(started['ok'], started)
+            ids = [item['request_id'] for item in started['jobs']]
+            book = self.parallel_book()
+            book.bus.enqueue('demo', 'queued but send unknown', task_id=self.task)
+            with book.bus.store.tx() as db:
+                db.execute("UPDATE delegation_receipts SET phase='dispatching', send_state='unknown', "
+                           "task_id=? WHERE request_id=?", (self.task, ids[0]))
+                db.execute("UPDATE delegation_receipts SET phase='dispatching', send_state='confirmed', "
+                           "task_id=? WHERE request_id=?", (self.task + '-b', ids[1]))
+            result = self.invoke(*run, '--resume')
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(self.worker.call_count, 2)
+            self.assertEqual(result['nextAction'], 'inspect')
+            self.assertEqual([item['request_id'] for item in result['pending']], [ids[0]])
+            self.assertEqual(result['pending'][0]['send_state'], 'unknown')
+            self.assertEqual(result['pending'][0]['reason'], 'send_state_unknown')
+            self.assertEqual(book.status(ids[0])['send_state'], 'unknown')
+            self.assertEqual(book.bus.get(self.task)['status'], 'queued')
+            self.assertEqual(len(result['jobs']), 2)
+
+    def test_parallel_resume_rejects_mismatched_plan_and_is_idempotent(self):
+        from gemini_connect.settings import write_json
+
+        write_json(self.state / 'runtime.json', dict(parallelDelegation=1))
+        first_prompt = self.root / 'first.txt'
+        second_prompt = self.root / 'second.txt'
+        first_prompt.write_text('first task')
+        second_prompt.write_text('second task')
+        base = ['parallel', *self.args, '--plan-ref', 'resume-guard']
+        run = [*base, '--prompt-file', str(first_prompt), '--prompt-file', str(second_prompt)]
+        with self.ready_control():
+            started = self.invoke(*run)
+            self.assertTrue(started['ok'], started)
+            count = self.worker.call_count
+            self.assertEqual(self.invoke(*run)['reason'], 'plan_already_started')
+            second_prompt.write_text('changed task')
+            self.assertEqual(self.invoke(*run, '--resume')['reason'], 'plan_mismatch')
+            second_prompt.write_text('second task')
+            third_prompt = self.root / 'third.txt'
+            third_prompt.write_text('third task')
+            wrong_width = self.invoke(*base, '--prompt-file', str(first_prompt),
+                                      '--prompt-file', str(second_prompt),
+                                      '--prompt-file', str(third_prompt), '--resume')
+            self.assertEqual(wrong_width['reason'], 'plan_mismatch')
+            wrong_plan = self.invoke('parallel', *self.args, '--plan-ref', 'different-plan',
+                                     '--prompt-file', str(first_prompt),
+                                     '--prompt-file', str(second_prompt), '--resume')
+            self.assertEqual(wrong_plan['reason'], 'unknown_plan')
+            wrong_project = self.invoke('parallel', '--workspace', str(self.root), '--project', 'other',
+                                        '--plan-ref', 'resume-guard', '--prompt-file', str(first_prompt),
+                                        '--prompt-file', str(second_prompt), '--resume')
+            self.assertEqual(wrong_project['reason'], 'unknown_plan')
+            other = str(uuid.uuid4())
+            with patch.dict(os.environ, CODEX_THREAD_ID=other, CODEX_SESSION_ID=other):
+                self.assertEqual(self.invoke(*run, '--resume')['reason'], 'unknown_plan')
+            self.assertEqual(self.invoke(*run, '--resume', '--status')['reason'], 'invalid_options')
+            self.assertEqual(self.worker.call_count, count)
+            again = self.invoke(*run, '--resume')
+            self.assertTrue(again['ok'], again)
+            self.assertEqual(self.worker.call_count, count)
+            self.assertEqual(again['jobs'], started['jobs'])
+
+    def test_parallel_cancel_includes_rework_and_preserves_completed_siblings(self):
+        from gemini_connect.settings import write_json
+        from gemini_connect.delegation import DelegationError
+
+        write_json(self.state / 'runtime.json', dict(parallelDelegation=1))
+        base = ['parallel', *self.args, '--plan-ref', 'pair']
+        with self.ready_control():
+            started = self.invoke(*base, '--prompt-file', str(self.prompt),
+                                  '--prompt-file', str(self.prompt))
+        book = self.parallel_book()
+        parent, sibling = [item['request_id'] for item in started['jobs']]
+        with book.bus.store.tx() as db:
+            db.execute("UPDATE delegation_receipts SET phase='acknowledged', next_action='rework' "
+                       "WHERE request_id IN (?,?)", (parent, sibling))
+        child = book.create('pair', parent=parent)
+        other = book.create('other', parallel=2)
+        status = self.invoke(*base, '--status')
+        self.assertIn(child, [r['request_id'] for r in status['requests']])
+        self.assertTrue(self.invoke(*base, '--cancel')['ok'])
+        self.assertEqual(book.status(child)['phase'], 'cancelled')
+        self.assertEqual(book.status(sibling)['phase'], 'acknowledged')
+        self.assertEqual(book.status(other)['phase'], 'prepared')
+        with self.assertRaises(DelegationError):
+            book.create('pair', parent=sibling)
+
+    def test_parallel_resume_respects_pause_and_cancel(self):
+        from gemini_connect.settings import write_json
+
+        write_json(self.state / 'runtime.json', dict(parallelDelegation=1))
+        paused_base = ['parallel', *self.args, '--plan-ref', 'resume-paused']
+        paused_run = [*paused_base, '--prompt-file', str(self.prompt), '--prompt-file', str(self.prompt)]
+        cancelled_base = ['parallel', *self.args, '--plan-ref', 'resume-cancelled']
+        cancelled_run = [*cancelled_base, '--prompt-file', str(self.prompt), '--prompt-file', str(self.prompt)]
+        with self.ready_control():
+            started = self.invoke(*paused_run)
+            self.assertTrue(started['ok'], started)
+            count = self.worker.call_count
+            book = self.parallel_book()
+            book.stop_sends(started['jobs'][0]['request_id'], 'rate_limited')
+            paused = self.invoke(*paused_run, '--resume')
+            self.assertFalse(paused['ok'])
+            self.assertEqual(paused['reason'], 'parallel_paused')
+            self.assertEqual(self.worker.call_count, count)
+            started = self.invoke(*cancelled_run)
+            self.assertTrue(started['ok'], started)
+            count = self.worker.call_count
+            self.assertTrue(self.invoke(*cancelled_base, '--cancel')['ok'])
+            cancelled = self.invoke(*cancelled_run, '--resume')
+            self.assertFalse(cancelled['ok'])
+            self.assertEqual(cancelled['reason'], 'cancelled')
+            self.assertEqual(self.worker.call_count, count)
+
+    def test_worker_skips_queue_for_already_received_job_and_delivers_others(self):
+        self.start(True)
+        consumed = self.job
+        path = host._location(self.state, consumed)
+        (path / 'received').touch(mode=0o600)
+        with patch.dict(os.environ, GEMINI_CONNECT_FIRST_TICKET='a' * 32):
+            host.worker(self.state, consumed)
+        self.assertEqual(self.queues, [])
+        self.assertEqual(self.invoke('status', '--job', consumed)['stage'], 'received')
+
+        self.request = 'req_' + 'b' * 32
+        second = self.invoke('delegate', '--request-id', self.request,
+                             '--prompt-file', str(self.prompt), *self.args)
+        self.assertTrue(second['ok'], second)
+        host.worker(self.state, second['job'])
+        self.assertEqual(len(self.queues), 1)
+        message = self.queues[0][self.queues[0].index('--message') + 1]
+        self.assertIn(second['job'], message)
+
+    def test_per_job_receive_and_queue_locks_do_not_block_other_jobs(self):
+        self.start(True)
+        first = self.job
+        self.request = 'req_' + 'c' * 32
+        second = self.invoke('delegate', '--request-id', self.request,
+                             '--prompt-file', str(self.prompt), *self.args)
+        self.assertTrue(second['ok'], second)
+        first_path = host._location(self.state, first)
+        second_path = host._location(self.state, second['job'])
+        with host._job_lock(first_path):
+            started = {}
+            def queue_for_other():
+                started['stage'] = host._queue(self.state, second_path, second['job'],
+                                               str(self.codex), 'b' * 32)
+            import threading
+            thread = threading.Thread(target=queue_for_other)
+            thread.start()
+            thread.join(timeout=3)
+            self.assertFalse(thread.is_alive(), 'another job must not be blocked')
+            self.assertEqual(started.get('stage'), 'queued')
+        self.assertEqual(len(self.queues), 1)

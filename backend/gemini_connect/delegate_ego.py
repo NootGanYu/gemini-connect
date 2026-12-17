@@ -1,6 +1,7 @@
 """用 Ego 官方 Page API 派发；结果仍由本机任务总线收取。"""
 from __future__ import annotations
 
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import re
@@ -9,7 +10,7 @@ import time
 
 from .delegate_browser import HumanBlock, PROBE_JS
 from .delegate_sessions import is_chat_url
-from .settings import read_json, write_json
+from .settings import read_json, state_lock, write_json
 
 
 def _invoke(action, *, timeout=None, **inputs):
@@ -42,6 +43,13 @@ def _invoke(action, *, timeout=None, **inputs):
 
 
 class EgoPage:
+    # Parallel send phases cover the worst-case browser work in delegate_ego.js
+    # (open navigation/editor readiness, focus-bound submit, post-click confirm).
+    # The total active budget is split across these phases so a slow open cannot
+    # consume submit time; lock-queue time is tracked separately.
+    PHASE_WEIGHTS = {'open': 95.0, 'submit': 40.0, 'confirm': 65.0}
+    LOCK_POLL = 0.15
+
     def __init__(self, directory, project, connector, mode, previous=None):
         self.directory = directory / 'ego_sessions'
         self.project = project
@@ -53,6 +61,12 @@ class EgoPage:
         self.allowed_always = {}
         self.session = None
         self.send_timeout = None
+        self.parallel = False
+        self.before_submit = None
+        # Queue wait is separate from active phase budgets; None scales it
+        # from send_timeout (twice the active budget) and can be overridden.
+        self.queue_timeout = None
+        self.timings = {}
         self.next_probe = 0
         self._reset_progress()
         if previous:
@@ -75,8 +89,15 @@ class EgoPage:
             self.allowed_once.clear()
             self.allowed_always.clear()
         self.task_id = task_id
-        session = _invoke('send', taskId=task_id, session=self.session, prompt=prompt,
-                          connector=self.connector, mode=self.mode, timeout=self.send_timeout)
+        inputs = dict(taskId=task_id, session=self.session, connector=self.connector, mode=self.mode)
+        if self.parallel:
+            session = self._send_parallel(prompt, inputs)
+        else:
+            started = time.monotonic()
+            try:
+                session = _invoke('send', prompt=prompt, timeout=self.send_timeout, **inputs)
+            finally:
+                self.timings = {'send': time.monotonic() - started}
         if not is_chat_url(session.get('chatUrl')) or (self.session and session['chatUrl'] != self.chat_url()):
             raise HumanBlock('chat_mismatch')
         self.session = dict(session, project=self.project, connector=self.connector, mode=self.mode)
@@ -85,6 +106,71 @@ class EgoPage:
         except OSError as exc:
             raise HumanBlock('ego_session_save_failed') from exc
         self.next_probe = time.monotonic() + 8
+
+    def _send_parallel(self, prompt, inputs):
+        active_budget = float(self.send_timeout or 120)
+        weight_total = sum(self.PHASE_WEIGHTS.values())
+
+        def phase_timeout(phase):
+            # Each phase has its own allowance: opening the page and waiting
+            # for the cross-process send lock must not drain submit/confirm.
+            return active_budget * self.PHASE_WEIGHTS[phase] / weight_total
+
+        queue_limit = self.queue_timeout
+        if queue_limit is None:
+            queue_limit = active_budget * 2
+
+        timings = {'open': 0.0, 'lock_wait': 0.0, 'submit': 0.0, 'confirm': 0.0,
+                   'execution': 0.0, 'total': 0.0}
+        self.timings = timings
+        overall_started = time.monotonic()
+        try:
+            # Navigation and the post-click wait are independent across tabs.
+            opened = None
+            if not self.session:
+                phase_started = time.monotonic()
+                try:
+                    opened = _invoke('open', timeout=phase_timeout('open'), **inputs)
+                finally:
+                    timings['open'] = time.monotonic() - phase_started
+            # Only focus-owning submit work is serialized. Queue time has its
+            # own limit and is excluded from the active phase budgets.
+            lock_started = time.monotonic()
+            lock_acquired = False
+            with ExitStack() as locks:
+                try:
+                    while True:
+                        try:
+                            locks.enter_context(state_lock(self.directory / 'send'))
+                            break
+                        except ValueError:
+                            waited = time.monotonic() - lock_started
+                            if waited >= queue_limit:
+                                raise HumanBlock('ego_timeout') from None
+                            delay = min(self.LOCK_POLL, max(0.0, queue_limit - waited))
+                            time.sleep(delay)
+                    lock_acquired = True
+                    timings['lock_wait'] = time.monotonic() - lock_started
+                    if self.before_submit:
+                        self.before_submit()
+                    submit_started = time.monotonic()
+                    try:
+                        sent = _invoke('submit', opened=opened, prompt=prompt,
+                                       timeout=phase_timeout('submit'), **inputs)
+                    finally:
+                        timings['submit'] = time.monotonic() - submit_started
+                finally:
+                    if not lock_acquired:
+                        timings['lock_wait'] = time.monotonic() - lock_started
+            confirm_started = time.monotonic()
+            try:
+                session = _invoke('confirm', opened=sent, timeout=phase_timeout('confirm'), **inputs)
+            finally:
+                timings['confirm'] = time.monotonic() - confirm_started
+            return session
+        finally:
+            timings['execution'] = timings['open'] + timings['submit'] + timings['confirm']
+            timings['total'] = time.monotonic() - overall_started
 
     def chat_url(self):
         return self.session['chatUrl']

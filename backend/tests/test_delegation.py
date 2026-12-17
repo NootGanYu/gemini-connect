@@ -188,6 +188,55 @@ class DelegationMCPTests(unittest.TestCase):
         self.assertEqual(self.bus.get(task["task_id"])["status"], "completed")
 
 
+    def test_parallel_workers_share_one_project_endpoint(self):
+        secret = 'parallel-test-endpoint-' + 'x' * 16
+        write_json(self.state / 'secret_url.json', dict(token=secret, project='demo'))
+        origin, cid = 'http://127.0.0.1:48200', 'remote-secret:demo'
+        self.store.sync_links(origin, {cid: 'Project'})
+        self.store.save('demo', expand_permission_preset('readonly', connection_id=cid),
+                        0, self.projects.config['projects'], set(), commands=True)
+        app = build_app(self.state, 48200, origin=origin, auth_mode='secret-url',
+                        secret_token=secret, nonce='test', plugins=[], remote_enabled=True)
+        headers = {**MCP_HEADERS, 'origin': 'https://gemini.google.com'}
+        path = f'/mcp/{secret}'
+
+        async def exercise():
+            async with app.router.lifespan_context(app):
+                transport = httpx.ASGITransport(app=app, client=('198.51.100.8', 50002))
+                async with httpx.AsyncClient(transport=transport, base_url=origin, headers=headers) as client:
+                    async def call(name, **args):
+                        return await self._call(client, path, headers, name, args)
+
+                    for width in (2, 4, 8):
+                        barrier = asyncio.Barrier(width)
+                        grants = []
+                        for index in range(width):
+                            marker = os.urandom(16).hex()
+                            (self.project / f'{index}.txt').write_text(marker)
+                            key = os.urandom(12).hex()
+                            task = self.bus.enqueue('demo', str(index), expected_cid=cid,
+                                                    group='test', width=width, claim_key=key, worktree=self.project)
+                            grants.append((task['task_id'], key, marker))
+
+                        async def worker(index):
+                            task, key, marker = grants[index]
+                            claim = await call('get_pending_task', task_id=task, claim_key=key, project='demo')
+                            self.assertEqual(claim['prompt'], str(index))
+                            auth = dict(task_id=task, lease_token=claim['lease_token'])
+                            result = await call('read_file', path=claim['prompt'] + '.txt', **auth)
+                            self.assertEqual(result['content'], marker)
+                            await asyncio.wait_for(barrier.wait(), 10)
+                            report = await call('report_task_done', status='completed', project='demo',
+                                                summary=result['content'], **auth)
+                            self.assertTrue(report['recorded'])
+
+                        await asyncio.gather(*(worker(i) for i in range(width)))
+                        for task, _, marker in grants:
+                            self.assertEqual(self.bus.get(task)['result']['summary'], marker)
+
+        asyncio.run(exercise())
+
+
 class DelegationCLITests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

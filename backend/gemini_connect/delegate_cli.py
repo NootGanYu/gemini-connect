@@ -56,7 +56,14 @@ def _error(code: int, reason: str, detail: str, as_json: bool) -> int:
     return code
 
 
-def _trigger_prompt(task_id: str, project: str) -> str:
+def _trigger_prompt(task_id: str, project: str, *, claim_key=None) -> str:
+    if claim_key:
+        return (
+            f'Call get_pending_task(task_id="{task_id}", project="{project}", claim_key="{claim_key}"). '
+            'Use the returned task_id and lease_token on EVERY subsequent MCP tool call, including file reads. '
+            'Only work on that task. Finish by calling report_task_done with the same task_id, project, '
+            'lease_token and full result. Never put credentials in the result.'
+        )
     return (
         "You are a delegated Gemini Connect subagent. "
         f'Call the Gemini Connect MCP tool `get_pending_task` with task_id="{task_id}" '
@@ -106,8 +113,8 @@ def _result_payload(task: dict, *, chat_url: str = "", duration_ms: int | None =
     return payload
 
 
-def send_trigger(page, task_id, project, *, ego):
-    trigger = _trigger_prompt(task_id, project)
+def send_trigger(page, task_id, project, *, ego, claim_key=None):
+    trigger = _trigger_prompt(task_id, project, claim_key=claim_key)
     if ego:
         page.send(task_id, trigger)
     else:

@@ -57,7 +57,7 @@ COMMANDS = [
     ]),
     _command("setup", "mutating", usage="gemini-connect setup [--mode ...] [--json]", json_supported=True, requires_human=True, purpose="Configure the remote proxy/auth wizard."),
     _command("desktop", "mutating", usage="gemini-connect desktop", purpose="Launch the desktop approval companion."),
-    _command("codex", "mutating", usage="gemini-connect codex <doctor|verify|recover|delegate|receive|status>",
+    _command("codex", "mutating", usage="gemini-connect codex <doctor|verify|recover|delegate|parallel|receive|status>",
              purpose="Deliver background completion to the originating Codex Desktop thread.", json_supported=True,
              subcommands=[
         _command("doctor", "read-only", usage="gemini-connect codex doctor", json_supported=True),
@@ -66,6 +66,10 @@ COMMANDS = [
         _command("recover", "mutating", usage="gemini-connect codex recover --workspace PATH --project ID --task-id TASK",
                  json_supported=True, requires_human=True),
         _command("delegate", "mutating", usage="gemini-connect codex delegate --workspace PATH --project ID --request-id R --prompt-file PATH",
+                 json_supported=True, requires_human=True),
+        _command("parallel", "mutating",
+                 usage="gemini-connect codex parallel --workspace PATH --project ID --plan-ref PLAN "
+                       "(--prompt-file A --prompt-file B [--wait-first] [--resume] | --status | --cancel)",
                  json_supported=True, requires_human=True),
         _command("receive", "mutating", usage="gemini-connect codex receive --job JOB --ticket TICKET", json_supported=True),
         _command("status", "read-only", usage="gemini-connect codex status --job JOB", json_supported=True),

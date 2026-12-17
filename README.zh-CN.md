@@ -99,7 +99,9 @@ backend/tests/test_delegate_recovery.py。
 | **回传** | Gemini 调用 `report_task_done` 上报。Claude Code 收到原生后台通知，Codex 桌面端通过原对话队列收到任务编号和一次性票据。主会话再从本机取回结果。 |
 | **验收** | 主会话核对引用、文件差异或测试。通过就整合一次，缺证据就回原对话返工，最多两轮，仍未通过就接管。重复通知不会触发二次整合。 |
 
-[委派 Skill](skills/subagent2gemini/README.md) 需要手动开启，只在当前主会话生效。同一项目一次委派一项任务。发送 `/subagent2gemini off` 或 `$subagent2gemini off` 可停止新派单和返工，已发出的任务仍由主会话收尾。
+[委派 Skill](skills/subagent2gemini/README.md) 需要手动开启，只在当前主会话生效。同一项目默认逐项委派。Codex 桌面端可通过一个项目连接[并行委派 2 至 8 个只读任务](skills/subagent2gemini/README.md#同项目只读并行)。使用 `--wait-first` 可先取回首份回执，其余任务继续运行。中断后，`gemini-connect codex parallel --resume` 只会重排能确认未发送的任务。
+
+发送 `/subagent2gemini off` 或 `$subagent2gemini off` 可停止新派单和返工，已发出的任务仍由主会话收尾。
 
 ## 还有哪些用法
 

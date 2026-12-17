@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import json
 import shutil
 import subprocess
@@ -226,3 +227,310 @@ class EgoTests(unittest.TestCase):
         with self.assertRaisesRegex(HumanBlock, 'send_unconfirmed'):
             _invoke('send')
         run.assert_called_once()
+
+    def test_parallel_send_splits_phase_budgets_and_records_timings(self):
+        clock = [0.0]
+        timeline = []
+        held = [False]
+        attempts = [0]
+        opened = {'spaceId': 2, 'name': 'demo', 'label': 'p1'}
+
+        class FakeTime:
+            @staticmethod
+            def monotonic():
+                return clock[0]
+
+            @staticmethod
+            def sleep(_delay):
+                clock[0] += 25.0
+
+        @contextmanager
+        def fake_lock(path):
+            attempts[0] += 1
+            self.assertEqual(path, self.directory / 'ego_sessions' / 'send')
+            timeline.append(('lock_try', attempts[0], held[0]))
+            if attempts[0] <= 2:
+                raise ValueError('busy')
+            held[0] = True
+            try:
+                yield
+            finally:
+                held[0] = False
+
+        def fake_invoke(action, *, timeout=None, **inputs):
+            timeline.append((action, timeout, held[0]))
+            if action == 'open':
+                self.assertNotIn('opened', inputs)
+                clock[0] += 60.0
+                return dict(opened)
+            if action == 'submit':
+                self.assertEqual(inputs['opened'], opened)
+                clock[0] += 5.0
+                return dict(opened)
+            if action == 'confirm':
+                self.assertEqual(inputs['opened'], opened)
+                clock[0] += 30.0
+                return dict(self.record)
+            self.fail(f'unexpected action {action}')
+
+        page = self.page()
+        page.parallel = True
+        page.send_timeout = 200.0
+        page.before_submit = lambda: timeline.append(('before_submit', held[0]))
+        secret = 'SECRET-TRIGGER-TOKEN'
+        with (patch('gemini_connect.delegate_ego.time', FakeTime),
+              patch('gemini_connect.delegate_ego._invoke', side_effect=fake_invoke),
+              patch('gemini_connect.delegate_ego.state_lock', side_effect=fake_lock)):
+            page.send(self.task, secret)
+        self.assertEqual(timeline, [
+            ('open', 95.0, False),
+            ('lock_try', 1, False), ('lock_try', 2, False), ('lock_try', 3, False),
+            ('before_submit', True), ('submit', 40.0, True),
+            ('confirm', 65.0, False),
+        ])
+        self.assertAlmostEqual(page.timings['open'], 60.0)
+        self.assertAlmostEqual(page.timings['lock_wait'], 50.0)
+        self.assertAlmostEqual(page.timings['submit'], 5.0)
+        self.assertAlmostEqual(page.timings['confirm'], 30.0)
+        self.assertAlmostEqual(page.timings['execution'], 95.0)
+        self.assertAlmostEqual(page.timings['total'], 145.0)
+        self.assertNotIn(secret, repr(page.timings))
+        self.assertEqual(page.chat_url(), self.record['chatUrl'])
+
+    def test_parallel_before_submit_failure_releases_lock_without_submit_or_confirm(self):
+        held = [False]
+        calls = []
+
+        @contextmanager
+        def fake_lock(_path):
+            held[0] = True
+            calls.append(('lock', held[0]))
+            try:
+                yield
+            finally:
+                held[0] = False
+                calls.append(('unlock', held[0]))
+
+        def fake_invoke(action, *, timeout=None, **inputs):
+            calls.append((action, held[0]))
+            if action == 'open':
+                return {'spaceId': 2, 'name': 'demo', 'label': 'p1'}
+            self.fail(f'unexpected action {action}')
+
+        def before_submit():
+            calls.append(('before_submit', held[0]))
+            raise HumanBlock('parallel_paused')
+
+        page = self.page()
+        page.parallel = True
+        page.send_timeout = 200.0
+        page.before_submit = before_submit
+        with (patch('gemini_connect.delegate_ego._invoke', side_effect=fake_invoke),
+              patch('gemini_connect.delegate_ego.state_lock', side_effect=fake_lock)):
+            with self.assertRaisesRegex(HumanBlock, 'parallel_paused'):
+                page.send(self.task, 'trigger')
+        self.assertEqual(calls, [
+            ('open', False), ('lock', True), ('before_submit', True),
+            ('unlock', False),
+        ])
+        self.assertFalse(held[0])
+        self.assertGreaterEqual(page.timings['open'], 0.0)
+        self.assertEqual(page.timings['submit'], 0.0)
+        self.assertEqual(page.timings['confirm'], 0.0)
+
+    def test_parallel_queue_timeout_is_independent_of_send_budget(self):
+        clock = [0.0]
+        calls = []
+        attempts = [0]
+
+        class FakeTime:
+            @staticmethod
+            def monotonic():
+                return clock[0]
+
+            @staticmethod
+            def sleep(_delay):
+                clock[0] += 0.6
+
+        def always_busy(_path):
+            attempts[0] += 1
+            calls.append(('lock', clock[0]))
+            raise ValueError('busy')
+
+        def fake_invoke(action, *, timeout=None, **inputs):
+            calls.append((action, False))
+            if action == 'open':
+                return {'spaceId': 2, 'name': 'demo', 'label': 'p1'}
+            self.fail(f'unexpected action {action}')
+
+        page = self.page()
+        page.parallel = True
+        page.send_timeout = 50.0
+        page.queue_timeout = 1.0
+        with (patch('gemini_connect.delegate_ego.time', FakeTime),
+              patch('gemini_connect.delegate_ego._invoke', side_effect=fake_invoke),
+              patch('gemini_connect.delegate_ego.state_lock', side_effect=always_busy)):
+            with self.assertRaises(HumanBlock) as raised:
+                page.send(self.task, 'trigger')
+        self.assertEqual(raised.exception.block, 'ego_timeout')
+        self.assertEqual([entry[0] for entry in calls], ['open', 'lock', 'lock', 'lock'])
+        self.assertEqual(attempts[0], 3)
+        self.assertGreater(page.timings['lock_wait'], 1.0)
+        self.assertEqual(page.timings['submit'], 0.0)
+        self.assertEqual(page.timings['confirm'], 0.0)
+        self.assertEqual(page.timings['execution'], 0.0)
+        self.assertIsNone(page.session)
+
+    @unittest.skipUnless(shutil.which('node'), 'requires Node.js')
+    def test_task_mode_waits_retries_once_and_reports_distinct_stages(self):
+        script = Path(__file__).parents[1] / 'gemini_connect' / 'delegate_ego.js'
+        scenario = r'''
+let document, getComputedStyle, taskSpace;
+function timeoutError(message = 'timeout') {
+  const err = new Error(message);
+  err.name = 'TimeoutError';
+  return err;
+}
+async function scenario(config = {}) {
+  const editor = {offsetWidth: 100, innerText: ''};
+  const waits = [];
+  const clicks = [];
+  const state = {active: false, taskClicks: 0, sends: 0, ...config};
+  const taskButton = {
+    innerText: '任务',
+    offsetWidth: state.hidden ? 0 : 100,
+    disabled: !!state.disabled,
+    getAttribute(name) {
+      if (name === 'aria-pressed') return state.active ? 'true' : 'false';
+      if (name === 'aria-disabled') return state.disabled ? 'true' : null;
+      return null;
+    },
+    getBoundingClientRect() {
+      return state.hidden ? {width: 0, height: 0} : {width: 100, height: 32};
+    },
+  };
+  document = {
+    querySelectorAll(sel) {
+      if (sel === 'button[aria-pressed], button.gem-segmented-button-action')
+        return state.noButton ? [] : [taskButton];
+      if (sel.includes('ql-editor') || sel.includes('contenteditable')) return [editor];
+      return [];
+    },
+    querySelector() { return null; },
+  };
+  getComputedStyle = () => ({display: 'inline-flex', visibility: 'visible', opacity: '1', pointerEvents: 'auto'});
+  const current = () => {
+    const text = editor.innerText || '';
+    return {
+      url: 'https://gemini.google.com/app', input_ready: true,
+      input_empty: text.trim() === '', input_text: text,
+      generating: false, task_active: state.active,
+      login_redirect: false, captcha_required: false,
+      approval_card: false, rate_limited: false,
+    };
+  };
+  const page = {
+    label: 'p1', openedBy: 'agent',
+    goto: async () => {},
+    evaluate: async (fnOrProbe, arg) => {
+      if (typeof fnOrProbe === 'string') return JSON.stringify(current());
+      return fnOrProbe(arg);
+    },
+    focus: async () => {},
+    keyboard: {
+      type: async text => { editor.innerText = (editor.innerText || '') + text; },
+      insertText: async text => { editor.innerText = (editor.innerText || '') + text; },
+    },
+    waitForSelector: async () => {},
+    waitForFunction: async (fn, arg, opts = {}) => {
+      waits.push(opts.timeout);
+      if (opts.timeout === 45000) {
+        if (!fn(arg)) throw timeoutError('editor wait');
+        return;
+      }
+      if (opts.timeout === 30000) {
+        if (!fn(arg)) throw timeoutError('task button wait');
+        return;
+      }
+      if (opts.timeout === 15000) {
+        state.confirmWaits = (state.confirmWaits || 0) + 1;
+        if (state.confirmThrows > 0) {
+          state.confirmThrows--;
+          throw timeoutError('confirm timeout');
+        }
+        if (!fn(arg)) throw timeoutError('confirm wait');
+        return;
+      }
+      throw Error(`unexpected timeout ${opts.timeout}`);
+    },
+    click: async (selector, opts = {}) => {
+      clicks.push({selector, label: opts.label || ''});
+      if (selector.startsWith('loc=role:button')) {
+        state.taskClicks++;
+        if (state.clickThrows > 0) {
+          state.clickThrows--;
+          const err = new Error('click failed');
+          err.name = 'ClickError';
+          throw err;
+        }
+        if (!state.activateOn || state.taskClicks >= state.activateOn) state.active = true;
+        return;
+      }
+      if (selector.startsWith('loc=role:menuitem')) return;
+      if (selector.includes('send-button')) state.sends++;
+    },
+  };
+  taskSpace = async () => ({spaceId: 2, name: 'demo', pages: async () => [page]});
+  const result = await run({
+    action: 'submit', taskId: 'task1', connector: 'Gemini Connect',
+    prompt: 'claim task1', mode: 'task', probe: 'probe',
+  });
+  return {
+    result, waits, taskClicks: state.taskClicks, sends: state.sends,
+    confirms: state.confirmWaits || 0,
+    taskClicksUi: clicks.filter(c => c.selector.startsWith('loc=role:button'))
+      .map(c => [c.selector, c.label]),
+  };
+}
+
+console.log(JSON.stringify({
+  missing: await scenario({noButton: true}),
+  hidden: await scenario({hidden: true}),
+  clickFailed: await scenario({clickThrows: 2}),
+  retryClick: await scenario({clickThrows: 1, activateOn: 2}),
+  retryConfirm: await scenario({activateOn: 2}),
+  activeOnTimeout: await scenario({confirmThrows: 1}),
+  success: await scenario({}),
+}));
+'''
+        result = subprocess.run(['node', '--input-type=module'],
+                                input=script.read_text(encoding='utf-8') + scenario,
+                                encoding='utf-8', capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        identity = {'spaceId': 2, 'name': 'demo', 'label': 'p1'}
+        self.assertEqual(data['missing']['result'],
+                         {'error': 'task_mode_missing', 'code': 'TimeoutError'})
+        self.assertEqual(data['missing']['taskClicks'], 0)
+        self.assertEqual(data['missing']['waits'], [45000, 30000])
+        self.assertEqual(data['hidden']['result'],
+                         {'error': 'task_mode_missing', 'code': 'TimeoutError'})
+        self.assertEqual(data['hidden']['taskClicks'], 0)
+        self.assertEqual(data['clickFailed']['result'],
+                         {'error': 'task_mode_click_failed', 'code': 'ClickError'})
+        self.assertEqual(data['clickFailed']['taskClicks'], 2)
+        self.assertEqual(data['clickFailed']['sends'], 0)
+        for name in ('retryClick', 'retryConfirm', 'activeOnTimeout', 'success'):
+            self.assertEqual(data[name]['result'], identity)
+            self.assertEqual(data[name]['sends'], 1)
+        self.assertEqual(data['retryClick']['taskClicks'], 2)
+        self.assertIn(30000, data['retryClick']['waits'])
+        self.assertIn(15000, data['retryClick']['waits'])
+        self.assertEqual(data['retryConfirm']['taskClicks'], 2)
+        self.assertEqual(data['retryConfirm']['confirms'], 2)
+        self.assertEqual(data['activeOnTimeout']['taskClicks'], 1)
+        self.assertEqual(data['activeOnTimeout']['confirms'], 1)
+        self.assertEqual(data['success']['taskClicks'], 1)
+        self.assertEqual(data['success']['waits'], [45000, 30000, 30000, 15000])
+        self.assertEqual(data['success']['taskClicksUi'],
+                         [['loc=role:button[name="任务"]', '切换 Gemini 任务模式']])
