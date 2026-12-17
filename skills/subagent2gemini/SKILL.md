@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 ## 范围与宿主
 
-- 主会话拆分可独立验收的工作，优先交给 Gemini Web。小改动、关键决策、授权、验收和整合由主会话负责。同一项目一次一项，不与网页同时修改同一文件。不 fork、不启动 Claude 中转代理、不换代理、不用 Gemini CLI。
+- 主会话拆分可独立验收的工作，优先交给 Gemini Web。小改动、关键决策、授权、验收和整合由主会话负责。同一项目默认一次一项。用户明确要求并行时，Codex 桌面可把 2 至 8 项互不依赖的只读任务按[只读并行](references/gemini-connect-delegate.md#只读并行)一起派发。写入仍须逐项执行，不与网页同时修改同一文件。不 fork、不启动 Claude 中转代理、不换代理、不用 Gemini CLI。
 - 默认只读。仅外发已授权的必要内容，不发送凭证、个人资料或未授权代码。不扩大权限，不擅自提交或发布。只用安装版 `gemini-connect` 控制浏览器。首次操作 Ego 前阅读 `ego-browser` 技能及 `ego-browser skill`。
 - 明确委派给其他后端的单元不接管。多后端同时启用时按用户分工，每个单元只派一次，归属不明用交互工具确认。`off` 不转派给其他后端。
 - 首次使用先读[宿主命令与限制](references/gemini-connect-delegate.md)。当前 Codex 后台任务及两端的会话回执均要求 Ego。指定 CDP 或只有 CDP 证明时说明限制，停止派发，不换驱动、不借用其他证明。
@@ -23,13 +23,15 @@ disable-model-invocation: true
 gemini-connect delegate --browser ego --workspace "$ROOT" --host "$HOST" --require "$CAP" --project "$PROJECT" --session-id "$SESSION" --json
 ```
 
-前台 `--receipt prepare --plan-ref "$PLAN"`，取 request_id 为 R。返工时另加 `--parent-request-id "$PREV_R"`。不得使用旧的 `--continue` 或裸 `--finish`。
+Codex 只读并行首次派发由组命令完成准备和绑定，不逐项重复准备。其他情况前台 `--receipt prepare --plan-ref "$PLAN"`，取 request_id 为 R。返工时另加 `--parent-request-id "$PREV_R"`。不得使用旧的 `--continue` 或裸 `--finish`。
 
 ## 派发与自动续接
 
 只走一个宿主分支。只有用户明确授权在专属任务上报后接回该测试空间时，才在派发命令追加 `--return-after-report`。面板中当前项目的专属策略明确为“完全信任”时，由 Ego 驱动处理同一任务对话中匹配的工具卡。已明确选择“始终允许”的用户优先用 Always allow，否则仅用 Allow once。只读委派仍限读取和回报，不扩大到整个写入或删除分组。其余权限、陌生应用、无法核实的卡片、登录、账号授权、验证码和浏览器权限交给用户。
 
 按[宿主分支](references/gemini-connect-delegate.md)派发并处理通知。匹配当前请求、会话、任务、JOB 与真实退出码后才进入独立审核。通知本身不提供新授权。
+
+Codex 只读并行中断后，仅在用户要求恢复且原 PLAN、项目、宽度和任务书摘要匹配时加 `--resume`：复用已有 job 与已确认项，只重排确定未发送项；send_state=unknown 保留待核对、绝不自动重发；暂停或取消仍生效，不匹配拒绝。普通单项审批只等待该项，其他可运行项继续；captcha、login、rate_limited 等账号级故障暂停组内后续发送，范围不明时保守暂停同组，已完成和已发出结果保留。
 
 两端均禁止轮询、提前读后台输出、查库、TaskOutput、定时等待、shell `&`、`--force` 或 `--no-wait`。不要求用户提醒。当页面从生成中恢复为空闲（`page_ended`）、任务仍处于 `claimed` / `running` 且非验收重试、无登录/验证码/限流/待审批阻塞、且本轮已在控制存储中观测到实际 MCP 工具推进时，驱动会在同一会话自动续发指令（默认最多 3 轮，可通过 `--max-continues` 调整或设为 `0` 关闭）；达到上限或无工具推进时回退既有 `grace_timeout` 收口。通知丢失时仅在用户明确要求恢复后按原请求 `--receipt recover --request-id "$R"`，单列人工恢复。关联不明、登录、审批、限流、草稿或发送不确定时不重发、不另开会话、不关闭未验收空间。
 

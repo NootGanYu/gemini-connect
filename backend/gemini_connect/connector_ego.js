@@ -102,6 +102,7 @@ async function connectorStep({action, name, digest, url, reuseMenu = false}) {
       if (reuseMenu && document.activeElement === editors[0] && /^@\n?$/.test(editors[0].innerText)) {
         const entries = all(document, controls).filter(isManageEntry);
         if (entries.length === 1 && enabled(entries[0])) return 'menu_open';
+        if (!entries.length && all(document, '[role="menu"] [role="menuitem"]').length) return 'menu_open';
       }
       if (norm(editors[0].innerText)) return 'input_not_empty';
       editors[0].focus();
@@ -206,7 +207,7 @@ async function connectorStep({action, name, digest, url, reuseMenu = false}) {
   return action === 'after' ? 'submission_uncertain' : 'settings_unavailable';
 }
 
-async function runConnector({spaceName, resume, params, secretPath, project, origin}) {
+async function runConnector({spaceName, resume, params, secretPath, project, origin, typedMention = false}) {
   try {
     const entry = (await listTaskSpaces()).find(s => s.name === spaceName);
     if (entry && entry.ownership !== 'agent') return 'ego_user_control';
@@ -244,6 +245,66 @@ async function runConnector({spaceName, resume, params, secretPath, project, ori
       if (!token || createHash('sha256').update(url).digest('hex') !== params.digest) return 'binding_changed';
       params.url = url;
     }
+    const mentionEditor = '.ql-editor[contenteditable=true]';
+    const mentionTtl = 600000;
+    const typedFlag = typedMention === true || params.typedMention === true;
+    const mentionMarker = async () => {
+      try {
+        return await page.evaluate(args => {
+          const editors = [...document.querySelectorAll(args.selector)];
+          if (editors.length !== 1) return null;
+          const editor = editors[0];
+          const items = [...document.querySelectorAll('[role=menu] [role=menuitem]')].filter(x => x.offsetWidth);
+          const dialog = !!document.querySelector('[role=dialog],dialog[open]');
+          const raw = (editor.innerText || '').trim();
+          const focused = document.activeElement === editor;
+          // The window property survives editor re-renders and separate
+          // ego-browser contexts; only the URL string proves same page.
+          let owned = false;
+          try {
+            const m = window.__geminiConnectTypedMention;
+            const samePage = m && (typeof m.href === 'string'
+              ? m.href === location.href
+              : (m.pathname === undefined || m.pathname === location.pathname));
+            if (m && m.selector === args.selector && samePage &&
+                typeof m.token === 'string' && typeof m.at === 'number') {
+              const now = Date.now();
+              owned = now - m.at >= 0 && now - m.at <= args.ttl;
+            }
+          } catch {}
+          const matches = items.filter(x => ((x.ariaLabel || x.innerText || '').trim()) === args.name).length;
+          return {editor: true, raw, focused, menu: items.length, matches, dialog, owned};
+        }, {selector: mentionEditor, ttl: mentionTtl, name: params.name});
+      } catch {
+        return null;
+      }
+    };
+    const markTypedMention = async () => {
+      const token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+      const at = Date.now();
+      try {
+        await page.evaluate(args => {
+          try {
+            window.__geminiConnectTypedMention = {
+              selector: args.selector, token: args.token, at: args.at,
+              href: location.href,
+            };
+            return true;
+          } catch {
+            return false;
+          }
+        }, {selector: mentionEditor, token, at});
+      } catch {}
+    };
+    const clearTypedMention = async () => {
+      try {
+        await page.evaluate(() => {
+          try { delete window.__geminiConnectTypedMention; } catch {}
+          try { window.__geminiConnectTypedMention = undefined; } catch {}
+          return true;
+        });
+      } catch {}
+    };
     const reuseMenu = params.action === 'start' && !!entry;
     let result = await page.evaluate(connectorStep, {...params, reuseMenu});
     if (reuseMenu && (result === 'settings_open' || result === 'returning_home')) {
@@ -256,9 +317,65 @@ async function runConnector({spaceName, resume, params, secretPath, project, ori
       }
       result = await page.evaluate(connectorStep, params);
     }
+    // Some versions of Gemini omit the manage link from a populated @ menu.
+    // Only clean a single @ that this setup run can prove it typed itself and
+    // that is still focused; preserve every other or ambiguous draft.
+    if (params.action === 'menu' && result === 'settings_unavailable' && await trusted()) {
+      const proof = await mentionMarker();
+      if (proof?.editor && !proof.dialog) {
+        const listed = proof.matches > 1 ? null : proof.matches ? 'listed' : 'missing';
+        const owned = proof.raw === '@' && proof.focused && proof.menu > 0 && (typedFlag || proof.owned);
+        if (listed && owned) {
+          const prefix = new URL(await page.url()).pathname.match(/^\/(u\/\d+\/)?app\/?$/);
+          if (!prefix) return 'settings_unavailable';
+          await page.keyboard.press('Escape');
+          await page.focus(mentionEditor);
+          let safe = false;
+          try {
+            safe = await page.evaluate(args => {
+              const editors = [...document.querySelectorAll(args.selector)];
+              if (editors.length !== 1) return false;
+              const editor = editors[0];
+              if (document.activeElement !== editor || (editor.innerText || '').trim() !== '@') return false;
+              if (args.typed) return true;
+              try {
+                const m = window.__geminiConnectTypedMention;
+                const samePage = m && (typeof m.href === 'string'
+                  ? m.href === location.href
+                  : (m.pathname === undefined || m.pathname === location.pathname));
+                if (!m || m.selector !== args.selector || !samePage ||
+                    typeof m.token !== 'string' || typeof m.at !== 'number') return false;
+                const now = Date.now();
+                return now - m.at >= 0 && now - m.at <= args.ttl;
+              } catch {
+                return false;
+              }
+            }, {selector: mentionEditor, ttl: mentionTtl, typed: typedFlag});
+          } catch {
+            safe = false;
+          }
+          if (!safe) return 'input_not_empty';
+          await page.keyboard.press('End');
+          await page.keyboard.press('Backspace');
+          await page.waitForFunction(sel => document.querySelector(sel)?.innerText.trim() === '',
+            mentionEditor, {timeout: 3000});
+          await clearTypedMention();
+          await page.goto('https://gemini.google.com/' + (prefix[1] || '') + 'customize/connectors',
+            {waitUntil:'domcontentloaded', timeout:24000});
+          if (!await trusted()) return 'wrong_origin';
+          await page.waitForSelector('customize-card', {timeout:10000});
+          return listed;
+        }
+        if (proof.raw) return 'input_not_empty';
+      }
+    }
     if (result === 'menu_open') return 'focused';
-    if (result === 'focused') await page.keyboard.type('@');
+    if (result === 'focused') {
+      await page.keyboard.type('@');
+      await markTypedMention();
+    }
     if (params.action === 'menu' && (result === 'listed' || result === 'missing')) {
+      await clearTypedMention();
       // The menu click may start a delayed in-page transition. Don't spend
       // the inspection budget waiting on the previous page.
       await page.waitForFunction(() => !/^\/(u\/\d+\/)?app\/?$/.test(location.pathname) ||

@@ -29,6 +29,8 @@ _REQUIRED = {'prepare': {'plan_ref'}, 'bind': {'background_id'},
 
 def receipt_mode(args):
     action = args.receipt
+    if getattr(args, 'parallel', None) and action != 'prepare':
+        raise DelegationError('invalid_parallel', '--parallel 只能用于 --receipt prepare。')
     if args.return_after_report and (action or not args.request_id or not args.wait):
         raise DelegationError('invalid_receipt_options', '接回空间仅适用于明确等待的已准备请求。')
     fields = {name for name in _FIELDS if getattr(args, name) is not None}
@@ -75,7 +77,7 @@ def _control(book, args, page):
         return dict(ok=True, finished=task)
 
     if action == 'prepare':
-        request = book.create(args.plan_ref, parent=args.parent_request_id)
+        request = book.create(args.plan_ref, parent=args.parent_request_id, parallel=getattr(args, 'parallel', None))
     elif action == 'bind':
         book.bind_job(request, args.background_id)
     elif action == 'notify':
@@ -97,6 +99,9 @@ def _dispatch(book, args, directory, page, prompt, handle, started):
     request = args.request_id
     handle['stage'] = 'prepare'
     active = None
+    parallel = request and book.status(request).get('parallel')
+    if parallel and read_json(directory / 'runtime.json', {}).get('parallelDelegation') != 1:
+        raise DelegationError('service_upgrade_required', '请先升级后台服务并刷新 Gemini 工具列表。')
     waiting_for_user = False
     max_continues = max(0, int(getattr(args, 'max_continues', 3)))
     continues_used = 0
@@ -121,20 +126,27 @@ def _dispatch(book, args, directory, page, prompt, handle, started):
         handle['request_id'] = request
     budget = Budget(total=budget.total - elapsed, prepare=budget.prepare - elapsed)
 
-    def send(task_id, parent, timeout):
+    def send(task_id, parent, timeout, **credentials):
         nonlocal active, turn_started_wall
         handle.update(task_id=task_id, stage='send', nextAction='recover')
         active = page(parent)
         active.send_timeout = timeout
         active.required = args.require
         turn_started_wall = time.time()
-        cli.send_trigger(active, task_id, args.project, ego=True)
+        active.parallel = bool(parallel)
+        if parallel:
+            active.before_submit = lambda: book.check_submit(request, task_id)
+        cli.send_trigger(active, task_id, args.project, ego=True, **credentials)
 
     def signals(key):
         nonlocal waiting_for_user, continues_used, turn_started_wall
         events = book.bus.observation_signals(key.task_id, key.project, key.cid)
         if not events['denied'] and not waiting_for_user:
             block = active.detect_block()
+            # Approval is attributable to this item and only blocks its own
+            # wait. Account-level failures stop new sends across the group.
+            if parallel and block in ('captcha', 'login', 'rate_limited'):
+                book.stop_sends(request, block)
             if block == 'approval':
                 # A card outside the current grant requires a human. Once the
                 # page has been handed off, wait only on the original bus.
@@ -144,10 +156,13 @@ def _dispatch(book, args, directory, page, prompt, handle, started):
             if block and not waiting_for_user:
                 handle['stage'] = 'blocked'
                 raise HumanBlock(block)
-        has_local_wait = (
-            book.bus.has_active_tool_call(key.project, key.cid)
-            or book.bus.has_pending_approval(key.project, key.cid)
-        )
+        if parallel:
+            has_local_wait, latest = book.bus.parallel_activity(key.task_id, key.project, key.cid, turn_started_wall)
+        else:
+            has_local_wait = (
+                book.bus.has_active_tool_call(key.project, key.cid)
+                or book.bus.has_pending_approval(key.project, key.cid)
+            )
         page_ended = not waiting_for_user and not has_local_wait and getattr(active, 'page_ended', False)
         if page_ended and continues_used < max_continues and not events['denied'] and not events['accepting']:
             task = book.bus.get(key.task_id)
@@ -160,7 +175,8 @@ def _dispatch(book, args, directory, page, prompt, handle, started):
                 and task.get('status') in ('claimed', 'running')
                 and task.get('project') == key.project
                 and task.get('claimed_by') == key.cid
-                and book.bus.latest_tool_activity(key.project, key.cid, since=turn_started_wall) is not None
+                and (latest if parallel else
+                     book.bus.latest_tool_activity(key.project, key.cid, since=turn_started_wall) is not None)
             ):
                 continues_used += 1
                 turn_started_wall = time.time()
@@ -234,6 +250,9 @@ def run_receipt(directory, args, bus, checkout, connector, prompt, started):
     except (Exception, KeyboardInterrupt) as exc:
         fallback = {'send': 'send_uncertain', 'observe': 'observation_unknown'}.get(handle.get('stage'), 'local_error')
         reason = 'interrupted' if isinstance(exc, KeyboardInterrupt) else getattr(exc, 'reason', fallback)
+        if (handle.get('stage') == 'send' and handle.get('request_id')
+                and reason not in ('approval', 'cancelled', 'parallel_paused')):
+            book.stop_sends(handle['request_id'], reason)
         code = EXIT_LOCAL_ERROR
         if reason == 'service_unavailable':
             code = EXIT_SERVICE_UNAVAILABLE

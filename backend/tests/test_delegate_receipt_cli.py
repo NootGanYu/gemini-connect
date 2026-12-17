@@ -10,6 +10,7 @@ from unittest.mock import patch
 import test_delegation_probe as probe
 from gemini_connect import cli, delegate_ego, workspace_init
 from gemini_connect.connector_store import write_connector
+from gemini_connect.delegate_browser import HumanBlock
 from gemini_connect.settings import write_json
 
 
@@ -110,6 +111,133 @@ class DelegateReceiptCLITests(unittest.TestCase):
         self.assertEqual(result['nextAction'], 'review')
         self.assertEqual(result['task_id'], task_id)
         self.assertEqual(result['summary'], 'done')
+
+    def test_parallel_cli_pins_receipts_to_distinct_ego_chats(self):
+        write_json(self.state / 'runtime.json', {'port': 1, 'parallelDelegation': 1})
+        steps = []
+        def browser(action, **inputs):
+            task = inputs['taskId']
+            steps.append((action, task))
+            identity = dict(spaceId=task, name='Gemini '+task, label='p1')
+            if action == 'submit':
+                key = re.search(r'claim_key="([a-f0-9]+)"', inputs['prompt'])[1]
+                grant = asyncio.run(self.call('get_pending_task', project='demo', task_id=task, claim_key=key))
+                asyncio.run(self.call('report_task_done', project='demo', task_id=task,
+                                      lease_token=grant['lease_token'], status='completed', summary=task))
+            if action == 'confirm':
+                return dict(identity, chatUrl='https://gemini.google.com/app/'+task)
+            return identity
+        self.driver.side_effect = browser
+        for _ in range(2):
+            prepared = self.command('delegate', '--session-id', 'session-A', '--receipt', 'prepare',
+                                    '--plan-ref', 'pair', '--parallel', '2')
+            result = self.dispatch(prepared['request_id'])
+            self.assertEqual(result['summary'], result['task_id'])
+            self.assertEqual(steps[-3:], [(stage, result['task_id']) for stage in ('open', 'submit', 'confirm')])
+            self.assertNotIn('claim_key', self.stdout)
+        self.assertNotEqual(steps[0][1], steps[-1][1])
+
+    def test_parallel_item_approval_only_waits_for_that_item(self):
+        write_json(self.state / 'runtime.json', {'port': 1, 'parallelDelegation': 1})
+        grants, sent = {}, []
+
+        def browser(action, **inputs):
+            task = inputs['taskId']
+            identity = dict(spaceId=task, name='Gemini '+task, label='p1')
+            if action == 'submit':
+                sent.append(task)
+                key = re.search(r'claim_key="([a-f0-9]+)"', inputs['prompt'])[1]
+                grants[task] = asyncio.run(self.call('get_pending_task', project='demo',
+                                                     task_id=task, claim_key=key))
+            if action == 'confirm':
+                return dict(identity, chatUrl='https://gemini.google.com/app/'+task)
+            return identity
+
+        self.driver.side_effect = browser
+
+        def finish_wait(task_id, **kwargs):
+            grant = grants[task_id]
+            asyncio.run(self.call('report_task_done', project='demo', task_id=task_id,
+                                  lease_token=grant['lease_token'], status='completed', summary='done'))
+            return self.bus.get(task_id)
+
+        first, second = [self.command('delegate', '--session-id', 'session-A', '--receipt',
+                                      'prepare', '--plan-ref', 'approval-pair', '--parallel', '2')['request_id']
+                         for _ in range(2)]
+        with patch.object(type(self.bus), 'wait', side_effect=finish_wait), \
+                patch.object(delegate_ego.EgoPage, 'detect_block', return_value='approval'):
+            result = self.dispatch(first)
+        self.assertEqual(result['status'], 'completed')
+        with patch.object(type(self.bus), 'wait', side_effect=finish_wait), \
+                patch.object(delegate_ego.EgoPage, 'detect_block', return_value=None):
+            sibling = self.dispatch(second)
+        self.assertEqual(sibling['status'], 'completed')
+        self.assertEqual(len(sent), 2)
+        self.assertNotEqual(result['task_id'], sibling['task_id'])
+
+    def test_parallel_account_blocks_pause_group_dispatch(self):
+        write_json(self.state / 'runtime.json', {'port': 1, 'parallelDelegation': 1})
+
+        for index, block in enumerate(('captcha', 'login', 'rate_limited')):
+            grants = {}
+
+            def browser(action, **inputs):
+                task = inputs['taskId']
+                identity = dict(spaceId=task, name='Gemini '+task, label='p1')
+                if action == 'submit':
+                    key = re.search(r'claim_key="([a-f0-9]+)"', inputs['prompt'])[1]
+                    grants[task] = asyncio.run(self.call('get_pending_task', project='demo',
+                                                         task_id=task, claim_key=key))
+                if action == 'confirm':
+                    return dict(identity, chatUrl='https://gemini.google.com/app/'+task)
+                return identity
+
+            self.driver.side_effect = browser
+            plan = f'blocked-{index}'
+            first, second = [self.command('delegate', '--session-id', 'session-A', '--receipt',
+                                          'prepare', '--plan-ref', plan, '--parallel', '2')['request_id']
+                             for _ in range(2)]
+            with patch.object(delegate_ego.EgoPage, 'detect_block', return_value=block):
+                failed = self.dispatch(first, rejected=True)
+            self.assertEqual(failed['reason'], block)
+            self.bus.cancel(failed['task_id'])
+            self.driver.reset_mock()
+            paused = self.dispatch(second, rejected=True)
+            self.assertEqual(paused['reason'], 'parallel_paused')
+            self.driver.assert_not_called()
+
+    def test_parallel_send_stage_approval_does_not_pause_group(self):
+        write_json(self.state / 'runtime.json', {'port': 1, 'parallelDelegation': 1})
+        first, second = [self.command('delegate', '--session-id', 'session-A', '--receipt',
+                                      'prepare', '--plan-ref', 'send-approval', '--parallel', '2')['request_id']
+                         for _ in range(2)]
+
+        def blocked_send(action, **inputs):
+            task = inputs['taskId']
+            if action == 'submit':
+                raise HumanBlock('approval')
+            return dict(spaceId=task, name='Gemini '+task, label='p1')
+
+        self.driver.side_effect = blocked_send
+        failed = self.dispatch(first, rejected=True)
+        self.assertEqual(failed['reason'], 'approval')
+
+        def browser(action, **inputs):
+            task = inputs['taskId']
+            identity = dict(spaceId=task, name='Gemini '+task, label='p1')
+            if action == 'submit':
+                key = re.search(r'claim_key="([a-f0-9]+)"', inputs['prompt'])[1]
+                grant = asyncio.run(self.call('get_pending_task', project='demo',
+                                              task_id=task, claim_key=key))
+                asyncio.run(self.call('report_task_done', project='demo', task_id=task,
+                                      lease_token=grant['lease_token'], status='completed', summary=task))
+            if action == 'confirm':
+                return dict(identity, chatUrl='https://gemini.google.com/app/'+task)
+            return identity
+
+        self.driver.side_effect = browser
+        sibling = self.dispatch(second)
+        self.assertEqual(sibling['status'], 'completed')
 
     def test_plain_wait_creates_one_receipt_in_task_database(self):
         result = self.command('delegate', '--wait', '--prompt', 'text')

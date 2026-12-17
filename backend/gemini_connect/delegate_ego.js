@@ -54,9 +54,10 @@ async function run(input) {
   let handBack = false;
   try {
     if (action === 'return_after_report' && !session) return {error: stage};
-    if (session) {
-      const entry = (await listTaskSpaces()).find(s => s.id === session.spaceId);
-      if (!entry || entry.name !== session.name) return {error: stage};
+    const handle = session || input.opened;
+    if (handle) {
+      const entry = (await listTaskSpaces()).find(s => s.id === handle.spaceId);
+      if (!entry || entry.name !== handle.name) return {error: stage};
       if (action === 'return_after_report' && entry.ownership === 'agentDelegatedToUser') {
         space = await takeOverTaskSpace(entry.id);
         handBack = true;
@@ -67,15 +68,28 @@ async function run(input) {
       space = await taskSpace(`Gemini ${taskId}`);
     }
     const pages = await space.pages();
-    const page = pages.find(p => p.label === (session?.label ?? 'p1'));
+    const page = pages.find(p => p.label === (handle?.label ?? 'p1'));
     if (!page || page.openedBy !== 'agent') return {error: 'ego_page_unavailable'};
     if (session && await page.url() !== session.chatUrl) return {error: 'chat_mismatch'};
-    if (!session) {
+    if (input.opened && (pages.length !== 1 || input.opened.name !== space.name)) return {error: stage};
+    if (!handle) {
       stage = 'gemini_navigation_failed';
       // The editor and approval checks below determine readiness. Waiting for
       // all page assets can time out even after the app has rendered.
       await page.goto('https://gemini.google.com/app', {waitUntil: 'domcontentloaded', timeout: 45000});
     }
+    const editor = 'div.ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], div[role="textbox"][contenteditable="true"]';
+    const identity = {spaceId: space.spaceId, name: space.name, label: page.label};
+    const confirm = async () => {
+      stage = 'send_unconfirmed';
+      // Observe the original click only. A late URL never causes a second submit.
+      await page.waitForFunction(sel => /\/app\/[\w-]+/.test(location.pathname) &&
+        [...document.querySelectorAll(sel)].some(e => e.offsetWidth && !e.innerText.trim()), editor, {timeout: 60000});
+      const chatUrl = await page.url();
+      if (session && chatUrl !== session.chatUrl) return {error: 'chat_mismatch'};
+      return {...identity, chatUrl};
+    };
+    if (action === 'confirm') return await confirm();
     const state = async () => JSON.parse(await page.evaluate(probe));
     if (action === 'return_after_report') {
       const current = await state();
@@ -112,7 +126,6 @@ async function run(input) {
     stage = 'gemini_not_ready';
     const check = await blocked(await state());
     if (check) return {error: check};
-    const editor = 'div.ql-editor[contenteditable="true"], rich-textarea [contenteditable="true"], div[role="textbox"][contenteditable="true"]';
     await page.waitForFunction(sel => Array.from(document.querySelectorAll(sel)).some(e => e.offsetWidth) &&
       !document.querySelector('button[data-test-id="stop-button"], button.stop-button'), editor, {timeout: 45000});
     const initial = await state();
@@ -123,6 +136,7 @@ async function run(input) {
     const expected = session?.chatUrl ?? initial.url;
     if (initial.url !== expected || (!session && !/^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?app\/?$/.test(initial.url)))
       return {error: 'chat_mismatch'};
+    if (action === 'open') return identity;
     if (action === 'finish') {
       if (pages.length !== 1 || (await space.tabs()).length !== 1) return {error: 'unexpected_tabs'};
       if (await page.url() !== session.chatUrl) return {error: 'chat_mismatch'};
@@ -131,12 +145,50 @@ async function run(input) {
     }
     // 已进入任务对话时，Gemini 不再显示首页的模式切换按钮。
     if (!session && mode === 'task' && !initial.task_active) {
-      stage = 'task_mode_unavailable';
       const selector = 'button[aria-pressed], button.gem-segmented-button-action';
-      await page.waitForFunction(sel => [...document.querySelectorAll(sel)].some(b => b.offsetWidth && /^(任务|Task)$/i.test(b.innerText.trim())), selector, {timeout: 12000});
-      const name = await page.evaluate(sel => [...document.querySelectorAll(sel)].find(b => b.offsetWidth && /^(任务|Task)$/i.test(b.innerText.trim())).innerText.trim(), selector);
-      await page.click(`loc=role:button[name="${name}"]`, {label:'切换 Gemini 任务模式'});
-      await page.waitForFunction(sel => [...document.querySelectorAll(sel)].some(b => /^(任务|Task)$/i.test(b.innerText.trim()) && b.getAttribute('aria-pressed') === 'true'), selector, {timeout: 8000});
+      const isTaskActive = () => page.evaluate(sel => [...document.querySelectorAll(sel)].some(b =>
+        /^(任务|Task)$/i.test((b.innerText || '').trim()) && b.getAttribute('aria-pressed') === 'true'), selector);
+      const waitClickable = () => page.waitForFunction(sel => {
+        const button = [...document.querySelectorAll(sel)].find(b => /^(任务|Task)$/i.test((b.innerText || '').trim()));
+        if (!button || !button.offsetWidth || button.disabled ||
+            button.getAttribute('aria-disabled') === 'true') return false;
+        const rect = button.getBoundingClientRect ? button.getBoundingClientRect() : null;
+        if (rect && (rect.width <= 1 || rect.height <= 1)) return false;
+        const style = typeof getComputedStyle === 'function' ? getComputedStyle(button) : null;
+        return !style || (style.display !== 'none' && style.visibility !== 'hidden' &&
+          style.opacity !== '0' && style.pointerEvents !== 'none');
+      }, selector, {timeout: 30000});
+      stage = 'task_mode_missing';
+      await waitClickable();
+      const name = await page.evaluate(sel => {
+        const button = [...document.querySelectorAll(sel)].find(b => /^(任务|Task)$/i.test((b.innerText || '').trim()));
+        return button ? (button.innerText || '').trim() : null;
+      }, selector);
+      if (!name) return {error: stage};
+      stage = 'task_mode_click_failed';
+      const locator = `loc=role:button[name=${JSON.stringify(name)}]`;
+      let activated = false;
+      for (let attempt = 0; attempt < 2 && !activated; attempt++) {
+        if (await isTaskActive()) { activated = true; break; }
+        await waitClickable();
+        try {
+          await page.click(locator, {label:'切换 Gemini 任务模式'});
+        } catch (err) {
+          if (attempt === 1) throw err;
+          continue;
+        }
+        try {
+          await page.waitForFunction(sel => [...document.querySelectorAll(sel)].some(b =>
+            /^(任务|Task)$/i.test((b.innerText || '').trim()) && b.getAttribute('aria-pressed') === 'true'),
+            selector, {timeout: 15000});
+          activated = true;
+        } catch (err) {
+          // Only retry while the switch is still inactive; never resend.
+          if (await isTaskActive()) { activated = true; break; }
+          if (attempt === 1) throw err;
+        }
+      }
+      if (!activated) return {error: stage};
     }
     stage = 'editor_unavailable';
     const ready = await state();
@@ -160,12 +212,8 @@ async function run(input) {
         content !== normalize(`${connector} ${prompt}`)) return {error: 'composer_changed'};
     stage = 'send_unconfirmed';
     await page.click('button[aria-label="发送"],button[aria-label="Send"],button[data-test-id="send-button"],button.send-button', {label:'发送 Gemini 委派任务'});
-    // A slow task can be accepted well before its stable chat URL appears.
-    // Wait for the original click only. The caller still caps the entire send.
-    await page.waitForFunction(sel => /\/app\/[\w-]+/.test(location.pathname) && [...document.querySelectorAll(sel)].some(e => e.offsetWidth && !e.innerText.trim()), editor, {timeout: 60000});
-    const chatUrl = await page.url();
-    if (session && chatUrl !== expected) return {error: 'chat_mismatch'};
-    return {spaceId: space.spaceId, name: space.name, label: page.label, chatUrl};
+    if (action === 'submit') return identity;
+    return await confirm();
   } catch (err) {
     return {error: stage, code: err.code || err.name};
   } finally {

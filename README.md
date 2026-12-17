@@ -99,7 +99,9 @@ The browser sends a short trigger. The task and its structured report travel thr
 | **Report** | Gemini calls `report_task_done`. Claude Code gets a background task notification. Codex Desktop queues a job ID and a one-time ticket in the original thread. The host retrieves the result from the local task store. |
 | **Review** | The host checks citations, diffs or tests. It can accept once, request up to two revisions in the same chat, or take over. A duplicate notification does not authorize a second integration. |
 
-The [delegation Skill](skills/subagent2gemini/SKILL.md) is opt-in for the current session. It handles one task per project at a time. Send `/subagent2gemini off` or `$subagent2gemini off` to stop new assignments and revisions. The host still handles any outstanding report. [More examples in Chinese](skills/subagent2gemini/README.md)
+The [delegation Skill](skills/subagent2gemini/SKILL.md) is opt-in for the current session. It runs one task per project by default. Codex Desktop can [launch 2–8 read-only tasks](skills/subagent2gemini/README.md#同项目只读并行) on a single project connection. Use `--wait-first` to retrieve the first receipt while the remaining tasks continue. After an interruption, `gemini-connect codex parallel --resume` reschedules only tasks known to be unsent.
+
+Send `/subagent2gemini off` or `$subagent2gemini off` to stop new assignments and revisions. The host still handles any outstanding report. [More examples in Chinese](skills/subagent2gemini/README.md)
 
 ## More ways to use Gemini Connect
 
