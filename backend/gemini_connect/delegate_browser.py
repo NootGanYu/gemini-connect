@@ -372,6 +372,11 @@ class GeminiPage:
         self.ready_timeout = float(ready_timeout)
         self.target_id: str | None = None
         self.ws_url: str | None = None
+        self._reset_progress()
+
+    def _reset_progress(self) -> None:
+        self._saw_generating = False
+        self.page_ended = False
 
     def _attach(self, target: dict, *, bring_to_front: bool = True) -> dict:
         self.target_id = target.get("id") or target.get("targetId")
@@ -593,6 +598,7 @@ class GeminiPage:
             raise HumanBlock("input_not_empty", "The Gemini input box has a draft; clear it or use a fresh tab.")
 
     def send_prompt(self, prompt: str, *, mention_app: bool = True) -> None:
+        self._reset_progress()
         if self.probe().get("approval_card"):
             raise HumanBlock("approval", "A Gemini web Allow/Deny card is visible before sending.")
         self.wait_idle()
@@ -664,6 +670,11 @@ class GeminiPage:
             return "approval"
         if probe.get("rate_limited"):
             return "rate_limited"
+        if probe.get("generating"):
+            self._saw_generating = True
+            self.page_ended = False
+        elif self._saw_generating and probe.get("input_ready"):
+            self.page_ended = True
         return None
 
     def chat_url(self) -> str:

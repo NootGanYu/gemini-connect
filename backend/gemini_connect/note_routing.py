@@ -30,6 +30,8 @@ class NoteRouting:
         if "scope" not in columns:
             db.execute("ALTER TABLE owner_notes ADD COLUMN scope TEXT NOT NULL DEFAULT 'unassigned'")
             db.execute("UPDATE owner_notes SET status='unassigned' WHERE status='queued'")
+        if "kind" not in columns:
+            db.execute("ALTER TABLE owner_notes ADD COLUMN kind TEXT NOT NULL DEFAULT ''")
         db.execute("""CREATE TABLE IF NOT EXISTS note_deliveries(
             note_id TEXT NOT NULL, cid TEXT NOT NULL, recipient TEXT NOT NULL,
             PRIMARY KEY(note_id,cid,recipient))""")
@@ -43,7 +45,7 @@ class NoteRouting:
             "deliveredTool": row["delivered_tool"],
         }
 
-    def _insert_note(self, db, text, cid, mode, sender):
+    def _insert_note(self, db, text, cid, mode, sender, *, kind=""):
         if not isinstance(text, str) or not text.strip() or not isinstance(cid, str) or not cid.strip():
             raise Problem("invalid_request", self._text("note.text_and_connection_required"))
         if mode not in ("note", "steer"):
@@ -53,11 +55,22 @@ class NoteRouting:
         if self.note_instance is None:
             raise Problem("unavailable", self._text("note.mailbox_unavailable"))
         return db.execute(
-            """INSERT INTO owner_notes(id,instance,cid,text,mode,sender,scope,status,created_at)
-               VALUES (?,?,?,?,?,?,?,?,?) RETURNING *""",
+            """INSERT INTO owner_notes(id,instance,cid,text,mode,sender,scope,status,created_at,kind)
+               VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING *""",
             (uuid.uuid4().hex[:16], self.note_instance, cid, text, mode, sender.strip(),
-             "global", "queued", time.time()),
+             "global", "queued", time.time(), kind),
         ).fetchone()
+
+    def enqueue_default_workspace_note(self, db, text, *, sender="owner"):
+        if self.note_instance is None:
+            return None
+        db.execute(
+            """UPDATE owner_notes SET status='cancelled'
+               WHERE instance=? AND kind='default_workspace_changed' AND status IN ('queued','delivered')""",
+            (self.note_instance,),
+        )
+        row = self._insert_note(db, text, "*", "note", sender, kind="default_workspace_changed")
+        return self._note(row)
 
     def enqueue_note(self, text, *, cid="*", mode="note", sender="owner"):
         with self.tx() as db:
@@ -84,11 +97,12 @@ class NoteRouting:
     def _eligible_notes(self, db, cid, now, *, steer_only=False):
         query = """SELECT n.* FROM owner_notes n WHERE n.instance=? AND n.cid IN ('*',?)
             AND n.created_at>=? AND n.scope='global' AND n.status IN ('queued','delivered')
+            AND (n.kind != 'default_workspace_changed' OR (? != 'local-cli' AND ? NOT LIKE 'remote-secret:%'))
             AND NOT EXISTS (
                 SELECT 1 FROM note_deliveries d WHERE d.note_id=n.id AND d.cid=? AND d.recipient=''
             )"""
         query += " AND n.mode='steer' LIMIT 1" if steer_only else " ORDER BY n.created_at,n.rowid"
-        return db.execute(query, (self.note_instance, cid, now - NOTE_TTL, cid))
+        return db.execute(query, (self.note_instance, cid, now - NOTE_TTL, cid, cid, cid))
 
     def pending_steer(self, db, cid, now):
         return self._eligible_notes(db, cid, now, steer_only=True).fetchone() is not None

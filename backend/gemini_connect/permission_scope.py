@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 
+from . import parallel, parallel_write
 from .i18n import t
 from .project_edit import Edit, PatchFile, batch_paths, batch_write_data, make_edit, plan_patches, read_text, unified
 from .project_registry import bound_project, git
@@ -399,6 +400,13 @@ class Resolver:
             binding = bus.active_checkout(cid)
             if binding:
                 checkout, claim = binding
+                route = parallel.current.get()
+                if route and action in parallel.WRITE:
+                    # Check the caller supplied path before resolution can hide
+                    # a link or normalise an alias into the declared scope.
+                    raw = ([args["path"]] if action in ("write_file", "apply_patch")
+                           else [item["path"] for item in args["files"]])
+                    parallel_write.validate_raw_targets(checkout, route.write_scope(), raw)
 
                 def anchored(value):
                     return str(self.projects.path(checkout, value))
@@ -426,7 +434,8 @@ class Resolver:
         # Other tabs can share this connection. Never silently redirect a write
         # or a command from the registered root into a linked checkout.
         if (implicit and scope.permissions != ("read",)
-                and checkout != self.projects.guard(self.projects.config["projects"][scope.project]["root"])):
+                and checkout != self.projects.guard(self.projects.config["projects"][scope.project]["root"])
+                and not (parallel.current.get() and action in parallel.WRITE)):
             raise PermissionError("Specify the delegated worktree or an absolute path inside it for this operation.")
         scope.worktree_claim = claim
         return scope

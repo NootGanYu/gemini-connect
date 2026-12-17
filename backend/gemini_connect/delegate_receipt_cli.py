@@ -29,6 +29,8 @@ _REQUIRED = {'prepare': {'plan_ref'}, 'bind': {'background_id'},
 
 def receipt_mode(args):
     action = args.receipt
+    if getattr(args, 'parallel', None) and action != 'prepare':
+        raise DelegationError('invalid_parallel', '--parallel 只能用于 --receipt prepare。')
     if args.return_after_report and (action or not args.request_id or not args.wait):
         raise DelegationError('invalid_receipt_options', '接回空间仅适用于明确等待的已准备请求。')
     fields = {name for name in _FIELDS if getattr(args, name) is not None}
@@ -40,9 +42,11 @@ def receipt_mode(args):
     required = _REQUIRED.get(action, set())
     allowed = required | ({'parent_request_id'} if action == 'prepare' else set())
     if (not eligible or args.force or args.app_name is not None or args.fresh_tab or args.new_chat
+            or getattr(args, 'max_continues', 3) < 0
             or not required <= fields <= allowed
             or (action and (args.wait or args.title or args.acceptance or args.timeout != 900
-                            or args.acceptance_timeout != 180 or args.max_acceptance_attempts != 3))
+                            or args.acceptance_timeout != 180 or args.max_acceptance_attempts != 3
+                            or getattr(args, 'max_continues', 3) != 3))
             or (action == 'prepare' and args.request_id is not None)
             or (action and action != 'prepare' and not args.request_id)
             or ((action or args.request_id is not None) and not args.session_id)
@@ -73,7 +77,7 @@ def _control(book, args, page):
         return dict(ok=True, finished=task)
 
     if action == 'prepare':
-        request = book.create(args.plan_ref, parent=args.parent_request_id)
+        request = book.create(args.plan_ref, parent=args.parent_request_id, parallel=getattr(args, 'parallel', None))
     elif action == 'bind':
         book.bind_job(request, args.background_id)
     elif action == 'notify':
@@ -95,7 +99,14 @@ def _dispatch(book, args, directory, page, prompt, handle, started):
     request = args.request_id
     handle['stage'] = 'prepare'
     active = None
+    parallel = request and book.status(request).get('parallel')
+    if parallel and read_json(directory / 'runtime.json', {}).get('parallelDelegation') != 1:
+        raise DelegationError('service_upgrade_required', '请先升级后台服务并刷新 Gemini 工具列表。')
     waiting_for_user = False
+    max_continues = max(0, int(getattr(args, 'max_continues', 3)))
+    continues_used = 0
+    turn_started_wall = time.time()
+    watch = None
 
     @cache
     def check(_target):
@@ -115,19 +126,27 @@ def _dispatch(book, args, directory, page, prompt, handle, started):
         handle['request_id'] = request
     budget = Budget(total=budget.total - elapsed, prepare=budget.prepare - elapsed)
 
-    def send(task_id, parent, timeout):
-        nonlocal active
+    def send(task_id, parent, timeout, **credentials):
+        nonlocal active, turn_started_wall
         handle.update(task_id=task_id, stage='send', nextAction='recover')
         active = page(parent)
         active.send_timeout = timeout
         active.required = args.require
-        cli.send_trigger(active, task_id, args.project, ego=True)
+        turn_started_wall = time.time()
+        active.parallel = bool(parallel)
+        if parallel:
+            active.before_submit = lambda: book.check_submit(request, task_id)
+        cli.send_trigger(active, task_id, args.project, ego=True, **credentials)
 
     def signals(key):
-        nonlocal waiting_for_user
+        nonlocal waiting_for_user, continues_used, turn_started_wall
         events = book.bus.observation_signals(key.task_id, key.project, key.cid)
         if not events['denied'] and not waiting_for_user:
             block = active.detect_block()
+            # Approval is attributable to this item and only blocks its own
+            # wait. Account-level failures stop new sends across the group.
+            if parallel and block in ('captcha', 'login', 'rate_limited'):
+                book.stop_sends(request, block)
             if block == 'approval':
                 # A card outside the current grant requires a human. Once the
                 # page has been handed off, wait only on the original bus.
@@ -137,8 +156,36 @@ def _dispatch(book, args, directory, page, prompt, handle, started):
             if block and not waiting_for_user:
                 handle['stage'] = 'blocked'
                 raise HumanBlock(block)
+        if parallel:
+            has_local_wait, latest = book.bus.parallel_activity(key.task_id, key.project, key.cid, turn_started_wall)
+        else:
+            has_local_wait = (
+                book.bus.has_active_tool_call(key.project, key.cid)
+                or book.bus.has_pending_approval(key.project, key.cid)
+            )
+        page_ended = not waiting_for_user and not has_local_wait and getattr(active, 'page_ended', False)
+        if page_ended and continues_used < max_continues and not events['denied'] and not events['accepting']:
+            task = book.bus.get(key.task_id)
+            in_retry = (
+                task.get('acceptance_attempts', 0) > 0
+                or (watch is not None and (watch.accepting is not None or watch.attempts > 0))
+            )
+            if (
+                not in_retry
+                and task.get('status') in ('claimed', 'running')
+                and task.get('project') == key.project
+                and task.get('claimed_by') == key.cid
+                and (latest if parallel else
+                     book.bus.latest_tool_activity(key.project, key.cid, since=turn_started_wall) is not None)
+            ):
+                continues_used += 1
+                turn_started_wall = time.time()
+                cli.send_continue(active, key.task_id, args.project, ego=True)
+                if watch is not None:
+                    watch.reset_page_end()
+                return dict(denied=None, accepting=False, page_ended=False)
         return dict(denied=key if events['denied'] else None, accepting=events['accepting'],
-                    page_ended=not waiting_for_user and getattr(active, 'page_ended', False))
+                    page_ended=page_ended)
 
     watch = book.dispatch(request, prompt, readiness=check, send=send, budget=budget,
                           conversation=lambda task: page(task).chat_url(), enqueue_options=cli._enqueue_options(args))
@@ -203,6 +250,9 @@ def run_receipt(directory, args, bus, checkout, connector, prompt, started):
     except (Exception, KeyboardInterrupt) as exc:
         fallback = {'send': 'send_uncertain', 'observe': 'observation_unknown'}.get(handle.get('stage'), 'local_error')
         reason = 'interrupted' if isinstance(exc, KeyboardInterrupt) else getattr(exc, 'reason', fallback)
+        if (handle.get('stage') == 'send' and handle.get('request_id')
+                and reason not in ('approval', 'cancelled', 'parallel_paused')):
+            book.stop_sends(handle['request_id'], reason)
         code = EXIT_LOCAL_ERROR
         if reason == 'service_unavailable':
             code = EXIT_SERVICE_UNAVAILABLE

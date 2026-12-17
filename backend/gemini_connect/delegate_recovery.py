@@ -38,19 +38,57 @@ class Receipts:
                 task_id TEXT UNIQUE, job TEXT, phase TEXT NOT NULL, send_state TEXT NOT NULL,
                 outcome TEXT, conversation TEXT, decision TEXT, next_action TEXT,
                 UNIQUE(owner, job))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS parallel_stops(
+                group_id TEXT PRIMARY KEY, reason TEXT NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS parallel_requests(
+                request_id TEXT PRIMARY KEY, group_id TEXT NOT NULL, width INTEGER NOT NULL)''')
+        from . import parallel_deps
+        self.scheduler = parallel_deps.DependencyScheduler(
+            bus.store, snapshot_check=parallel_deps.git_snapshot_check(self.target.root))
 
     def _get(self, db, request_id):
         row = db.execute('SELECT * FROM delegation_receipts WHERE request_id=? AND owner=?',
                          (request_id, self.owner)).fetchone()
         _require(row, 'unknown_request')
-        return dict(row)
+        result = dict(row)
+        group = db.execute('SELECT group_id,width FROM parallel_requests WHERE request_id=?', (request_id,)).fetchone()
+        if group:
+            result.update(group_id=group[0], parallel=group[1])
+            stop = db.execute('SELECT reason FROM parallel_stops WHERE group_id=?', (group[0],)).fetchone()
+            if stop:
+                result['paused'] = stop[0]
+        return result
 
     def status(self, request_id):
         with self.bus.store.tx() as db:
             row = self._get(db, request_id)
             return {k: v for k, v in row.items() if k not in ('owner', 'conversation')}
 
-    def create(self, plan_ref, *, parent=None):
+    def resume_state(self, request_id):
+        """Classify an interrupted request without ever guessing that a send did not happen."""
+        row = self.status(request_id)
+        phase, send_state, job = row['phase'], row['send_state'], row.get('job')
+        if phase == 'cancelled' or row.get('paused') == 'cancelled':
+            action, reason = 'cancelled', 'cancelled'
+        elif row.get('paused'):
+            action, reason = 'paused', 'parallel_paused'
+        elif send_state == 'unknown':
+            action, reason = 'inspect', 'send_state_unknown'
+        elif phase == 'prepared' and send_state == 'not_sent' and job:
+            action, reason = 'inspect', 'job_bound_not_started'
+        elif job:
+            action, reason = 'reuse', ''
+        elif send_state == 'not_sent' and phase == 'prepared':
+            action, reason = 'dispatch', ''
+        elif send_state == 'not_sent':
+            action, reason = 'inspect', 'send_not_confirmed'
+        elif send_state == 'confirmed':
+            action, reason = 'inspect', 'job_missing'
+        else:
+            action, reason = 'inspect', 'state_unknown'
+        return dict(action=action, reason=reason, state=row)
+
+    def create(self, plan_ref, *, parent=None, parallel=None):
         # 只记录宿主计划的非敏感句柄，不接收任务正文或文件路径。
         _require(re.fullmatch(r'[\w.-]{1,128}', plan_ref), 'invalid_plan_ref')
         with self.bus.store.tx() as db:
@@ -59,6 +97,8 @@ class Receipts:
                 previous = self._get(db, parent)
                 _require(previous['phase'] == 'acknowledged' and previous['next_action'] == 'rework'
                          and previous['plan_ref'] == plan_ref, 'rework_not_allowed')
+                _require(parallel is None or parallel == previous.get('parallel'), 'group_mismatch')
+                parallel = previous.get('parallel')
                 turn = previous['round'] + 1
                 _require(not db.execute('SELECT 1 FROM delegation_receipts WHERE parent=?', (parent,)).fetchone(),
                          'rework_already_created')
@@ -67,7 +107,73 @@ class Receipts:
                 (request_id, owner, project, plan_ref, parent, round, phase, send_state)
                 VALUES (?,?,?,?,?,?,'prepared','not_sent')''',
                        (request_id, self.owner, self.target.project, plan_ref, parent, turn))
-            return request_id
+            if parallel is not None:
+                _require(type(parallel) is int and 2 <= parallel <= 8 and self.target.required == 'read'
+                         and self.target.browser == 'ego', 'invalid_parallel')
+                group_id = self.dependency_plan_id(plan_ref)
+                _require(not db.execute("SELECT 1 FROM parallel_stops WHERE group_id=? AND reason='cancelled'",
+                                        (group_id,)).fetchone(), 'cancelled')
+                db.execute('INSERT INTO parallel_requests VALUES(?,?,?)',
+                           (request_id, group_id, parallel))
+        if parallel is not None:
+            self.scheduler.set_plan_width(group_id, parallel)
+        return request_id
+
+    def dependency_plan_id(self, plan_ref):
+        """Use the same owner-scoped key for scheduling, cancellation and receipts."""
+        _require(re.fullmatch(r'[\w.-]{1,128}', plan_ref), 'invalid_plan_ref')
+        return _digest(self.owner, plan_ref)
+
+    def parallel_plan(self, plan_ref, *, cancel=False):
+        """Include rework receipts created after the initial launch manifest."""
+        group = self.dependency_plan_id(plan_ref)
+        with self.bus.store.tx() as db:
+            ids = [r[0] for r in db.execute(
+                'SELECT request_id FROM parallel_requests JOIN delegation_receipts r USING(request_id) '
+                'WHERE group_id=? AND owner=? AND plan_ref=? ORDER BY r.rowid', (group, self.owner, plan_ref))]
+            _require(ids, 'unknown_plan')
+            if cancel:
+                # Block new revisions and revoke outstanding leases in the same transaction.
+                db.execute("INSERT OR REPLACE INTO parallel_stops VALUES(?, 'cancelled')", (group,))
+                for request_id in ids:
+                    self._cancel_parallel(db, request_id)
+        return [self.status(request_id) for request_id in ids]
+
+    def cancel_parallel(self, request_id):
+        """Revoke only this owner's lease. Never claim that a web generation stopped."""
+        with self.bus.store.tx() as db:
+            self._cancel_parallel(db, request_id)
+
+    def _cancel_parallel(self, db, request_id):
+        row = self._get(db, request_id)
+        _require(row.get('parallel'), 'not_parallel')
+        if row['phase'] not in ('prepared', 'dispatching'):
+            return
+        task = row['task_id'] and self.bus._row(db, row['task_id'])
+        if task:
+            if task['status'] in TERMINAL:
+                return
+            self.bus.cancel_in_transaction(db, row['task_id'], 'cancelled', 'Cancelled by the original host.')
+        db.execute("UPDATE delegation_receipts SET phase='cancelled' WHERE request_id=?", (request_id,))
+
+    def stop_sends(self, request_id, reason):
+        with self.bus.store.tx() as db:
+            row = self._get(db, request_id)
+            if row.get('parallel'):
+                db.execute('INSERT OR IGNORE INTO parallel_stops VALUES(?,?)', (row['group_id'], reason))
+
+    def check_submit(self, request_id, task_id):
+        with self.bus.store.tx() as db:
+            row = self._get(db, request_id)
+            _require(row['phase'] == 'dispatching' and row['task_id'] == task_id, 'cancelled')
+            task = self.bus._row(db, task_id)
+            _require(task and task['status'] not in TERMINAL, 'cancelled')
+            stopped = row.get('paused')
+            if stopped and task['status'] == 'queued':
+                self.bus.cancel_in_transaction(db, task_id, 'cancelled', 'Parallel sends paused.')
+                db.execute("UPDATE delegation_receipts SET phase='cancelled',send_state='not_sent' "
+                           "WHERE request_id=?", (request_id,))
+        _require(not stopped, 'parallel_paused')
 
     def bind_job(self, request_id, job):
         with self.bus.store.tx() as db:
@@ -97,6 +203,7 @@ class Receipts:
         options = dict(enqueue_options or {})
         _require(options.keys() <= {'title', 'ttl', 'acceptance', 'acceptance_timeout_sec',
                                     'max_acceptance_attempts'}, 'invalid_enqueue_options')
+        self.scheduler.check_request_dispatch(request_id)
         key = Identity(self.bus.instance, self.target.project, self.target.cid, new_task_id())
         watch = Watch(key, clock(), budget)
         ready = readiness(self.target)
@@ -109,6 +216,9 @@ class Receipts:
         with self.bus.store.tx() as db:
             row = self._get(db, request_id)
             _require(row['phase'] == 'prepared', 'already_started')
+            _require(not row.get('paused'), 'parallel_paused')
+            if row.get('parallel'):
+                options.update(group=row['group_id'], width=row['parallel'], claim_key=secrets.token_hex(12))
             if row['parent']:
                 parent = self._get(db, row['parent'])
                 parent_id = parent['task_id']
@@ -129,10 +239,17 @@ class Receipts:
         _require(task['task_id'] == task_id and task['project'] == self.target.project, 'task_mismatch')
         watch.begin_send(clock())
         with self.bus.store.tx() as db:
-            db.execute("UPDATE delegation_receipts SET send_state='unknown' WHERE request_id=?", (request_id,))
+            updated = db.execute("UPDATE delegation_receipts SET send_state='unknown' "
+                                 "WHERE request_id=? AND phase='dispatching'", (request_id,)).rowcount
+        if not updated:
+            self.bus.cancel(task_id, reason='Cancelled before send.')
+            raise DelegationError('cancelled', '请求已取消。')
         remaining = min(watch.sending + budget.send, watch.started + budget.total) - clock()
         _require(remaining > 0, 'send_timeout')
-        send(task_id, parent_id, remaining)
+        if row.get('parallel'):
+            send(task_id, parent_id, remaining, claim_key=options['claim_key'])
+        else:
+            send(task_id, parent_id, remaining)
         watch.sent = clock()
         with self.bus.store.tx() as db:
             db.execute("UPDATE delegation_receipts SET send_state='confirmed' WHERE request_id=?", (request_id,))
@@ -214,8 +331,9 @@ class Receipts:
                           WHERE request_id=?""", (status, _digest(chat), request_id))
         return dict(_result_payload(task, chat_url=chat), phase='retrieved', nextAction='review')
 
-    def review(self, request_id, decision, *, enabled=True):
+    def review(self, request_id, decision, *, enabled=True, deliverable=None):
         # 只有赢得这次转换的主会话才能整合；中断后先核对产物，禁止盲目重放。
+        accepted = None
         with self.bus.store.tx() as db:
             row = self._get(db, request_id)
             _require(row['phase'] == 'retrieved', 'review_not_allowed')
@@ -228,7 +346,30 @@ class Receipts:
                 action = 'resume'
             db.execute("UPDATE delegation_receipts SET phase='reviewed', decision=?, next_action=? WHERE request_id=?",
                        (decision, action, request_id))
-            return decision
+            if decision == 'accept':
+                accepted = (row.get('task_id'), row.get('outcome'))
+        if accepted is not None:
+            task_id, outcome = accepted
+            content = deliverable if deliverable is not None else {
+                'kind': 'summary',
+                'summary': f'accepted:{outcome or ""}:{task_id or request_id}',
+            }
+            try:
+                self.scheduler.accept_request(request_id, content)
+            except DelegationError:
+                # 回执本身仍保持原语义；未注册或无待验收节点时不影响 review。
+                pass
+        return decision
+
+    def register_dependency_node(self, plan_id, node_id, *, depends_on=(), request_id=None,
+                                 width=None):
+        if request_id is not None:
+            _require(self.status(request_id)['plan_ref'] == plan_id, 'plan_mismatch')
+        return self.scheduler.register_node(self.dependency_plan_id(plan_id), node_id, depends_on=depends_on,
+                                            request_id=request_id, width=width)
+
+    def check_dependencies(self, request_id):
+        return self.scheduler.check_request_dispatch(request_id)
 
     def ack(self, request_id):
         with self.bus.store.tx() as db:

@@ -13,6 +13,7 @@ from mcp import types
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 
+from . import parallel
 from .config import load_config
 from .control_store import Problem, Store
 from .files import before_publish, path_bindings
@@ -29,6 +30,8 @@ secret_url_subject = contextvars.ContextVar("bridge_secret_url_subject", default
 request_channel = contextvars.ContextVar("bridge_request_channel", default="remote")
 _ACTIVE_APPROVAL_STATES = ("pending", "approved", "running")
 _MAX_APPROVAL_WAIT_SECONDS = 45.0
+_TURN_BUDGET_IDLE_SECONDS = 90.0
+_TURN_BUDGET_WARN_THRESHOLDS = frozenset({30, 36})
 
 
 def resolve_approval_wait_seconds(explicit: float | None = None) -> float:
@@ -53,6 +56,7 @@ class ProtectedMCP(FastMCP):
                 "id": {"type": "string"},
                 "status": {"const": "pending"},
                 "next": {"type": "string"},
+                "_turn_budget_notice": {"type": "string"},
             },
         }
         messages = {"type": "array", "items": {"type": "object", "properties": {
@@ -60,13 +64,25 @@ class ProtectedMCP(FastMCP):
         }}}
         interrupted = {
             "type": "object", "required": ["interrupted_by_owner", "_owner_messages"],
-            "properties": {"interrupted_by_owner": {"const": True}, "_owner_messages": messages},
+            "properties": {
+                "interrupted_by_owner": {"const": True},
+                "_owner_messages": messages,
+                "_turn_budget_notice": {"type": "string"},
+            },
         }
         for tool in tools:
+            if tool.name in parallel.READ | parallel.APPROVAL | parallel.WRITE:
+                props = tool.inputSchema["properties"]
+                for field in ("task_id", "lease_token"):
+                    props[field] = {"type": "string", "description": "Required for parallel delegated tasks."}
             if tool.outputSchema:
                 original = dict(tool.outputSchema)
                 definitions = original.pop("$defs", None)
-                original["properties"] = {**original.get("properties", {}), "_owner_messages": messages}
+                original["properties"] = {
+                    **original.get("properties", {}),
+                    "_owner_messages": messages,
+                    "_turn_budget_notice": {"type": "string"},
+                }
                 variants = [original, interrupted]
                 if tool.name not in ("approval_status", "cancel_approval"):
                     variants.append(receipt)
@@ -105,10 +121,13 @@ class Permissions:
         approval_wait: float | None = None,
         local_cli_approval: str | None = None,
         catalog_meta: dict | None = None,
+        clock=time.time,
     ):
         self.mcp, self.projects, self.auth = mcp, projects, auth
         self.approval_wait = approval_wait
         self._local_cli_approval = local_cli_approval
+        self._clock = clock
+        self._turn_budgets: dict[str | tuple[str, str], tuple[int, float]] = {}
         self.instance = auth.issuer
         self.store = Store(path, note_instance=self.instance)
         self.plugins = plugins
@@ -211,18 +230,79 @@ class Permissions:
         ):
             raise PermissionError(self._text("permission.transfer_target_or_grant_changed"))
 
+    def _record_turn_call(self, cid: str | tuple[str, str]) -> str | None:
+        now = float(self._clock())
+        if len(self._turn_budgets) >= 256:
+            self._turn_budgets = {key: item for key, item in self._turn_budgets.items()
+                                  if now - item[1] <= _TURN_BUDGET_IDLE_SECONDS}
+        count, last_at = self._turn_budgets.get(cid, (0, 0.0))
+        if count == 0 or (now - last_at) > _TURN_BUDGET_IDLE_SECONDS:
+            count = 1
+        else:
+            count += 1
+        self._turn_budgets[cid] = (count, now)
+        if count in _TURN_BUDGET_WARN_THRESHOLDS:
+            return (
+                f"本轮连续工具调用已达 {count} 次，接近 Gemini 单轮约 40 次平台上限。"
+                "请尽快完成最小验证（如定向测试、构建或类型检查），"
+                "不要在项目仓库内生成临时检查点文件，改为在回复中输出结构化进度摘要"
+                "（已完成项、验证结果、剩余清单）并提示用户回复「继续」。"
+            )
+        return None
+
     async def call(self, cid, name, arguments):
         self.identity(cid)
         arguments = dict(arguments or {})
+        route = parallel.route(getattr(self.mcp, "delegation_bus", None), cid, name, arguments)
+        token = parallel.current.set(route)
+        try:
+            return await self._routed_call(cid, name, arguments, route)
+        finally:
+            parallel.current.reset(token)
+
+    def _notes(self, cid, name, db=None, now=None):
+        # Owner notes addressed only to a connection have no safe parallel recipient.
+        if parallel.current.get():
+            return []
+        if db is None:
+            return self.store.claim_pending_notes(cid, name)
+        return self.store.claim_notes(db, cid, name, now)
+
+    async def _routed_call(self, cid, name, arguments, route):
+        notice = self._record_turn_call((cid, route.task) if route else cid)
         with self.projects.snapshot():
             try:
-                return await self._snapshot_call(cid, name, arguments)
+                result = await self._snapshot_call(cid, name, arguments)
+                return self.attach_turn_budget_notice(result, notice)
             except Exception as exc:
-                notes = self.store.claim_pending_notes(cid, name)
+                notes = self._notes(cid, name)
                 if not notes:
                     raise
                 result = types.CallToolResult(isError=True, content=[types.TextContent(type="text", text=str(exc))])
-                return self.attach_notes(result, notes)
+                result = self.attach_notes(result, notes)
+                return self.attach_turn_budget_notice(result, notice)
+
+    @staticmethod
+    def attach_turn_budget_notice(result, notice: str | None):
+        if not notice:
+            return result
+        extra = {"_turn_budget_notice": notice}
+        if isinstance(result, dict):
+            return {**result, **extra}
+        if result.structuredContent is not None:
+            data = {**result.structuredContent, **extra}
+            result.structuredContent = data
+            if (
+                len(result.content) == 1
+                and isinstance(result.content[0], types.TextContent)
+                and result.content[0].text.lstrip().startswith("{")
+            ):
+                result.content = [types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))]
+            else:
+                result.content.append(types.TextContent(type="text", text=json.dumps(extra, ensure_ascii=False)))
+        else:
+            result.content.append(types.TextContent(type="text", text=json.dumps(extra, ensure_ascii=False)))
+        return result
 
     @staticmethod
     def attach_notes(result, notes, raw=None):
@@ -254,7 +334,7 @@ class Permissions:
         data = {"interrupted_by_owner": True}
         # The approval worker has no MCP response. Leave notes queued for the next caller.
         if not deferred:
-            data["_owner_messages"] = self.store.claim_notes(db, cid, tool.name, now)
+            data["_owner_messages"] = self._notes(cid, tool.name, db, now)
         return types.CallToolResult(structuredContent=data, content=[
             types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))
         ])
@@ -272,14 +352,16 @@ class Permissions:
             wait_seconds = resolve_approval_wait_seconds(self.approval_wait)
             await self._wait_for_approval(cid, a["id"], wait_seconds)
             result = self.status(cid, a["id"])
-            return self.attach_notes(result, self.store.claim_pending_notes(cid, name))
+            return self.attach_notes(result, self._notes(cid, name))
         if name == "cancel_approval":
             row = self.store.decide(a["id"], "cancel", cid)
             result = {"id": row["id"], "status": row["status"]}
-            return self.attach_notes(result, self.store.claim_pending_notes(cid, name))
+            return self.attach_notes(result, self._notes(cid, name))
         bus = getattr(self.mcp, "delegation_bus", None)
         try:
             scope = self.resolver.resolve_call(cid, name, a, bus)
+            if route := parallel.current.get():
+                route.authorize(scope, name)
         except (OSError, ValueError) as exc:
             with self.store.tx() as db:
                 self.store.event(
@@ -296,6 +378,9 @@ class Permissions:
         with self.store.tx() as db:
             revision, policy = self.store.policy(db, cid, scope.project)
             mode = "allow" if self._is_delegated_local_cli(cid) else scope.mode(policy)
+            if route and name in parallel.CONTROL and mode == "ask":
+                # A queued approval would persist the raw claim credential.
+                mode = "deny"
             if mode == "deny":
                 summary = self._activity_summary(name, a, scope, lang=lang)
                 self.store.event(db, None, cid, scope.project, name, "denied", summary)
@@ -318,6 +403,8 @@ class Permissions:
                 if interrupted := self.owner_interruption(db, cid, tool, scope):
                     return interrupted
                 snap_payload = {"signature": signature, "permissions": scope.permissions}
+                if route:
+                    snap_payload["route"] = vars(route)
                 if scope.probe_context:
                     snap_payload["probe"] = scope.probe_context
                 if scope.worktree_claim:
@@ -337,12 +424,12 @@ class Permissions:
                     display_impact=scope.localized_impact(lang=lang),
                     lang=lang,
                 )
-                notes = self.store.claim_notes(db, cid, name, time.time())
+                notes = self._notes(cid, name, db, time.time())
             wait_seconds = resolve_approval_wait_seconds(self.approval_wait)
             final_row = await self._wait_for_approval(cid, aid, wait_seconds)
             if final_row and final_row["status"] not in _ACTIVE_APPROVAL_STATES:
                 lang = self.store.language()
-                extra_notes = self.store.claim_pending_notes(cid, name)
+                extra_notes = self._notes(cid, name)
                 combined_notes = [*(notes or []), *(extra_notes or [])]
                 error_type = PermissionError
                 if final_row["result"]:
@@ -497,14 +584,22 @@ class Permissions:
                 raise PermissionError(self._text("permission.project_permissions_changed"))
             if interrupted := self.owner_interruption(db, cid, tool, scope, deferred=approval_id is not None):
                 return interrupted
+            route = parallel.current.get()
+            if route and name not in parallel.CONTROL:
+                route.check(db, cid)
             call_summary = self._call_summary(name, args, scope)
             call_id = self.store.start_tool_call(
                 db, self.instance, scope.project, name, summary=call_summary, cid=cid,
             )
 
+            if route and name not in parallel.CONTROL:
+                db.execute("INSERT INTO parallel_calls VALUES (?,?,?,?)",
+                           (call_id, route.task, route.claim, time.time()))
         token = executing_job.set((call_id, approval_id, cid))
         status = "failed"
         try:
+            if route and name in parallel.WRITE:
+                self.mcp.delegation_bus.verify_parallel_write(route, cid, scope.targets)
             result = await self._invoke_tool(tool, cid, name, args, scope, revision, signature)
             status, _ = self.describe(result)
             if call_id in self.local_jobs:
@@ -526,6 +621,12 @@ class Permissions:
         stamps = {path: stamp for path, stamp, *_ in signature} if scope.window_identity is None else {}
 
         def validate_publish(path):
+            route = parallel.current.get()
+            bus = getattr(self.mcp, "delegation_bus", None)
+            if bus and route and name in parallel.WRITE:
+                # The task lease, its bound worktree and allow_write are checked
+                # again immediately before the atomic publish.
+                bus.verify_parallel_write(route, cid, [path])
             if (
                 not self.target_allowed(path, scope)
                 or path.resolve() != path
@@ -599,7 +700,7 @@ class Permissions:
             ):
                 self.mcp.delegation_bus.record_probe_io(cid, scope, name)
         if executing_job.get()[1] is None:
-            return self.attach_notes(result, self.store.claim_pending_notes(cid, name), raw)
+            return self.attach_notes(result, self._notes(cid, name), raw)
         return result
 
     def remember_handle(self, key, kind, cid, scope):
@@ -661,10 +762,25 @@ class Permissions:
                 bound_project.reset(token)
 
     async def _run_approved_locked(self, row, aid, cid, name):
+        snapshot = json.loads(row["snapshot"])
+        data = snapshot.get("route") if isinstance(snapshot, dict) else None
+        token = parallel.current.set(parallel.Route(**data) if data else None)
+        try:
+            return await self._replay(row, aid, cid, name)
+        finally:
+            parallel.current.reset(token)
+
+    async def _replay(self, row, aid, cid, name):
         try:
             self.identity(cid)
             args = json.loads(row["args"])
-            scope = self.resolver.resolve_call(cid, name, args, getattr(self.mcp, "delegation_bus", None))
+            route = parallel.current.get()
+            bus = getattr(self.mcp, "delegation_bus", None)
+            if not route:
+                parallel.route(bus, cid, name, dict(args))
+            scope = self.resolver.resolve_call(cid, name, args, bus)
+            if route:
+                route.authorize(scope, name)
             lang = self.store.language()
             signature, _ = await asyncio.to_thread(preview, name, args, scope, lang=lang)
             with self.store.tx() as db:

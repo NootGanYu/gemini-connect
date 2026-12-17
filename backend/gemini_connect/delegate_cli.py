@@ -13,6 +13,7 @@ from pathlib import Path
 from .control_store import Store
 from .delegation import DelegationBus, DelegationError, TERMINAL
 from .delegate_browser import CdpError, GeminiPage, HumanBlock
+from .delegate_lifecycle import Budget
 from .exit_codes import (
     EXIT_CANCELLED,
     EXIT_CDP_UNAVAILABLE,
@@ -55,7 +56,14 @@ def _error(code: int, reason: str, detail: str, as_json: bool) -> int:
     return code
 
 
-def _trigger_prompt(task_id: str, project: str) -> str:
+def _trigger_prompt(task_id: str, project: str, *, claim_key=None) -> str:
+    if claim_key:
+        return (
+            f'Call get_pending_task(task_id="{task_id}", project="{project}", claim_key="{claim_key}"). '
+            'Use the returned task_id and lease_token on EVERY subsequent MCP tool call, including file reads. '
+            'Only work on that task. Finish by calling report_task_done with the same task_id, project, '
+            'lease_token and full result. Never put credentials in the result.'
+        )
     return (
         "You are a delegated Gemini Connect subagent. "
         f'Call the Gemini Connect MCP tool `get_pending_task` with task_id="{task_id}" '
@@ -105,12 +113,29 @@ def _result_payload(task: dict, *, chat_url: str = "", duration_ms: int | None =
     return payload
 
 
-def send_trigger(page, task_id, project, *, ego):
-    trigger = _trigger_prompt(task_id, project)
+def send_trigger(page, task_id, project, *, ego, claim_key=None):
+    trigger = _trigger_prompt(task_id, project, claim_key=claim_key)
     if ego:
         page.send(task_id, trigger)
     else:
         page.send_prompt(trigger, mention_app=True)
+
+
+def _continue_prompt(task_id: str, project: str) -> str:
+    return (
+        f'继续当前委派任务 task_id="{task_id}"（project="{project}"）。'
+        f'如需找回租约可调用 `get_pending_task`（task_id="{task_id}", project="{project}"，幂等返回原 lease_token）；'
+        "请从上次进度继续执行剩余工作与最小验证，完成后务必调用 `report_task_done`"
+        f'（task_id="{task_id}", project="{project}" 及 lease_token）提交完整结果，不要在未汇报前停止。'
+    )
+
+
+def send_continue(page, task_id, project, *, ego):
+    prompt = _continue_prompt(task_id, project)
+    if ego:
+        page.send(task_id, prompt, preserve_consents=True)
+    else:
+        page.send_prompt(prompt, mention_app=False)
 
 
 def _enqueue_options(args):
@@ -135,6 +160,8 @@ def run_delegate(directory: Path, args) -> int:
     if not projects_path.is_file():
         return _error(EXIT_LOCAL_ERROR, "state_not_initialized", "Run `gemini-connect init` first.", as_json)
     ego = args.browser == "ego"
+    if getattr(args, "max_continues", 3) < 0:
+        return _error(EXIT_LOCAL_ERROR, "invalid_options", "--max-continues must be >= 0.", as_json)
     from .delegate_receipt_cli import receipt_mode, run_receipt
 
     try:
@@ -256,9 +283,14 @@ def run_delegate(directory: Path, args) -> int:
                     target_id=page.target_id, ws_url=page.ws_url, cdp_port=args.cdp_port,
                     connector_name=app_name, chat_url=page.chat_url(),
                 ))
+        turn_started_wall = time.time()
         send_trigger(page, task["task_id"], project, ego=bool(ego_page))
         chat_url = page.chat_url()
 
+        max_continues = max(0, int(getattr(args, "max_continues", 3)))
+        continues_used = 0
+        grace_budget = Budget().grace
+        grace_deadline = None
         deadline = time.monotonic() + max(30.0, float(args.timeout))
         block = None
         while time.monotonic() < deadline:
@@ -272,6 +304,50 @@ def run_delegate(directory: Path, args) -> int:
                 block = None
             if block:
                 break
+            current = bus.get(task["task_id"])
+            if current.get("status") in TERMINAL:
+                task = current
+                break
+            if getattr(page, "page_ended", False):
+                cid = current.get("claimed_by") or ""
+                events = (
+                    bus.observation_signals(task["task_id"], project, cid)
+                    if cid
+                    else {"denied": False, "accepting": False}
+                )
+                in_exempt_stage = (
+                    current.get("status") not in ("claimed", "running")
+                    or events["accepting"]
+                    or current.get("acceptance_attempts", 0) > 0
+                    or (bool(cid) and bus.has_active_tool_call(project, cid))
+                    or (bool(cid) and bus.has_pending_approval(project, cid))
+                )
+                if in_exempt_stage:
+                    grace_deadline = None
+                    continue
+                can_continue = (
+                    continues_used < max_continues
+                    and not events["denied"]
+                    and bool(cid)
+                    and bus.latest_tool_activity(project, cid, since=turn_started_wall) is not None
+                )
+                if can_continue:
+                    continues_used += 1
+                    turn_started_wall = time.time()
+                    grace_deadline = None
+                    send_continue(page, task["task_id"], project, ego=bool(ego_page))
+                    continue
+                if grace_deadline is None:
+                    grace_deadline = time.monotonic() + grace_budget
+                if time.monotonic() >= grace_deadline:
+                    task = bus.cancel(
+                        task["task_id"],
+                        status="timed_out",
+                        reason="grace_timeout",
+                    )
+                    break
+            else:
+                grace_deadline = None
         else:
             task = bus.cancel(
                 task["task_id"],

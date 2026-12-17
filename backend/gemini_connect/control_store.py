@@ -43,7 +43,7 @@ class Store(NoteRouting):
                     id TEXT PRIMARY KEY, cid TEXT NOT NULL, text TEXT NOT NULL, mode TEXT NOT NULL,
                     status TEXT NOT NULL, created_at REAL NOT NULL, delivered_at REAL, delivered_tool TEXT,
                     sender TEXT NOT NULL DEFAULT 'owner', instance TEXT NOT NULL DEFAULT '',
-                    scope TEXT NOT NULL DEFAULT 'global');
+                    scope TEXT NOT NULL DEFAULT 'global', kind TEXT NOT NULL DEFAULT '');
                 CREATE INDEX IF NOT EXISTS owner_notes_queue ON owner_notes(status,created_at);
                 CREATE TABLE IF NOT EXISTS activity(
                     seq INTEGER PRIMARY KEY AUTOINCREMENT, aid TEXT, cid TEXT, project TEXT,

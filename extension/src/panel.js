@@ -180,6 +180,7 @@ export function createConsoleController({
     policyProjectId: "",
     connectionOverride: "",
     selectedProjectId: "",
+    lastObservedDefaultProjectId: "",
     addWorkspaceOpen: false,
     addWorkspacePath: "",
     addWorkspaceName: "",
@@ -341,6 +342,16 @@ export function createConsoleController({
     const dash = state.dashboard;
     if (!dash) return;
     const installedPlugins = Array.isArray(dash.plugins) ? dash.plugins : [];
+
+    const nextDefaultId = dash.projects.find((p) => p.isDefault)?.id ?? "";
+    if (
+      state.lastObservedDefaultProjectId &&
+      nextDefaultId &&
+      nextDefaultId !== state.lastObservedDefaultProjectId
+    ) {
+      state.selectedProjectId = nextDefaultId;
+    }
+    state.lastObservedDefaultProjectId = nextDefaultId;
 
     const project = dash.projects.find((p) => p.id === state.selectedProjectId) ??
       dash.projects.find((p) => p.isDefault) ?? dash.projects[0];
@@ -1330,6 +1341,7 @@ export function createConsoleController({
       try {
         await backend.setDefaultWorkspace(targetId);
         state.selectedProjectId = targetId;
+        state.lastObservedDefaultProjectId = targetId;
         await refreshAll(true);
         const dash = state.dashboard;
         if (dash && !state.transportError) {

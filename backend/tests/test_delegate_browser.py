@@ -178,6 +178,32 @@ class MentionSelectionTests(unittest.TestCase):
             page._select_mention()
         self.assertEqual(ctx.exception.reason, "app_mention_not_found")
 
+    def test_page_ended_tracks_generating_to_idle_and_resets_on_send(self):
+        client = FakeCdpClient()
+        client.eval_queue = [
+            # detect_block #1 (generating) -> #2 (idle => page_ended)
+            json.dumps({"generating": True, "input_ready": False}),
+            json.dumps({"generating": False, "input_ready": True}),
+            # send_prompt("继续", mention_app=False):
+            json.dumps({"approval_card": False}),                         # probe approval_card
+            json.dumps({"generating": False}),                            # wait_idle
+            json.dumps({"input_empty": True}),                            # require_empty_input
+            True,                                                         # focus_input
+            json.dumps({"input_empty": False}),                           # probe after insert
+            json.dumps({"x": 100, "y": 200}),                             # _submit FIND_SEND_JS
+            json.dumps({"generating": True, "input_empty": True}),        # _confirm_sent
+        ]
+        page = self._page(client)
+        self.assertFalse(page.page_ended)
+        self.assertIsNone(page.detect_block())
+        self.assertFalse(page.page_ended)
+        self.assertIsNone(page.detect_block())
+        self.assertTrue(page.page_ended)
+
+        # Sending a follow-up prompt resets page_ended so stale end signals do not carry over.
+        page.send_prompt("继续", mention_app=False)
+        self.assertFalse(page.page_ended)
+
 
 if __name__ == "__main__":
     unittest.main()

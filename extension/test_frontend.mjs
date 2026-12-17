@@ -5794,6 +5794,40 @@ function makeDoc(...cards) {
       assert.equal(ctrl.state.policySaveState, "error", "降级时点击预设应显式报错而非假成功");
       ctrl.destroy();
     }
+
+    // 23. 三端工作区增量同步（不回弹查看选区 + 后端默认变更时自动跟随 + 项目连接器提示）
+    {
+      const doc = makeConsoleDoc20();
+      const mock = new MockWorkbenchBackend("ready", { latencyMs: 0 });
+      mock.state.dashboard.projects = [
+        { id: "alpha", name: "alpha", root: "/tmp/alpha", isDefault: true, tasks: [], instructions: [] },
+        { id: "beta", name: "beta", root: "/tmp/beta", isDefault: false, tasks: [], instructions: [] },
+        { id: "gamma", name: "gamma", root: "/tmp/gamma", isDefault: false, tasks: [], instructions: [] },
+      ];
+      mock.state.dashboard.connectors = [{ project: "alpha", name: "alpha-conn" }];
+
+      const ctrl = createConsoleController({ doc, backend: mock, isDesktop: false, isLive: true, enableTimers: false });
+      await ctrl.refreshAll(true);
+      assert.equal(ctrl.state.selectedProjectId, "alpha");
+      assert.equal(ctrl.state.lastObservedDefaultProjectId, "alpha");
+
+      ctrl.state.selectedProjectId = "beta";
+      await ctrl.refreshAll(true);
+      assert.equal(ctrl.state.selectedProjectId, "beta", "查看非默认工作区时轮询不得回弹");
+
+      mock.state.dashboard.projects = mock.state.dashboard.projects.map((p) => ({
+        ...p,
+        isDefault: p.id === "gamma",
+      }));
+      await ctrl.refreshAll(true);
+      assert.equal(ctrl.state.selectedProjectId, "gamma", "后端默认变更时应自动同步到新默认工作区");
+      assert.equal(ctrl.state.lastObservedDefaultProjectId, "gamma");
+
+      doc.getElementById("tab-workspaces").click();
+      const wsPanel = doc.getElementById("panel-workspaces");
+      assert.ok(wsPanel.textContent.includes("项目连接器"), "存在项目连接器时应展示绑定作用域提示");
+      ctrl.destroy();
+    }
   }
 }
 
@@ -5838,4 +5872,174 @@ function makeDoc(...cards) {
   assert.equal(mock.state.desktopMeta.configuredLocalPort, null, "null 清空后 configuredLocalPort 应为 null");
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + pinned island across chat, list and reload + workspaceAdd/remove 0/1/many & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat + console_4_views_and_proxy_wizard + r1_frontend_fixes + r2_mock_port_validation + issue_14_degraded_status + issue_15_set_default_workspace)");
+// 24. Seam 1D：网页灵动岛默认切换、跨端同步及项目连接器受限提示（防历史活动误报、防无目标连接器误出激活按钮、抽屉关闭态可见）
+{
+  const makeOverlayEnv = (extraNodes = []) => {
+    const composer = new MockElement("div", { "data-gemini-connect-composer": "1" });
+    composer._rect = { left: 260, top: 640, width: 760, height: 96, right: 1020, bottom: 736 };
+    const doc = makeDoc(composer, ...extraNodes);
+    doc.hidden = false;
+    globalThis.document = doc;
+    globalThis.location = { origin: "https://gemini.google.com", pathname: "/app/seam-1d-sync" };
+    globalThis.window = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      location: globalThis.location,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const fireVisibility = () => {
+      for (const fn of doc._listeners.get("visibilitychange") || []) fn({ type: "visibilitychange" });
+    };
+    return { doc, fireVisibility };
+  };
+
+  // 24A: 通用远程连接最新活动在前、历史项目连接器活动在后 -> 切换默认不得误报受限提示
+  {
+    const { doc, fireVisibility } = makeOverlayEnv();
+    let defaultId = "alpha";
+    const ov = mountGeminiConnectOverlay({
+      shadowMode: "open",
+      transport: {
+        mode: "extension",
+        getDashboard: async () => ({
+          service: { state: "ready", version: "1.3.1", port: 47645, origin: "https://mcp.example.com", remoteEnabled: true, authMode: "secret-url" },
+          enforcement: "active",
+          remoteEnabled: true,
+          authMode: "secret-url",
+          connections: [
+            { id: "remote-secret", label: "Remote" },
+            { id: "remote-secret:alpha", label: "Alpha Connector" },
+          ],
+          connectors: [
+            { project: "alpha", name: "alpha-conn", connectionId: "remote-secret:alpha" },
+            { project: "beta", name: "beta-conn", connectionId: "remote-secret:beta" },
+          ],
+          projects: [
+            { id: "alpha", path: "/workspace/alpha", tasks: [], isDefault: defaultId === "alpha" },
+            { id: "beta", path: "/workspace/beta", tasks: [], isDefault: defaultId === "beta" },
+          ],
+          policies: [],
+          plugins: [],
+          pendingCount: 0,
+          activeCalls: [],
+          ownerNotes: [],
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({
+          items: [
+            { id: "a2", connectionId: "remote-secret", projectId: "alpha", action: "read_file", status: "succeeded" },
+            { id: "a1", connectionId: "remote-secret:alpha", projectId: "alpha", action: "read_file", status: "succeeded" },
+          ],
+          nextCursor: null,
+        }),
+        setDefaultWorkspace: async (pid) => {
+          defaultId = pid;
+          return { id: pid, projectId: pid, isDefault: true, defaultProjectId: pid };
+        },
+      },
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 40));
+      const topShadow = doc.querySelector('[data-gemini-connect-host="top"]')._shadow;
+      const bottomShadow = doc.querySelector('[data-gemini-connect-host="bottom"]')._shadow;
+      // 外部（桌面端/侧边栏）切默认到 beta -> 触发跨端同步
+      defaultId = "beta";
+      fireVisibility();
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(
+        topShadow.querySelector('[data-role="connector-bound-switch-notice"]'),
+        null,
+        "24A: 最新远程活动为通用连接 remote-secret 时不得被更早的项目连接器历史活动误报受限"
+      );
+      const wsPill = bottomShadow.querySelector('[data-action="open-settings-workspace"]');
+      assert.equal(wsPill?.dataset.defaultProject, "beta", "24A: 灵动岛主胶囊应同步到最新默认工作区 beta");
+    } finally {
+      ov.destroy();
+    }
+  }
+
+  // 24B: 当前会话 DOM 已发送 @alpha-conn -> 外部切到 beta（有连接器）时抽屉关闭态也展示一键激活；切到 gamma（无连接器）时不误出激活按钮
+  {
+    const prevTurn = new MockElement("user-query", {}, "请使用 @alpha-conn 查看代码");
+    const { doc, fireVisibility } = makeOverlayEnv([prevTurn]);
+    let defaultId = "alpha";
+    const ov = mountGeminiConnectOverlay({
+      shadowMode: "open",
+      transport: {
+        mode: "extension",
+        getDashboard: async () => ({
+          service: { state: "ready", version: "1.3.1", port: 47645, origin: "https://mcp.example.com", remoteEnabled: true, authMode: "secret-url" },
+          enforcement: "active",
+          remoteEnabled: true,
+          authMode: "secret-url",
+          connections: [
+            { id: "remote-secret", label: "Remote" },
+            { id: "remote-secret:alpha", label: "Alpha Connector" },
+            { id: "remote-secret:beta", label: "Beta Connector" },
+          ],
+          connectors: [
+            { project: "alpha", name: "alpha-conn", connectionId: "remote-secret:alpha" },
+            { project: "beta", name: "beta-conn", connectionId: "remote-secret:beta" },
+          ],
+          projects: [
+            { id: "alpha", path: "/workspace/alpha", tasks: [], isDefault: defaultId === "alpha" },
+            { id: "beta", path: "/workspace/beta", tasks: [], isDefault: defaultId === "beta" },
+            { id: "gamma", path: "/workspace/gamma", tasks: [], isDefault: defaultId === "gamma" },
+          ],
+          policies: [],
+          plugins: [],
+          pendingCount: 0,
+          activeCalls: [],
+          ownerNotes: [],
+        }),
+        listApprovals: async () => ({ items: [] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+        setDefaultWorkspace: async (pid) => {
+          defaultId = pid;
+          return { id: pid, projectId: pid, isDefault: true, defaultProjectId: pid };
+        },
+      },
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 40));
+      const topShadow = doc.querySelector('[data-gemini-connect-host="top"]')._shadow;
+
+      // 跨端切换默认到 beta（未打开设置抽屉也必须弹出可见受限提示与一键激活 @beta-conn 按钮）
+      defaultId = "beta";
+      fireVisibility();
+      await new Promise((r) => setTimeout(r, 40));
+      const noticeBeta = topShadow.querySelector('[data-role="connector-bound-switch-notice"]');
+      assert.ok(noticeBeta, "24B: 桌面/侧边栏跨端切默认后，即使抽屉关闭灵动岛也应展示项目连接器受限提示");
+      const activateBtn = noticeBeta.querySelector('[data-action="activate-target-connector"]');
+      assert.equal(activateBtn?.dataset.connectorName, "beta-conn", "24B: 目标已配置项目连接器时应提供一键激活 @beta-conn");
+
+      // 跨端切换默认到 gamma（未配置项目连接器）-> 不得渲染激活按钮，应展示无连接器引导
+      defaultId = "gamma";
+      fireVisibility();
+      await new Promise((r) => setTimeout(r, 40));
+      const noticeGamma = topShadow.querySelector('[data-role="connector-bound-switch-notice"]');
+      assert.ok(noticeGamma, "24B: 切到未配置连接器的 gamma 时仍应展示受限提示");
+      assert.equal(
+        noticeGamma.querySelector('[data-action="activate-target-connector"]'),
+        null,
+        "24B: 目标未配置项目连接器时不得误出无效激活按钮"
+      );
+      assert.ok(noticeGamma.textContent.includes("gamma"), "24B: 应提示目标工作区 gamma 尚未配置项目连接器");
+
+      // 切回原绑定工作区 alpha -> 自动清除受限提示
+      defaultId = "alpha";
+      fireVisibility();
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(
+        topShadow.querySelector('[data-role="connector-bound-switch-notice"]'),
+        null,
+        "24B: 切回原绑定项目 alpha 后应自动清除受限提示"
+      );
+    } finally {
+      ov.destroy();
+    }
+  }
+}
+
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + pinned island across chat, list and reload + workspaceAdd/remove 0/1/many & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + slim_overlay_quick_actions + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1_home_first_turn + protocol_no_session_ops + extension_heartbeat + console_4_views_and_proxy_wizard + r1_frontend_fixes + r2_mock_port_validation + issue_14_degraded_status + issue_15_set_default_workspace + workspace_sync_active_session + overlay_bound_connector_sync)");

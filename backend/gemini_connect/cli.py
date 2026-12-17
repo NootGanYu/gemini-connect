@@ -400,6 +400,7 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
             }
             runtime = directory / "runtime.json"
             write_json(runtime, {
+                "parallelDelegation": 1,
                 "port": port,
                 "origin": origin,
                 "nonce": nonce,
@@ -1056,6 +1057,7 @@ def main(argv=None):
     delegate.add_argument("--request-id", help="已准备的本机请求 ID")
     delegate.add_argument("--return-after-report", action="store_true",
                           help="仅在用户明确授权后使用。原任务成功上报后接回本次移交的 Ego 空间，不代替用户审批。")
+    delegate.add_argument("--parallel", type=int, choices=range(2, 9), help="同一宿主计划的并行上限，仅用于 prepare")
     delegate.add_argument("--plan-ref", help="prepare 使用的非敏感计划标识")
     delegate.add_argument("--parent-request-id", help="prepare 返工时引用的父请求")
     delegate.add_argument("--background-id", help="bind 或 notify 使用的宿主后台任务 ID")
@@ -1080,6 +1082,7 @@ def main(argv=None):
                           help="Server-side acceptance command; repeat for multiple checks")
     delegate.add_argument("--acceptance-timeout", type=int, default=180, help="Per acceptance command timeout")
     delegate.add_argument("--max-acceptance-attempts", type=int, default=3, help="Acceptance retry limit")
+    delegate.add_argument("--max-continues", type=int, default=3, help="Auto-continue limit when Gemini pauses at turn tool-call budget (0 disables)")
     delegate.add_argument("--force", action="store_true", help="Cancel an active task for the same project")
     delegate.add_argument("--fresh-tab", action="store_true", help="Always open a new Gemini tab instead of reusing the project tab")
     delegate.add_argument("--new-chat", action="store_true", help="Keep the project tab but start a fresh Gemini chat")

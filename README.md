@@ -99,7 +99,9 @@ The browser sends a short trigger. The task and its structured report travel thr
 | **Report** | Gemini calls `report_task_done`. Claude Code gets a background task notification. Codex Desktop queues a job ID and a one-time ticket in the original thread. The host retrieves the result from the local task store. |
 | **Review** | The host checks citations, diffs or tests. It can accept once, request up to two revisions in the same chat, or take over. A duplicate notification does not authorize a second integration. |
 
-The [delegation Skill](skills/subagent2gemini/SKILL.md) is opt-in for the current session. It handles one task per project at a time. Send `/subagent2gemini off` or `$subagent2gemini off` to stop new assignments and revisions. The host still handles any outstanding report. [More examples in Chinese](skills/subagent2gemini/README.md)
+The [delegation Skill](skills/subagent2gemini/SKILL.md) is opt-in for the current session. It runs one task per project by default. Codex Desktop can [launch 2–8 read-only tasks](skills/subagent2gemini/README.md#同项目只读并行) on a single project connection. Use `--wait-first` to retrieve the first receipt while the remaining tasks continue. After an interruption, `gemini-connect codex parallel --resume` reschedules only tasks known to be unsent.
+
+Send `/subagent2gemini off` or `$subagent2gemini off` to stop new assignments and revisions. The host still handles any outstanding report. [More examples in Chinese](skills/subagent2gemini/README.md)
 
 ## More ways to use Gemini Connect
 
@@ -110,6 +112,8 @@ The [delegation Skill](skills/subagent2gemini/SKILL.md) is opt-in for the curren
 | [Local Skills](guides/setup.md#extension-permissions-and-local-skills) | Enable selected Skills for a project and connection. Add instructions to a Gemini draft or allow matching by description. |
 | [Desktop Companion and browser extension](guides/setup.md#extension-permissions-and-local-skills) | Review a proposed diff or command, stop running work, inspect the activity log and reveal files from Gemini Web. |
 | [Web preview](plugins/web/README.md) · [Godot](plugins/godot/README.md) | Inspect a local web app at mobile and desktop sizes, or run a Godot project and inspect runtime logs with optional plugins. |
+
+> **Turn tool-call budget:** Gemini Web enforces roughly 40 MCP tool calls per user message. Batch multi-file reads (`read_project_files`, up to 20 files), patches (`patch_project_files`, up to 16 files / 80 edits), and writes (`write_project_files`, up to 16 files / 512 KiB) to save calls. When approaching the limit, run minimal verification and output an in-reply progress summary (asking the user to reply "继续" / continue) rather than creating temporary checkpoint files. In delegation mode, the driver automatically sends up to 3 continue turns by default (`--max-continues`, `0` disables) when tool progress stalls at an idle page.
 
 **For contributors** · [Run the checks](guides/setup.md#development-and-verification) · [CI](https://github.com/NootGanYu/gemini-connect/actions/workflows/check.yml) · [Receipt protocol](skills/subagent2gemini/references/gemini-connect-delegate.md) · [Troubleshooting](guides/setup.md#diagnostics-and-command-reference)
 

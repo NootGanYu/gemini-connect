@@ -22,6 +22,7 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
+from . import parallel, parallel_write
 from .connector_store import project_for_connection_id
 
 TASK_PROMPT_LIMIT = 64 * 1024
@@ -88,6 +89,25 @@ class DelegationBus:
         with store.tx() as db:
             db.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS parallel_tasks(
+                    task_id TEXT PRIMARY KEY, group_id TEXT NOT NULL, width INTEGER NOT NULL,
+                    key_hash TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS parallel_calls(
+                    call_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, claim_hash TEXT NOT NULL,
+                    started REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS parallel_calls_task ON parallel_calls(task_id,claim_hash);
+                CREATE TABLE IF NOT EXISTS parallel_groups(
+                    instance TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    group_id TEXT NOT NULL,
+                    source_root TEXT NOT NULL,
+                    base_head TEXT NOT NULL,
+                    source_head TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY(instance, project, group_id)
+                );
                 CREATE TABLE IF NOT EXISTS delegation_tasks(
                     task_id TEXT PRIMARY KEY,
                     instance TEXT NOT NULL,
@@ -131,6 +151,11 @@ class DelegationBus:
                 db.execute("ALTER TABLE delegation_tasks ADD COLUMN claim_hash TEXT")
             if "checkout_binding" not in columns:
                 db.execute("ALTER TABLE delegation_tasks ADD COLUMN checkout_binding TEXT")
+            if "allow_write" not in columns:
+                db.execute("ALTER TABLE delegation_tasks ADD COLUMN allow_write TEXT")
+            group_columns = {r["name"] for r in db.execute("PRAGMA table_info(parallel_groups)")}
+            if "source_head" not in group_columns:
+                db.execute("ALTER TABLE parallel_groups ADD COLUMN source_head TEXT NOT NULL DEFAULT ''")
 
     def _checkout(self, project, worktree, expected=None):
         try:
@@ -155,19 +180,65 @@ class DelegationBus:
         project = project_for_connection_id(cid)
         if not project:
             return None
+        route = parallel.current.get()
+        task = route.task if route else None
         with self.store.readonly(self.store.path) as db:
             db.row_factory = sqlite3.Row
+            if route:
+                route.check(db, cid)
             row = db.execute(
                 "SELECT task_id,project,claim_hash,checkout_binding,lease_expires_at FROM delegation_tasks "
                 "WHERE instance=? AND project=? AND expected_cid=? AND claimed_by=? "
-                "AND status IN ('claimed','running') AND checkout_binding IS NOT NULL",
-                (self.instance, project, cid, cid),
+                "AND status IN ('claimed','running') AND checkout_binding IS NOT NULL "
+                "AND (task_id=? OR (? IS NULL AND NOT EXISTS "
+                "(SELECT 1 FROM parallel_tasks p WHERE p.task_id=delegation_tasks.task_id)))",
+                (self.instance, project, cid, cid, task, task),
             ).fetchone()
         if row:
             if row["lease_expires_at"] <= _now():
                 raise DelegationError("lease_expired", "Reclaim the task before accessing its worktree.")
             binding = self._check_binding(row)
-            return Path(binding["worktree"]), [row["task_id"], row["claim_hash"]]
+            if route and route.worktree and binding["worktree"] != route.worktree:
+                raise DelegationError("worktree_changed", "The delegated worktree changed after dispatch.")
+            # The binding digest makes an approval stale when a checkout is
+            # replaced in place even if its path is unchanged.
+            stamp = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+            return Path(binding["worktree"]), [row["task_id"], row["claim_hash"], stamp]
+
+    def verify_parallel_write(self, route, cid, targets):
+        """Recheck lease, worktree binding and allow_write immediately before a write."""
+        if not route or not route.write_scope() or not route.worktree:
+            raise PermissionError("This task has no parallel write scope.")
+        with self.store.readonly(self.store.path) as db:
+            db.row_factory = sqlite3.Row
+            route.check(db, cid)
+            row = db.execute(
+                "SELECT * FROM delegation_tasks WHERE instance=? AND task_id=?",
+                (self.instance, route.task),
+            ).fetchone()
+        if not row:
+            raise PermissionError("The delegated task is no longer available.")
+        binding = self._check_binding(row)
+        if binding["worktree"] != route.worktree:
+            raise PermissionError("The delegated worktree changed.")
+        parallel_write.targets_in_scope(binding["worktree"], route.write_scope(), targets)
+        return binding
+
+    def integrate_parallel_write(self, group_id, *, project=None, task_ids=None, request_ids=None,
+                                 tests=None, test_timeout=300):
+        """Trial-merge a completed write group without touching the source checkout."""
+        return parallel_write.integrate(
+            self, group_id, project=project, task_ids=task_ids, request_ids=request_ids,
+            tests=tests, test_timeout=test_timeout,
+        )
+
+    def parallel_group(self, group_id, project=None):
+        """Return the immutable baseline recorded for a parallel write group."""
+        return parallel_write.group_record(self, group_id, project)
+
+    def parallel_task_diff(self, task_id):
+        """Return and verify one write task's actual Git differences."""
+        return parallel_write.task_diff(self, task_id)
 
     # ------------------------------------------------------------------ reads
     @staticmethod
@@ -215,6 +286,11 @@ class DelegationBus:
             task["lease_token"] = lease_token
         if row["checkout_binding"]:
             task["worktree"] = json.loads(row["checkout_binding"])["worktree"]
+        if "allow_write" in row.keys() and row["allow_write"]:
+            try:
+                task["allow_write"] = json.loads(row["allow_write"])
+            except (TypeError, ValueError):
+                task["allow_write"] = []
         return task
 
     def get(self, task_id: str) -> dict:
@@ -276,6 +352,56 @@ class DelegationBus:
                 return dict(denied=phase == "claim_denied", accepting=False)
             return dict(denied=phase == "report_denied", accepting=phase == "acceptance_started")
 
+    def parallel_activity(self, task, project, cid, since):
+        with self.store.tx() as db:
+            row = db.execute('''SELECT MAX(a.started), COUNT(c.id) FROM parallel_calls a
+                JOIN delegation_tasks t ON t.task_id=a.task_id AND t.claim_hash=a.claim_hash
+                LEFT JOIN active_tool_calls c ON a.call_id=c.id
+                WHERE a.task_id=? AND t.instance=? AND t.project=? AND t.claimed_by=?''',
+                             (task, self.instance, project, cid)).fetchone()
+            waiting = db.execute('''SELECT 1 FROM approvals WHERE project=? AND cid=?
+                AND status IN ('pending','approved','running') AND json_extract(snapshot,'$.route.task')=?
+                AND json_extract(snapshot,'$.route.claim')=(SELECT claim_hash FROM delegation_tasks WHERE task_id=?)''',
+                                 (project, cid, task, task)).fetchone()
+            return bool(waiting or row[1]), row[0] is not None and row[0] > since
+
+    def has_active_tool_call(self, project: str, cid: str) -> bool:
+        """Return whether an MCP tool call is currently executing for (project, cid)."""
+        if not project or not cid:
+            return False
+        with self.store.tx() as db:
+            row = db.execute(
+                "SELECT 1 FROM active_tool_calls "
+                "WHERE project=? AND cid=? AND action!='get_pending_task' LIMIT 1",
+                (project, cid),
+            ).fetchone()
+            return row is not None
+
+    def has_pending_approval(self, project: str, cid: str) -> bool:
+        """Return whether a local approval request is pending for (project, cid)."""
+        if not project or not cid:
+            return False
+        with self.store.tx() as db:
+            row = db.execute(
+                "SELECT 1 FROM approvals WHERE project=? AND cid=? AND status='pending' LIMIT 1",
+                (project, cid),
+            ).fetchone()
+            return row is not None
+
+    def latest_tool_activity(self, project: str, cid: str, *, since: float = 0.0) -> float | None:
+        """Return latest wall-clock timestamp of executed MCP tool activity for (project, cid) after `since`."""
+        with self.store.tx() as db:
+            row = db.execute(
+                "SELECT MAX(created) AS ts FROM activity "
+                "WHERE project=? AND cid=? AND created>? "
+                "AND action NOT IN ('get_pending_task', 'policy.save') "
+                "AND status IN ('succeeded', 'failed', 'running', 'timed_out', 'interrupted')",
+                (project, cid, since),
+            ).fetchone()
+            if row is not None and row["ts"] is not None:
+                return float(row["ts"])
+            return None
+
     @staticmethod
     def _probe_key(row, relative: Path) -> str:
         # Reclaiming rotates the key. Neither the lease nor the path enters the audit log.
@@ -284,7 +410,7 @@ class DelegationBus:
 
     def probe_context(self, db, cid, scope, name):
         """Pin an authorized single-file request to the project's one live claim."""
-        if self.projects is None or (name not in _PROBE_READS and name not in _PROBE_WRITES):
+        if parallel.current.get() or self.projects is None or (name not in _PROBE_READS and name not in _PROBE_WRITES):
             return None
         row = db.execute(
             "SELECT task_id,project,expected_cid,claim_hash,checkout_binding FROM delegation_tasks "
@@ -359,6 +485,11 @@ class DelegationBus:
         task_id: str | None = None,
         expected_cid: str | None = None,
         worktree: Path | str | None = None,
+        group: str | None = None,
+        width: int = 1,
+        claim_key: str | None = None,
+        allow_write: list[str] | None = None,
+        base_head: str | None = None,
     ) -> dict:
         prompt = prompt.strip()
         if not prompt:
@@ -373,6 +504,17 @@ class DelegationBus:
             raise DelegationError("invalid_task_id", "A non-empty task ID is required.")
         if expected_cid is not None and (not isinstance(expected_cid, str) or not expected_cid.strip()):
             raise DelegationError("invalid_cid", "A non-empty connection ID is required.")
+        if allow_write is not None:
+            return self._enqueue_write(
+                project, prompt, task_id=task_id, title=title, ttl=ttl, acceptance=acceptance,
+                acceptance_timeout_sec=acceptance_timeout_sec,
+                max_acceptance_attempts=max_acceptance_attempts,
+                expected_cid=expected_cid, worktree=worktree, group=group, width=width,
+                claim_key=claim_key, allow_write=allow_write, base_head=base_head,
+                force=force, timestamp=timestamp,
+            )
+        if base_head is not None:
+            raise DelegationError("invalid_parallel", "base_head requires an explicit allow_write scope.")
         binding = None
         if worktree is not None:
             if not expected_cid or project_for_connection_id(expected_cid) != project:
@@ -382,11 +524,26 @@ class DelegationBus:
             if self._row(db, task_id) is not None:
                 raise DelegationError("duplicate_task", "The delegated task ID is already in use.")
             active = db.execute(
-                "SELECT task_id,status FROM delegation_tasks WHERE instance=? AND project=? "
-                "AND status IN ('queued','claimed','running') ORDER BY created_at LIMIT 1",
+                "SELECT task_id,status,group_id,width FROM delegation_tasks LEFT JOIN parallel_tasks USING(task_id) "
+                "WHERE instance=? AND project=? AND status IN ('queued','claimed','running')",
                 (self.instance, project),
-            ).fetchone()
-            if active:
+            ).fetchall()
+            if group:
+                if db.execute("SELECT 1 FROM parallel_groups WHERE instance=? AND project=? AND group_id=?",
+                              (self.instance, project, group)).fetchone():
+                    raise DelegationError("invalid_parallel",
+                                          "This group already uses isolated write worktrees.")
+                if (not binding or project_for_connection_id(expected_cid) != project or not claim_key or force
+                        or acceptance or not 2 <= width <= 8):
+                    raise DelegationError("invalid_parallel", "Invalid project, capacity or parallel task options.")
+                if len(active) >= width or any(r['group_id'] != group or r['width'] != width for r in active):
+                    raise DelegationError("project_busy", "Project occupied or group full.")
+                db.execute("INSERT INTO parallel_tasks VALUES(?,?,?,?)",
+                           (task_id, group, width, parallel.digest(claim_key)))
+            elif active:
+                if any(r['group_id'] for r in active):
+                    raise DelegationError("project_busy", "Cannot replace an active parallel group.")
+                active = active[0]
                 if not force:
                     raise DelegationError(
                         "project_busy",
@@ -422,6 +579,155 @@ class DelegationBus:
             self._event(db, task_id, "queued", project)
             return self._task(self._row(db, task_id))
 
+    def _enqueue_write(self, project, prompt, *, task_id, title, ttl, acceptance,
+                       acceptance_timeout_sec, max_acceptance_attempts, expected_cid,
+                       worktree, group, width, claim_key, allow_write, base_head, force,
+                       timestamp):
+        if (not isinstance(group, str) or not group.strip() or force or acceptance or not claim_key
+                or not isinstance(width, int) or not 2 <= width <= 8
+                or not expected_cid or project_for_connection_id(expected_cid) != project):
+            raise DelegationError("invalid_parallel", "Invalid project, capacity or parallel write options.")
+        if self.projects is None:
+            raise DelegationError("worktree_unavailable", "A write group needs a registered project.")
+        try:
+            source_root = self.projects.select(
+                project, str(worktree) if worktree is not None else None
+            )[2]
+            normalized = parallel_write.validate_scope(source_root, allow_write)
+        except (OSError, ValueError, PermissionError, subprocess.SubprocessError) as exc:
+            raise DelegationError("invalid_write_scope", str(exc)) from None
+
+        def group_row(db):
+            return db.execute(
+                "SELECT * FROM parallel_groups WHERE instance=? AND project=? AND group_id=?",
+                (self.instance, project, group),
+            ).fetchone()
+
+        def group_tasks(db):
+            return db.execute(
+                "SELECT t.allow_write FROM delegation_tasks t JOIN parallel_tasks p USING(task_id) "
+                "WHERE t.instance=? AND t.project=? AND p.group_id=?",
+                (self.instance, project, group),
+            ).fetchall()
+
+        def check_capacity(db, row):
+            active = db.execute(
+                "SELECT task_id,status,group_id,width FROM delegation_tasks "
+                "LEFT JOIN parallel_tasks USING(task_id) "
+                "WHERE instance=? AND project=? AND status IN ('queued','claimed','running')",
+                (self.instance, project),
+            ).fetchall()
+            if len(active) >= width or any(
+                    item['group_id'] != group or item['width'] != width for item in active):
+                raise DelegationError("project_busy", "Project occupied or group full.")
+            if row is None:
+                read_group = db.execute(
+                    "SELECT 1 FROM parallel_tasks p JOIN delegation_tasks t USING(task_id) "
+                    "WHERE t.instance=? AND t.project=? AND p.group_id=? LIMIT 1",
+                    (self.instance, project, group),
+                ).fetchone()
+                if read_group:
+                    raise DelegationError("invalid_parallel",
+                                          "A read-only parallel group cannot become a write group.")
+            for item in group_tasks(db):
+                if not item[0]:
+                    raise DelegationError("invalid_parallel", "A write group cannot mix read-only tasks.")
+                try:
+                    other = parallel_write.scope_from_json(item[0])
+                except PermissionError as exc:
+                    raise DelegationError("invalid_write_scope", str(exc)) from None
+                if parallel_write.scope_overlaps(normalized, other):
+                    raise DelegationError("write_scope_overlap",
+                                          "Write scopes in one group must not overlap or nest.")
+
+        with self.store.tx() as db:
+            existing = group_row(db)
+            if existing:
+                if str(Path(existing["source_root"])) != str(source_root):
+                    raise DelegationError("write_group_mismatch",
+                                          "A write group is fixed to one source checkout.")
+                if base_head is not None:
+                    try:
+                        requested = parallel_write.capture_base_head(source_root, base_head)
+                    except (OSError, ValueError, PermissionError, subprocess.SubprocessError) as exc:
+                        raise DelegationError("invalid_write_scope", str(exc)) from None
+                    if requested != existing["base_head"]:
+                        raise DelegationError("write_group_mismatch",
+                                              "A write group is fixed to one base_head.")
+                group_base = existing["base_head"]
+                source_head = existing["source_head"] or existing["base_head"]
+            else:
+                try:
+                    group_base = parallel_write.capture_base_head(source_root, base_head)
+                    source_head = parallel_write.capture_source_head(source_root)
+                except (OSError, ValueError, PermissionError, subprocess.SubprocessError) as exc:
+                    raise DelegationError("invalid_write_scope", str(exc)) from None
+            check_capacity(db, existing)
+        path = None
+        try:
+            path, binding = parallel_write.create_detached_worktree(
+                self.projects, self.state, project, source_root, group_base,
+                f"{group}:{task_id}",
+            )
+            parallel_write.validate_scope(path, normalized)
+        except (OSError, ValueError, PermissionError, subprocess.SubprocessError) as exc:
+            if path is not None:
+                parallel_write.remove_worktree(source_root, path)
+            raise DelegationError("invalid_write_scope", str(exc)) from None
+        try:
+            with self.store.tx() as db:
+                if self._row(db, task_id) is not None:
+                    raise DelegationError("duplicate_task", "The delegated task ID is already in use.")
+                existing = group_row(db)
+                if existing:
+                    if (existing["base_head"] != group_base
+                            or str(Path(existing["source_root"])) != str(source_root)):
+                        raise DelegationError("write_group_mismatch",
+                                              "The write group changed while creating its worktree.")
+                else:
+                    if group_tasks(db):
+                        raise DelegationError("write_group_mismatch",
+                                              "The write group changed while creating its worktree.")
+                    db.execute(
+                        "INSERT INTO parallel_groups("
+                        "instance,project,group_id,source_root,base_head,source_head,created_at) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (self.instance, project, group, str(source_root), group_base, source_head, timestamp),
+                    )
+                check_capacity(db, existing)
+                db.execute("INSERT INTO parallel_tasks VALUES(?,?,?,?)",
+                           (task_id, group, width, parallel.digest(claim_key)))
+                db.execute(
+                    """INSERT INTO delegation_tasks(
+                        task_id,instance,project,title,prompt,acceptance,acceptance_timeout_sec,
+                        max_acceptance_attempts,status,created_at,updated_at,expires_at,revision,
+                        expected_cid,checkout_binding,allow_write
+                    ) VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?,1,?,?,?)""",
+                    (
+                        task_id,
+                        self.instance,
+                        project,
+                        _trim(title.strip(), TASK_TITLE_LIMIT),
+                        prompt,
+                        json.dumps(acceptance, ensure_ascii=False),
+                        max(1, min(int(acceptance_timeout_sec), 600)),
+                        max(1, min(int(max_acceptance_attempts), 10)),
+                        timestamp,
+                        timestamp,
+                        timestamp + max(60.0, float(ttl)),
+                        expected_cid,
+                        json.dumps(binding),
+                        parallel_write.scope_to_json(normalized),
+                    ),
+                )
+                self._event(db, task_id, "queued", project)
+                task = self._task(self._row(db, task_id))
+                task["base_head"] = group_base
+                return task
+        except BaseException:
+            parallel_write.remove_worktree(source_root, path)
+            raise
+
     def _for_caller(self, db, task_id, project, bound_cid):
         row = self._row(db, task_id)
         if row is None or row["instance"] != self.instance:
@@ -437,6 +743,7 @@ class DelegationBus:
         task_id: str | None = None,
         project: str | None = None,
         *,
+        claim_key: str | None = None,
         claimed_by: str = "gemini-web",
         lease_seconds: float = 900,
         bound_cid: str | None = None,
@@ -460,6 +767,9 @@ class DelegationBus:
                 row = db.execute(query, params).fetchone()
             if row is None:
                 return {"has_task": False, "message": "No pending delegated task."}
+            slot = db.execute("SELECT key_hash FROM parallel_tasks WHERE task_id=?", (row["task_id"],)).fetchone()
+            if slot and (not task_id or not claim_key or not secrets.compare_digest(slot[0], parallel.digest(claim_key))):
+                raise DelegationError("invalid_claim", "Use the task_id and claim_key from your original prompt.")
             if row["status"] in TERMINAL:
                 return {
                     "has_task": False,
@@ -629,18 +939,21 @@ class DelegationBus:
         if status not in TERMINAL:
             raise DelegationError("invalid_status", f"{status!r} is not a terminal status.")
         with self.store.tx() as db:
-            row = self._row(db, task_id)
-            if row is None:
-                raise DelegationError("unknown_task", f"Unknown delegated task {task_id!r}.")
-            if row["status"] in TERMINAL:
-                return self._task(row)
-            db.execute(
-                "UPDATE delegation_tasks SET status=?, lease_token=NULL, lease_expires_at=NULL, "
-                "error=?, updated_at=?, revision=revision+1 WHERE task_id=?",
-                (status, reason[:2048], _now(), task_id),
-            )
-            self._event(db, task_id, status, reason)
-            return self._task(self._row(db, task_id))
+            return self.cancel_in_transaction(db, task_id, status, reason)
+
+    def cancel_in_transaction(self, db, task_id, status, reason):
+        row = self._row(db, task_id)
+        if row is None:
+            raise DelegationError("unknown_task", f"Unknown delegated task {task_id!r}.")
+        if row["status"] in TERMINAL:
+            return self._task(row)
+        db.execute(
+            "UPDATE delegation_tasks SET status=?, lease_token=NULL, lease_expires_at=NULL, "
+            "error=?, updated_at=?, revision=revision+1 WHERE task_id=?",
+            (status, reason[:2048], _now(), task_id),
+        )
+        self._event(db, task_id, status, reason)
+        return self._task(self._row(db, task_id))
 
     def expire_stale(self) -> int:
         timestamp = _now()
@@ -831,11 +1144,12 @@ def add_delegation_tools(mcp, bus: DelegationBus, projects) -> None:
     @mcp.tool(
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
     )
-    def get_pending_task(task_id: str | None = None, project: str | None = None) -> dict:
+    def get_pending_task(task_id: str | None = None, project: str | None = None,
+                         claim_key: str | None = None) -> dict:
         """Claim a delegated Gemini Connect task. Pass the task_id from the delegation prompt."""
         # Only the engine knows the authenticated identity and the authorized project.
         cid, scope, _ = mcp.permissions.current_call()
-        claimed = bus.claim(task_id=task_id, project=scope.project, bound_cid=cid)
+        claimed = bus.claim(task_id=task_id, project=scope.project, bound_cid=cid, claim_key=claim_key)
         if not claimed.get("has_task"):
             return claimed
         target = claimed.get("worktree")
@@ -844,6 +1158,14 @@ def add_delegation_tools(mcp, bus: DelegationBus, projects) -> None:
             "Use it as repo_path for git_read and git diff. Use absolute paths inside it for read_file. "
             "If unavailable, stop and report failed. "
         ) if target else ""
+        if claimed.get("allow_write"):
+            guidance += (
+                "This is an isolated write task. Every write or patch target must stay inside this exact "
+                "allow_write list: " + json.dumps(claimed["allow_write"], ensure_ascii=False) + ". "
+                "Commands and Git history changes are unavailable. Never write through links or .git. "
+            )
+        if parallel.current.get():
+            guidance = "Include task_id and lease_token from this response in EVERY tool call. " + guidance
         return {
             "has_task": True,
             **({"worktree": target, "repo_path": target} if target else {}),
@@ -853,6 +1175,7 @@ def add_delegation_tools(mcp, bus: DelegationBus, projects) -> None:
             "prompt": claimed["prompt"],
             "lease_token": claimed["lease_token"],
             "acceptance": claimed["acceptance"],
+            **({"allow_write": claimed["allow_write"]} if claimed.get("allow_write") else {}),
             "protocol_reminder": (
                 guidance + "Execute this task with Gemini Connect MCP tools. When finished, call "
                 "report_task_done with the same task_id, project, lease_token, and a complete result."
