@@ -91,6 +91,8 @@ def health(directory):
                 "mcpEndpoint": endpoint,
                 "localChannel": local_channel,
                 "webFileCards": web_file_cards,
+                "autoContinue": cfg["auto_continue"],
+                "autoContinueMax": cfg["auto_continue_max"],
             }
     except (OSError, http.client.HTTPException):
         pass
@@ -194,6 +196,8 @@ def dashboard(directory, store, instance, service):
         if has_config_file
         else (service.get("webFileCards") or catalog_data.get("webFileCards") or cfg["web_file_cards"])
     )
+    auto_continue = bool(cfg["auto_continue"])
+    auto_continue_max = int(cfg["auto_continue_max"])
     raw_local = service.get("localChannel") or catalog_data.get("localChannel")
     if instance and isinstance(raw_local, dict):
         local_channel = {
@@ -221,6 +225,8 @@ def dashboard(directory, store, instance, service):
         service_payload.setdefault("mcpEndpoint", mcp_endpoint)
         service_payload.setdefault("localChannel", local_channel)
         service_payload.setdefault("webFileCards", web_file_cards)
+        service_payload.setdefault("autoContinue", auto_continue)
+        service_payload.setdefault("autoContinueMax", auto_continue_max)
     connectors = _connector_summary(directory, origin)
     secret_ids = []
     if auth_mode == "secret-url":
@@ -241,6 +247,8 @@ def dashboard(directory, store, instance, service):
         "mcpEndpoint": mcp_endpoint,
         "localChannel": local_channel,
         "webFileCards": web_file_cards,
+        "autoContinue": auto_continue,
+        "autoContinueMax": auto_continue_max,
         "connectors": connectors,
         "permissionPresets": permission_presets_metadata(directory=directory),
         "projects": projects,
@@ -326,7 +334,9 @@ def dispatch(request, directory=None):
         if op == "approvals.list" and "cursor" in request:
             fields[op] = {"cursor"}
         if op == "config.update":
-            allowed_updates = set(request) & {"local_cli_approval", "web_file_cards"}
+            allowed_updates = set(request) & {
+                "local_cli_approval", "web_file_cards", "auto_continue", "auto_continue_max",
+            }
             if not allowed_updates:
                 return error("invalid_request", t("native.invalid_fields", directory=directory))
             fields[op] = allowed_updates
@@ -351,7 +361,11 @@ def dispatch(request, directory=None):
                 return error("invalid_request", str(exc))
             data = {"uiLanguage": ui_language_payload(directory)}
         elif op == "config.update":
-            patch = {k: request[k] for k in ("local_cli_approval", "web_file_cards") if k in request}
+            patch = {
+                k: request[k]
+                for k in ("local_cli_approval", "web_file_cards", "auto_continue", "auto_continue_max")
+                if k in request
+            }
             try:
                 saved_cfg = save_config(directory, patch)
             except ValueError as exc:
@@ -359,6 +373,8 @@ def dispatch(request, directory=None):
             data = {
                 "localCliApproval": saved_cfg["local_cli_approval"],
                 "webFileCards": saved_cfg["web_file_cards"],
+                "autoContinue": saved_cfg["auto_continue"],
+                "autoContinueMax": saved_cfg["auto_continue_max"],
             }
         elif not store:
             return error("unavailable", t("native.service_unavailable", directory=directory))

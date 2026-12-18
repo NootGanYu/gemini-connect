@@ -258,13 +258,19 @@ class NativeHostPresetAndConfigTests(unittest.TestCase):
                     "op": "config.update",
                     "local_cli_approval": "desktop_approval",
                     "web_file_cards": "off",
+                    "auto_continue": False,
+                    "auto_continue_max": 5,
                 },
                 directory=self.state,
             )
             self.assertTrue(upd["ok"], upd)
+            self.assertEqual(upd["data"]["autoContinue"], False)
+            self.assertEqual(upd["data"]["autoContinueMax"], 5)
             cfg = gc_config.load_config(self.state)
             self.assertEqual(cfg["local_cli_approval"], "desktop_approval")
             self.assertEqual(cfg["web_file_cards"], "off")
+            self.assertFalse(cfg["auto_continue"])
+            self.assertEqual(cfg["auto_continue_max"], 5)
 
             bad_val = native_host.dispatch(
                 {"v": 1, "op": "config.update", "web_file_cards": "bogus"},
@@ -272,6 +278,20 @@ class NativeHostPresetAndConfigTests(unittest.TestCase):
             )
             self.assertFalse(bad_val["ok"])
             self.assertEqual(bad_val["error"]["code"], "invalid_request")
+
+            for invalid_max in (0, 21, True, "5"):
+                bad_max = native_host.dispatch(
+                    {"v": 1, "op": "config.update", "auto_continue_max": invalid_max},
+                    directory=self.state,
+                )
+                self.assertFalse(bad_max["ok"], invalid_max)
+                self.assertEqual(bad_max["error"]["code"], "invalid_request")
+            bad_enabled = native_host.dispatch(
+                {"v": 1, "op": "config.update", "auto_continue": "yes"},
+                directory=self.state,
+            )
+            self.assertFalse(bad_enabled["ok"])
+            self.assertEqual(bad_enabled["error"]["code"], "invalid_request")
 
             empty = native_host.dispatch({"v": 1, "op": "config.update"}, directory=self.state)
             self.assertFalse(empty["ok"])

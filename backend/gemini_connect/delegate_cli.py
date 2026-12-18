@@ -138,6 +138,19 @@ def send_continue(page, task_id, project, *, ego):
         page.send_prompt(prompt, mention_app=False)
 
 
+def resolve_max_continues(directory, args) -> int:
+    """Explicit --max-continues wins; otherwise follow the shared auto_continue config."""
+    raw = getattr(args, "max_continues", None)
+    if raw is not None:
+        return max(0, int(raw))
+    from .config import load_config
+
+    cfg = load_config(directory)
+    if not cfg["auto_continue"]:
+        return 0
+    return max(1, int(cfg["auto_continue_max"]))
+
+
 def _enqueue_options(args):
     return dict(title=args.title or "", ttl=max(600.0, float(args.timeout) + 300.0),
                 acceptance=list(args.acceptance or []), acceptance_timeout_sec=int(args.acceptance_timeout or 180),
@@ -160,7 +173,8 @@ def run_delegate(directory: Path, args) -> int:
     if not projects_path.is_file():
         return _error(EXIT_LOCAL_ERROR, "state_not_initialized", "Run `gemini-connect init` first.", as_json)
     ego = args.browser == "ego"
-    if getattr(args, "max_continues", 3) < 0:
+    raw_max_continues = getattr(args, "max_continues", None)
+    if raw_max_continues is not None and raw_max_continues < 0:
         return _error(EXIT_LOCAL_ERROR, "invalid_options", "--max-continues must be >= 0.", as_json)
     from .delegate_receipt_cli import receipt_mode, run_receipt
 
@@ -287,7 +301,7 @@ def run_delegate(directory: Path, args) -> int:
         send_trigger(page, task["task_id"], project, ego=bool(ego_page))
         chat_url = page.chat_url()
 
-        max_continues = max(0, int(getattr(args, "max_continues", 3)))
+        max_continues = resolve_max_continues(directory, args)
         continues_used = 0
         grace_budget = Budget().grace
         grace_deadline = None

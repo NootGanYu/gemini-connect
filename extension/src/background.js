@@ -20,6 +20,7 @@ import {
   setDefaultWorkspace,
   setLanguage,
   stopCall,
+  updateConfig,
 } from "./api.js";
 
 const ext = globalThis.browser ?? globalThis.chrome;
@@ -245,6 +246,11 @@ async function handleOperation(message, sender) {
       return cancelNote(message.id);
     case "prefs.setLanguage":
       return setLanguage(message.lang);
+    case "config.update":
+      return updateConfig({
+        auto_continue: message.auto_continue,
+        auto_continue_max: message.auto_continue_max,
+      });
     case "update.check":
       return checkRepoUpdate({ force: Boolean(message.force) });
     case "sidebar.open":

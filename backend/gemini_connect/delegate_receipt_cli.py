@@ -41,12 +41,13 @@ def receipt_mode(args):
         return False
     required = _REQUIRED.get(action, set())
     allowed = required | ({'parent_request_id'} if action == 'prepare' else set())
+    max_continues = getattr(args, 'max_continues', None)
     if (not eligible or args.force or args.app_name is not None or args.fresh_tab or args.new_chat
-            or getattr(args, 'max_continues', 3) < 0
+            or (max_continues is not None and max_continues < 0)
             or not required <= fields <= allowed
             or (action and (args.wait or args.title or args.acceptance or args.timeout != 900
                             or args.acceptance_timeout != 180 or args.max_acceptance_attempts != 3
-                            or getattr(args, 'max_continues', 3) != 3))
+                            or (max_continues is not None and max_continues != 3)))
             or (action == 'prepare' and args.request_id is not None)
             or (action and action != 'prepare' and not args.request_id)
             or ((action or args.request_id is not None) and not args.session_id)
@@ -103,7 +104,7 @@ def _dispatch(book, args, directory, page, prompt, handle, started):
     if parallel and read_json(directory / 'runtime.json', {}).get('parallelDelegation') != 1:
         raise DelegationError('service_upgrade_required', '请先升级后台服务并刷新 Gemini 工具列表。')
     waiting_for_user = False
-    max_continues = max(0, int(getattr(args, 'max_continues', 3)))
+    max_continues = cli.resolve_max_continues(directory, args)
     continues_used = 0
     turn_started_wall = time.time()
     watch = None

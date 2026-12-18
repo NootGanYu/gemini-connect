@@ -168,6 +168,40 @@ class DelegateCdpContinueTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertEqual(payload.get("reason"), "invalid_options")
 
+    def test_cdp_follows_shared_auto_continue_config_when_flag_omitted(self):
+        from gemini_connect.config import save_config
+
+        claimed = {}
+
+        def step_with_progress(page):
+            if "task" not in claimed:
+                task = self.bus.list_recent()[0]
+                claimed["task"] = self._claim_and_record_tool(task["task_id"], record_tool=True)
+            else:
+                with self.store.tx() as db:
+                    self.store.event(db, None, self.cid, "demo", "read_file", "succeeded", "more")
+            page.page_ended = True
+            return None
+
+        # Config default enabled -> one continue with max=1 then grace_timeout
+        save_config(self.state, {"auto_continue": True, "auto_continue_max": 1})
+        page1 = _FakeCdpDelegatePage([step_with_progress, step_with_progress])
+        with patch("gemini_connect.delegate_cli.Budget") as mock_budget:
+            mock_budget.return_value.grace = 0.05
+            code1, payload1 = self._run_cdp(page1)
+        self.assertEqual(payload1["status"], "timed_out")
+        self.assertEqual(len(page1.sent_prompts), 2)
+
+        # Config disabled -> no continue even without explicit flag
+        claimed.clear()
+        save_config(self.state, {"auto_continue": False, "auto_continue_max": 5})
+        page2 = _FakeCdpDelegatePage([step_with_progress])
+        with patch("gemini_connect.delegate_cli.Budget") as mock_budget:
+            mock_budget.return_value.grace = 0.05
+            code2, payload2 = self._run_cdp(page2)
+        self.assertEqual(payload2["status"], "timed_out")
+        self.assertEqual(len(page2.sent_prompts), 1)
+
     def test_cdp_ignores_policy_save_and_pending_as_tool_progress(self):
         def step1(page):
             task = self.bus.list_recent()[0]

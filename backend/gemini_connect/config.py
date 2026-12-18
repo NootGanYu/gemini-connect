@@ -55,6 +55,7 @@ PROXY_MODES = ("none", "cloudflare_quick", "cloudflare_named", "self_hosted")
 ORIGIN_REQUIRED_PROXY_MODES = ("cloudflare_named", "self_hosted")
 WEB_FILE_CARDS_MODES = ("auto", "on", "off")
 LOCAL_CLI_APPROVAL_MODES = ("delegate_cli", "desktop_approval")
+AUTO_CONTINUE_MAX_RANGE = (1, 20)
 
 TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]{32,512}$")
 
@@ -67,6 +68,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "tunnel_token": "",
     "web_file_cards": "auto",
     "local_cli_approval": "delegate_cli",
+    "auto_continue": True,
+    "auto_continue_max": 3,
 }
 
 
@@ -191,6 +194,29 @@ def validate_config(raw: Mapping[str, Any] | None, *, strict: bool = True) -> di
     else:
         local_cli_approval = DEFAULT_CONFIG["local_cli_approval"]
 
+    raw_auto = raw.get("auto_continue", DEFAULT_CONFIG["auto_continue"])
+    if isinstance(raw_auto, bool):
+        auto_continue = raw_auto
+    elif strict:
+        raise ValueError("auto_continue must be a boolean.")
+    else:
+        auto_continue = DEFAULT_CONFIG["auto_continue"]
+
+    min_auto_max, max_auto_max = AUTO_CONTINUE_MAX_RANGE
+    raw_auto_max = raw.get("auto_continue_max", DEFAULT_CONFIG["auto_continue_max"])
+    if (
+        isinstance(raw_auto_max, int)
+        and not isinstance(raw_auto_max, bool)
+        and min_auto_max <= raw_auto_max <= max_auto_max
+    ):
+        auto_continue_max = raw_auto_max
+    elif strict:
+        raise ValueError(
+            f"auto_continue_max must be an integer between {min_auto_max} and {max_auto_max}."
+        )
+    else:
+        auto_continue_max = DEFAULT_CONFIG["auto_continue_max"]
+
     return {
         "local_port": local_port,
         "remote_enabled": remote_enabled,
@@ -200,6 +226,8 @@ def validate_config(raw: Mapping[str, Any] | None, *, strict: bool = True) -> di
         "tunnel_token": tunnel_token,
         "web_file_cards": web_file_cards,
         "local_cli_approval": local_cli_approval,
+        "auto_continue": auto_continue,
+        "auto_continue_max": auto_continue_max,
     }
 
 
@@ -282,6 +310,8 @@ def safe_config_view(cfg: Mapping[str, Any]) -> dict[str, Any]:
         "has_tunnel_token": has_token,
         "web_file_cards": cfg.get("web_file_cards", DEFAULT_CONFIG["web_file_cards"]),
         "local_cli_approval": cfg.get("local_cli_approval", DEFAULT_CONFIG["local_cli_approval"]),
+        "auto_continue": cfg.get("auto_continue", DEFAULT_CONFIG["auto_continue"]),
+        "auto_continue_max": cfg.get("auto_continue_max", DEFAULT_CONFIG["auto_continue_max"]),
     }
 
 

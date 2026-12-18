@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 from . import autostart as autostart_mod
 from . import cli_integration, native_host, proxy_wizard
 from .config import (
+    AUTO_CONTINUE_MAX_RANGE,
     DEFAULT_CONFIG,
     LOCAL_CLI_APPROVAL_MODES,
     PROXY_MODES,
@@ -323,6 +324,16 @@ def normalize_service_config_patch(
         merged["local_cli_approval"] = src["local_cli_approval"]
     elif "localCliApproval" in src:
         merged["local_cli_approval"] = src["localCliApproval"]
+
+    if "auto_continue" in src:
+        merged["auto_continue"] = src["auto_continue"]
+    elif "autoContinue" in src:
+        merged["auto_continue"] = src["autoContinue"]
+
+    if "auto_continue_max" in src:
+        merged["auto_continue_max"] = src["auto_continue_max"]
+    elif "autoContinueMax" in src:
+        merged["auto_continue_max"] = src["autoContinueMax"]
 
     has_explicit_proxy = "proxy_mode" in src or "proxyMode" in src
     has_explicit_remote = "remote_enabled" in src or "remoteEnabled" in src
@@ -1312,6 +1323,8 @@ class DesktopBridgeApi:
             "localChannel": local_channel,
             "remoteChannel": remote_channel,
             "webFileCards": web_file_cards,
+            "autoContinue": bool(cfg["auto_continue"]),
+            "autoContinueMax": int(cfg["auto_continue_max"]),
             "config": safe_config_view(cfg),
             "mode": mode,
             "lifecycle": lifecycle,
@@ -1366,6 +1379,35 @@ class DesktopBridgeApi:
         return {
             "ok": True,
             "webFileCards": saved["web_file_cards"],
+            "config": safe_config_view(saved),
+        }
+
+    def set_auto_continue(self, enabled: bool) -> dict:
+        if not isinstance(enabled, bool):
+            return {"ok": False, "error": "auto_continue must be a boolean."}
+        try:
+            saved = save_config(self.directory, {"auto_continue": enabled})
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {
+            "ok": True,
+            "autoContinue": saved["auto_continue"],
+            "autoContinueMax": saved["auto_continue_max"],
+            "config": safe_config_view(saved),
+        }
+
+    def set_auto_continue_max(self, value: int) -> dict:
+        low, high = AUTO_CONTINUE_MAX_RANGE
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            return {"ok": False, "error": f"auto_continue_max must be an integer between {low} and {high}."}
+        try:
+            saved = save_config(self.directory, {"auto_continue_max": value})
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {
+            "ok": True,
+            "autoContinue": saved["auto_continue"],
+            "autoContinueMax": saved["auto_continue_max"],
             "config": safe_config_view(saved),
         }
 

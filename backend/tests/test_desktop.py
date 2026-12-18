@@ -1688,6 +1688,8 @@ class DesktopBridgeApiV2Tests(unittest.TestCase):
                 self.assertFalse(info["remoteChannel"]["hasSecretToken"])
                 self.assertFalse(info["remoteChannel"]["oauthPairingAllowed"])
                 self.assertEqual(info["webFileCards"], "auto")
+                self.assertTrue(info["autoContinue"])
+                self.assertEqual(info["autoContinueMax"], 3)
                 self.assertEqual(info["cliIntegration"]["status"], "not_configured")
                 self.assertEqual(info["autostart"]["status"], "not_installed")
                 self.assertTrue(info["cloudflared"]["installed"])
@@ -1756,6 +1758,20 @@ class DesktopBridgeApiV2Tests(unittest.TestCase):
             self.assertEqual(r2["webFileCards"], "off")
             self.assertEqual(gc_config.load_config(state)["web_file_cards"], "off")
             self.assertFalse(api.set_web_file_cards("invalid")["ok"])
+
+            # Auto-continue toggle and max rounds
+            r3 = api.set_auto_continue(False)
+            self.assertTrue(r3["ok"], r3)
+            self.assertFalse(r3["autoContinue"])
+            self.assertEqual(r3["autoContinueMax"], 3)
+            self.assertFalse(gc_config.load_config(state)["auto_continue"])
+            r4 = api.set_auto_continue_max(6)
+            self.assertTrue(r4["ok"], r4)
+            self.assertEqual(r4["autoContinueMax"], 6)
+            self.assertEqual(gc_config.load_config(state)["auto_continue_max"], 6)
+            self.assertFalse(api.set_auto_continue("yes")["ok"])
+            for bad in (0, 21, True, "5"):
+                self.assertFalse(api.set_auto_continue_max(bad)["ok"], bad)
 
             # Rotate remote secret (auto + custom + invalid)
             self.assertTrue(

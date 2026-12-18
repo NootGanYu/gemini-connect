@@ -531,6 +531,11 @@ function buildScenarioState(scenarioId, options = {}) {
     mcpEndpoint,
     localChannel,
     webFileCards: options.webFileCards || "auto",
+    autoContinue: typeof options.autoContinue === "boolean" ? options.autoContinue : true,
+    autoContinueMax:
+      Number.isFinite(Number(options.autoContinueMax)) && Number(options.autoContinueMax) >= 1
+        ? Math.min(20, Math.trunc(Number(options.autoContinueMax)))
+        : 3,
     permissionPresets: clone(DEFAULT_PRESET_METADATA),
     ownerNotes: [],
     activeCalls: clone(options.activeCalls || []),
@@ -936,6 +941,8 @@ export class MockWorkbenchBackend {
         oauthPairingAllowed: oauthAllowed,
       },
       webFileCards: dash?.webFileCards || "auto",
+      autoContinue: typeof dash?.autoContinue === "boolean" ? dash.autoContinue : true,
+      autoContinueMax: Number.isFinite(Number(dash?.autoContinueMax)) ? Number(dash.autoContinueMax) : 3,
       config: {
         local_port: meta.configuredLocalPort ?? null,
         remote_enabled: remoteEnabled,
@@ -945,6 +952,8 @@ export class MockWorkbenchBackend {
         has_tunnel_token: Boolean(meta.hasTunnelToken),
         web_file_cards: dash?.webFileCards || "auto",
         local_cli_approval: localChannel.approvalMode,
+        auto_continue: typeof dash?.autoContinue === "boolean" ? dash.autoContinue : true,
+        auto_continue_max: Number.isFinite(Number(dash?.autoContinueMax)) ? Number(dash.autoContinueMax) : 3,
       },
       lifecycle: meta.lifecycle,
       canControlService: meta.canControlService,
@@ -1015,9 +1024,24 @@ export class MockWorkbenchBackend {
       }
       dash.webFileCards = patch.web_file_cards;
     }
+    if (patch.auto_continue !== undefined) {
+      if (typeof patch.auto_continue !== "boolean") {
+        throw makeErr("invalid_request", "Invalid auto_continue");
+      }
+      dash.autoContinue = patch.auto_continue;
+    }
+    if (patch.auto_continue_max !== undefined) {
+      const max = patch.auto_continue_max;
+      if (typeof max !== "number" || !Number.isInteger(max) || max < 1 || max > 20) {
+        throw makeErr("invalid_request", "Invalid auto_continue_max");
+      }
+      dash.autoContinueMax = max;
+    }
     return {
       localCliApproval: dash.localChannel?.approvalMode || "delegate_cli",
       webFileCards: dash.webFileCards || "auto",
+      autoContinue: typeof dash.autoContinue === "boolean" ? dash.autoContinue : true,
+      autoContinueMax: Number.isFinite(Number(dash.autoContinueMax)) ? Number(dash.autoContinueMax) : 3,
     };
   }
 

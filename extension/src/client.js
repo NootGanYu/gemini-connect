@@ -52,6 +52,17 @@ export function normalizeDashboard(raw) {
     mcpEndpoint: typeof raw?.mcpEndpoint === "string" ? raw.mcpEndpoint : (raw?.service?.mcpEndpoint ?? ""),
     localChannel: raw?.localChannel ?? raw?.service?.localChannel ?? null,
     webFileCards: raw?.webFileCards ?? raw?.service?.webFileCards ?? "auto",
+    autoContinue:
+      typeof raw?.autoContinue === "boolean"
+        ? raw.autoContinue
+        : typeof raw?.service?.autoContinue === "boolean"
+          ? raw.service.autoContinue
+          : true,
+    autoContinueMax: (() => {
+      const value = raw?.autoContinueMax ?? raw?.service?.autoContinueMax;
+      const num = Number(value);
+      return Number.isFinite(num) ? Math.min(20, Math.max(1, Math.trunc(num))) : 3;
+    })(),
     permissionPresets: Array.isArray(raw?.permissionPresets) ? raw.permissionPresets : [],
     registry: raw?.registry ?? "unavailable",
     capabilities: raw?.capabilities ?? {},

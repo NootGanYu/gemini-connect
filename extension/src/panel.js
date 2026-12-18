@@ -1044,6 +1044,44 @@ export function createConsoleController({
       }
     },
 
+    async onSetAutoContinue(enabled) {
+      if (state.configBusy) return;
+      state.configBusy = true;
+      renderAll();
+      try {
+        if (typeof backend.updateConfig === "function") {
+          await backend.updateConfig({ auto_continue: Boolean(enabled) });
+        }
+        showToast(t("connect.autoContinueSaved"));
+        await refreshAll(false, true);
+      } catch (err) {
+        showToast(err?.message || t("connect.autoContinueFailed"), "error");
+      } finally {
+        state.configBusy = false;
+        renderAll();
+      }
+    },
+
+    async onSetAutoContinueMax(value) {
+      if (state.configBusy) return;
+      const max = Number(value);
+      if (!Number.isInteger(max) || max < 1 || max > 20) return;
+      state.configBusy = true;
+      renderAll();
+      try {
+        if (typeof backend.updateConfig === "function") {
+          await backend.updateConfig({ auto_continue_max: max });
+        }
+        showToast(t("connect.autoContinueSaved"));
+        await refreshAll(false, true);
+      } catch (err) {
+        showToast(err?.message || t("connect.autoContinueFailed"), "error");
+      } finally {
+        state.configBusy = false;
+        renderAll();
+      }
+    },
+
     async onRotateRemoteSecret() {
       if (state.rotateBusy) return;
       const ask = confirmFn || (typeof globalThis.confirm === "function" ? globalThis.confirm : null);

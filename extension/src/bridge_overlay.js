@@ -1457,6 +1457,9 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
 
 .gc-switch-info { min-width: 0; }
 .gc-switch-title { font-size: 12.5px; font-weight: 540; color: var(--ink); }
+.gc-switch-desc { margin-top: 2px; font-size: 11px; color: var(--ink-muted); line-height: 1.4; }
+.gc-auto-continue-controls { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.gc-auto-continue-max { padding: 3px 6px; }
 
 .gc-risk-tip {
   padding: 10px 12px;
@@ -4853,6 +4856,66 @@ export function extractRevealableLocalPath(
   return null;
 }
 
+// 识别模型在单轮工具调用预算耗尽时发出的「请回复继续」提示（返回 zh / en，不匹配返回 null）。
+export function detectAutoContinueCue(text) {
+  const raw = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!raw) return null;
+  if (
+    /(?:回复|输入|发送|键入)\s*[「『“"'‘]?\s*继续/.test(raw) ||
+    /说\s*[「『“"'‘]\s*继续\s*[」』”"'’]/.test(raw)
+  ) {
+    return "zh";
+  }
+  if (
+    /\b(?:reply|respond|type|send|say|enter)\s+(?:(?:with|by)\s+)?(?:(?:the\s+)?word\s+)?[“"'‘:]?\s*continue\b/i.test(
+      raw
+    )
+  ) {
+    return "en";
+  }
+  return null;
+}
+
+// 自动续跑：默认开启；最多轮数限制在 1-20（与后端 config.auto_continue_max 校验一致）。
+export function resolveAutoContinuePolicy(dash) {
+  const enabled = typeof dash?.autoContinue === "boolean" ? dash.autoContinue : true;
+  const numeric = Number(dash?.autoContinueMax ?? 3);
+  const max = Number.isFinite(numeric) ? Math.min(20, Math.max(1, Math.trunc(numeric))) : 3;
+  return { enabled, max };
+}
+
+// 纯决策：是否在本轮结束后自动发送「继续」。返回 action=continue / limit / settle / wait / skip。
+export function planAutoContinue({
+  enabled,
+  max,
+  used = 0,
+  chatPath = "/app/chat",
+  generating = false,
+  turnGenerating = false,
+  turnSettled = true,
+  sending = false,
+  blocked = false,
+  delegateChat = false,
+  draftText = "",
+  usedMcp = false,
+  cue = null,
+  attempts = 0,
+  maxAttempts = 2,
+} = {}) {
+  if (turnSettled || turnGenerating || generating) return { action: "skip" };
+  if (!/^\/(?:u\/\d+\/)?app\/[\w-]+\/?$/.test(String(chatPath))) return { action: "skip" };
+  if (!enabled) return { action: "skip" };
+  if (sending || blocked) return { action: "wait" };
+  if (delegateChat || String(draftText || "").trim().length > 0 || !usedMcp || !cue) {
+    return { action: "settle" };
+  }
+  const limit = Number.isFinite(Number(max)) ? Math.min(20, Math.max(1, Math.trunc(Number(max)))) : 3;
+  const count = Number.isFinite(Number(used)) ? Number(used) : 0;
+  if (count >= limit) return { action: "limit", max: limit };
+  if (Number(attempts) >= Number(maxAttempts)) return { action: "settle" };
+  return { action: "continue", prompt: cue === "en" ? "Continue" : "继续", max: limit };
+}
+
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 25000;
 
 export function mountGeminiConnectOverlay({
@@ -4962,6 +5025,20 @@ export function mountGeminiConnectOverlay({
     updateInfo: null,
     updateChecking: false,
     dismissedUpdateVersion: "",
+    // 自动续跑：工具调用达上限时在同一会话自动续发「继续」（按会话路径计数）
+    autoContinueCounts: new Map(),
+    autoContinueTimer: null,
+    autoContinueSending: false,
+    autoContinueConfigBusy: false,
+    turnGenerating: false,
+    turnSawGenerating: false,
+    turnUserCount: 0,
+    turnStartWall: 0,
+    turnEndedAt: 0,
+    turnUsedMcp: false,
+    turnAutoAttempts: 0,
+    turnSettled: true,
+    lastMcpActivityAt: 0,
     toast: null,
   };
 
@@ -8096,6 +8173,61 @@ export function mountGeminiConnectOverlay({
           ])
         );
 
+        // 2B. 自动续跑开关与最大轮数：工具调用达上限时自动续发「继续」（任意网页聊天都生效）
+        const autoContinuePolicy = resolveAutoContinuePolicy(dash);
+        const autoContinueToggle = el("button", {
+          type: "button",
+          class: "gc-toggle-pill",
+          role: "switch",
+          "aria-checked": String(autoContinuePolicy.enabled),
+          "aria-label": tr("overlay.autoContinueLabel"),
+          "data-action": "auto-continue-toggle",
+          disabled: state.autoContinueConfigBusy,
+        });
+        autoContinueToggle.addEventListener("click", () => {
+          updateAutoContinueConfig({ auto_continue: !autoContinuePolicy.enabled });
+        });
+        const autoContinueMax = el("select", {
+          class: "gc-select gc-auto-continue-max",
+          "aria-label": tr("overlay.autoContinueMaxAria"),
+          "data-field": "auto-continue-max",
+          disabled: state.autoContinueConfigBusy,
+        });
+        const maxOptions = [...new Set([1, 2, 3, 5, 8, 10, autoContinuePolicy.max])].sort((a, b) => a - b);
+        for (const n of maxOptions) {
+          const opt = el("option", { value: String(n), text: `${n}` });
+          if (n === autoContinuePolicy.max) opt.selected = true;
+          autoContinueMax.append(opt);
+        }
+        autoContinueMax.value = String(autoContinuePolicy.max);
+        autoContinueMax.addEventListener("change", () => {
+          const next = Number(autoContinueMax.value);
+          if (Number.isInteger(next) && next >= 1 && next <= 20) {
+            updateAutoContinueConfig({ auto_continue_max: next });
+          }
+        });
+        body.append(
+          el("div", {
+            class: "gc-switch-row",
+            "data-on": String(autoContinuePolicy.enabled),
+            "data-section": "auto-continue",
+          }, [
+            el("div", { class: "gc-switch-left" }, [
+              el("span", { class: "gc-icon-badge", "data-tone": autoContinuePolicy.enabled ? "cobalt" : "neutral" }, [
+                svgIcon("bolt", 13),
+              ]),
+              el("div", { class: "gc-switch-info" }, [
+                el("div", { class: "gc-switch-title", text: tr("overlay.autoContinueLabel") }),
+                el("div", {
+                  class: "gc-switch-desc",
+                  text: tr("overlay.autoContinueDesc", { max: autoContinuePolicy.max }),
+                }),
+              ]),
+            ]),
+            el("div", { class: "gc-auto-continue-controls" }, [autoContinueToggle, autoContinueMax]),
+          ])
+        );
+
         if (state.policySaveState === "error") {
           const errRow = el(
             "div",
@@ -9097,14 +9229,30 @@ export function mountGeminiConnectOverlay({
     }, Math.max(0, until - now) + 60);
   }
 
+  function noteMcpActivity() {
+    state.lastMcpActivityAt = Date.now();
+  }
+
+  function noteDomMcpActivity() {
+    state.lastMcpActivityAt = Date.now();
+    if (!state.turnSettled) state.turnUsedMcp = true;
+  }
+
   function isGeminiGenerating(doc) {
-    for (const sel of [
-      'button[aria-label*="Stop" i]',
-      'button[aria-label*="停止"]',
-      'model-response[aria-busy="true"]',
-    ]) {
-      const node = doc.querySelector(sel);
-      if (node && isVisibleRect(node.getBoundingClientRect(), 8, 8)) return true;
+    const buttons = doc?.querySelectorAll ? doc.querySelectorAll("button") : [];
+    for (const btn of buttons) {
+      const aria = String(btn.getAttribute?.("aria-label") || "");
+      if (/stop/i.test(aria) || aria.includes("停止")) {
+        const rect = btn.getBoundingClientRect?.();
+        if (rect && isVisibleRect(rect, 8, 8)) return true;
+      }
+    }
+    const responses = doc?.querySelectorAll ? doc.querySelectorAll("model-response") : [];
+    for (const resp of responses) {
+      if (resp.getAttribute?.("aria-busy") === "true") {
+        const rect = resp.getBoundingClientRect?.();
+        if (rect && isVisibleRect(rect, 8, 8)) return true;
+      }
     }
     return false;
   }
@@ -9150,7 +9298,325 @@ export function mountGeminiConnectOverlay({
       state.domMcpCalling = calling;
       renderBottom();
     }
+    if (calling) noteDomMcpActivity();
     return generating || calling;
+  }
+
+  const AUTO_CONTINUE_SETTLE_MS = 1200;
+
+  function getChatUserTurns(doc) {
+    if (!doc?.querySelectorAll) return [];
+    const primary = [...doc.querySelectorAll("user-query")];
+    if (primary.length > 0) return primary;
+    return [...doc.querySelectorAll('[data-message-author-role="user"]')];
+  }
+
+  function findLastModelReplyText(doc) {
+    if (!doc?.querySelectorAll) return "";
+    const replies = [...doc.querySelectorAll("model-response")];
+    if (replies.length === 0) return "";
+    return String(replies[replies.length - 1]?.textContent || "").trim();
+  }
+
+  function hasBlockingDialog(doc) {
+    if (!doc?.querySelectorAll) return false;
+    for (const node of doc.querySelectorAll("dialog")) {
+      if (node.hasAttribute?.("open")) return true;
+    }
+    for (const sel of ['[role="dialog"]', '[role="alertdialog"]', '[aria-modal="true"]']) {
+      for (const node of doc.querySelectorAll(sel)) {
+        if (isVisibleRect(node.getBoundingClientRect?.(), 40, 30)) return true;
+      }
+    }
+    return false;
+  }
+
+  function findAutoContinueSendButton(doc, pillEl) {
+    const scopes = pillEl && pillEl.isConnected ? [pillEl, doc] : [doc];
+    for (const scope of scopes) {
+      const buttons = scope?.querySelectorAll ? scope.querySelectorAll("button") : [];
+      for (const btn of buttons) {
+        if (btn.closest?.("[data-gemini-connect-host]")) continue;
+        const aria = String(btn.getAttribute?.("aria-label") || "").trim();
+        const testId = String(btn.getAttribute?.("data-test-id") || "");
+        const cls = String(btn.className || "");
+        const label = `${aria} ${String(btn.textContent || "").trim()}`.toLowerCase();
+        const isSend =
+          /^(?:send|发送)(?:\s*(?:message|消息))?$/i.test(aria) ||
+          testId === "send-button" ||
+          /\bsend-button\b/.test(cls) ||
+          (label.includes("send") && !label.includes("feedback"));
+        if (!isSend) continue;
+        if (btn.disabled || btn.getAttribute?.("aria-disabled") === "true") continue;
+        const rect = btn.getBoundingClientRect?.();
+        if (rect && rect.width === 0 && rect.height === 0 && !btn.hasAttribute?.("data-gc-test-visible")) {
+          continue;
+        }
+        return btn;
+      }
+    }
+    return null;
+  }
+
+  function rollbackAutoContinueDraft(editor, chatPath, text, connName = "") {
+    if (destroyed || (location.pathname || "/") !== chatPath) return;
+    const liveEditor =
+      findComposerEditor(document, cachedFound?.pill || findComposerPill(document)?.pill || null) || editor;
+    if (!liveEditor) return;
+    const current = getEditorPlainText(liveEditor).replace(/[\u200b-\u200d\ufeff]/g, "");
+    const hasOurText = Boolean(text) && current.includes(text);
+    const hasOurConnector = Boolean(connName) && hasConnectorMentionInEditor(liveEditor, connName);
+    if (!hasOurText && !hasOurConnector) return;
+    clearEditorContent(liveEditor, document);
+  }
+
+  async function sendAutoContinueMessage(text) {
+    const chatPath = location.pathname || "/";
+    if (state.autoContinueSending) return false;
+    const pillEl = cachedFound?.pill || findComposerPill(document)?.pill || null;
+    let editor = findComposerEditor(document, pillEl);
+    if (!editor) return false;
+    const initialDraft = getEditorPlainText(editor).replace(/[\u200b-\u200d\ufeff]/g, "");
+    if (initialDraft.trim().length > 0) return false;
+    state.autoContinueSending = true;
+    let connName = "";
+    let attempted = false;
+    try {
+      connName = effectiveConnectorName();
+      if (connName) {
+        const res = await activateGeminiConnector({ doc: document, pillEl, targetName: connName });
+        if (res?.status !== "activated" && res?.status !== "already_active") return false;
+        attempted = true;
+      }
+      if (destroyed || (location.pathname || "/") !== chatPath) return false;
+      const pillNow = cachedFound?.pill || findComposerPill(document)?.pill || pillEl;
+      editor = findComposerEditor(document, pillNow) || editor;
+      if (!editor) return false;
+      restoreEditorDraftText(editor, document, text, { afterChip: true });
+      attempted = true;
+      const drafted = getEditorPlainText(editor).replace(/[\u200b-\u200d\ufeff]/g, "");
+      if (!drafted.includes(text)) {
+        rollbackAutoContinueDraft(editor, chatPath, text, connName);
+        return false;
+      }
+      let sendBtn = null;
+      const deadline = Date.now() + 1800;
+      while (Date.now() < deadline) {
+        if (destroyed || (location.pathname || "/") !== chatPath) return false;
+        const pillWait = cachedFound?.pill || findComposerPill(document)?.pill || pillNow;
+        sendBtn = findAutoContinueSendButton(document, pillWait);
+        if (sendBtn) break;
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      }
+      if (!sendBtn) {
+        rollbackAutoContinueDraft(editor, chatPath, text, connName);
+        return false;
+      }
+      const beforeUserCount = getChatUserTurns(document).length;
+      dispatchSafeClick(sendBtn);
+      const verifyDeadline = Date.now() + 2500;
+      while (Date.now() < verifyDeadline) {
+        if (destroyed || (location.pathname || "/") !== chatPath) return false;
+        const livePill = cachedFound?.pill || findComposerPill(document)?.pill || null;
+        const liveEditor = findComposerEditor(document, livePill) || editor;
+        const draftNow = getEditorPlainText(liveEditor).replace(/[\u200b-\u200d\ufeff]/g, "");
+        if (
+          getChatUserTurns(document).length > beforeUserCount ||
+          draftNow.trim().length === 0 ||
+          isGeminiGenerating(document)
+        ) {
+          return true;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      }
+      rollbackAutoContinueDraft(editor, chatPath, text, connName);
+      return false;
+    } catch {
+      if (attempted) rollbackAutoContinueDraft(editor, chatPath, text, connName);
+      return false;
+    } finally {
+      setTimeout(() => {
+        state.autoContinueSending = false;
+      }, 900);
+    }
+  }
+
+  function resetAutoContinueChain(path = location.pathname || "/") {
+    if (path) state.autoContinueCounts.delete(path);
+  }
+
+  function scheduleAutoContinueCheck() {
+    clearTimeout(state.autoContinueTimer);
+    state.autoContinueTimer = setTimeout(() => {
+      state.autoContinueTimer = null;
+      evaluateAutoContinue().catch(() => {});
+    }, AUTO_CONTINUE_SETTLE_MS);
+  }
+
+  function syncAutoContinueWatch() {
+    if (destroyed) return;
+    const generating = isGeminiGenerating(document);
+    const userCount = getChatUserTurns(document).length;
+    if (generating) {
+      if (!state.turnGenerating) {
+        state.turnGenerating = true;
+        const sameTurn =
+          state.turnSawGenerating &&
+          userCount === state.turnUserCount &&
+          state.turnEndedAt > 0 &&
+          Date.now() - state.turnEndedAt < 20000 &&
+          !state.turnSettled;
+        if (!sameTurn) {
+          state.turnSawGenerating = true;
+          state.turnUserCount = userCount;
+          state.turnStartWall = Date.now();
+          state.turnEndedAt = 0;
+          state.turnUsedMcp = Boolean(state.domMcpCalling);
+          state.turnAutoAttempts = 0;
+          state.turnSettled = false;
+        }
+        clearTimeout(state.autoContinueTimer);
+        state.autoContinueTimer = null;
+      }
+      if (state.domMcpCalling) state.turnUsedMcp = true;
+      return;
+    }
+    if (state.turnGenerating) {
+      state.turnGenerating = false;
+      state.turnEndedAt = Date.now();
+      if (state.domMcpCalling) state.turnUsedMcp = true;
+      scheduleAutoContinueCheck();
+      return;
+    }
+    if (!state.turnSettled && !state.autoContinueTimer && !state.autoContinueSending) {
+      scheduleAutoContinueCheck();
+    }
+  }
+
+  async function evaluateAutoContinue() {
+    if (destroyed) return;
+    const chatPath = location.pathname || "/";
+    if (!/^\/(?:u\/\d+\/)?app\/[\w-]+\/?$/.test(chatPath)) {
+      state.turnSettled = true;
+      return;
+    }
+    const { enabled, max } = resolveAutoContinuePolicy(state.dashboard);
+    if (!enabled) {
+      state.turnSettled = true;
+      return;
+    }
+    const userTurns = getChatUserTurns(document);
+    const lastUserText = userTurns.length ? String(userTurns[userTurns.length - 1]?.textContent || "") : "";
+    const delegateChat = /get_pending_task|report_task_done|task_id="gc_/.test(lastUserText);
+    const pillEl = cachedFound?.pill || findComposerPill(document)?.pill || null;
+    const editor = findComposerEditor(document, pillEl);
+    const draftText = editor
+      ? getEditorPlainText(editor).replace(/[\u200b-\u200d\ufeff]/g, "")
+      : "";
+    const blocked =
+      state.detectedConsentCards.length > 0 ||
+      activeApprovals().length > 0 ||
+      hasBlockingDialog(document) ||
+      !editor;
+    const chatUsesConnector =
+      !isHomeUrlPath(chatPath) &&
+      (state.activatedChatPaths.has(chatPath) ||
+        Boolean(state.connectorDraftActive) ||
+        hasSentConnectorInChat(document, effectiveConnectorName()));
+    const dashboardMcpEvidence =
+      state.lastMcpActivityAt > 0 &&
+      state.lastMcpActivityAt >= state.turnStartWall - 1500 &&
+      chatUsesConnector;
+    const usedMcp = state.turnUsedMcp || dashboardMcpEvidence;
+    const cue = detectAutoContinueCue(findLastModelReplyText(document));
+    const used = state.autoContinueCounts.get(chatPath) || 0;
+    const plan = planAutoContinue({
+      enabled,
+      max,
+      used,
+      chatPath,
+      generating: isGeminiGenerating(document),
+      turnGenerating: state.turnGenerating,
+      turnSettled: state.turnSettled,
+      sending: state.autoContinueSending,
+      blocked,
+      delegateChat,
+      draftText,
+      usedMcp,
+      cue,
+      attempts: state.turnAutoAttempts,
+      maxAttempts: 2,
+    });
+    if (plan.action === "skip" || plan.action === "wait") return;
+    if (plan.action === "settle") {
+      state.turnSettled = true;
+      return;
+    }
+    if (plan.action === "limit") {
+      state.turnSettled = true;
+      showToast(tr("overlay.toastAutoContinueLimit", { max: plan.max }), "info");
+      return;
+    }
+    state.turnSettled = true;
+    state.turnAutoAttempts += 1;
+    const ok = await sendAutoContinueMessage(plan.prompt);
+    if (!ok) {
+      showToast(tr("overlay.toastAutoContinueFailed"), "error");
+      if (state.turnAutoAttempts < 2 && !destroyed) {
+        state.turnSettled = false;
+        if (!state.autoContinueTimer) scheduleAutoContinueCheck();
+      }
+      return;
+    }
+    state.autoContinueCounts.set(chatPath, used + 1);
+    if (state.autoContinueCounts.size > 50) {
+      for (const key of state.autoContinueCounts.keys()) {
+        if (key !== chatPath) {
+          state.autoContinueCounts.delete(key);
+          break;
+        }
+      }
+    }
+    showToast(tr("overlay.toastAutoContinued", { count: used + 1, max: plan.max }), "ok");
+  }
+
+  async function updateAutoContinueConfig(patch) {
+    if (state.autoContinueConfigBusy) return;
+    if (typeof transport.updateConfig !== "function") {
+      showToast(tr("overlay.toastAutoContinueFailed"), "error");
+      return;
+    }
+    const payload = {};
+    if (patch.auto_continue !== undefined) payload.auto_continue = Boolean(patch.auto_continue);
+    if (patch.auto_continue_max !== undefined) {
+      const nextMax = Number(patch.auto_continue_max);
+      if (!Number.isInteger(nextMax) || nextMax < 1 || nextMax > 20) return;
+      payload.auto_continue_max = nextMax;
+    }
+    if (Object.keys(payload).length === 0) return;
+    state.autoContinueConfigBusy = true;
+    try {
+      const res = await transport.updateConfig(payload);
+      if (state.dashboard) {
+        if (payload.auto_continue !== undefined) {
+          state.dashboard.autoContinue =
+            typeof res?.autoContinue === "boolean" ? res.autoContinue : payload.auto_continue;
+        }
+        if (payload.auto_continue_max !== undefined) {
+          const savedMax = Number(res?.autoContinueMax);
+          state.dashboard.autoContinueMax = Number.isFinite(savedMax)
+            ? Math.min(20, Math.max(1, Math.trunc(savedMax)))
+            : payload.auto_continue_max;
+        }
+      }
+      showToast(tr("overlay.toastAutoContinueSaved"), "ok");
+    } catch (err) {
+      showToast(err?.message || tr("overlay.toastAutoContinueFailed"), "error");
+    } finally {
+      state.autoContinueConfigBusy = false;
+      renderTop();
+      renderBottom();
+    }
   }
 
   function getActiveMcpSignal() {
@@ -10291,6 +10757,12 @@ export function mountGeminiConnectOverlay({
       state.dashboard = dash;
       if (dash?.uiLanguage) syncLangFromDashboard(dash.uiLanguage);
       state.transportError = null;
+      if (
+        Array.isArray(dash?.activeCalls) &&
+        dash.activeCalls.some((call) => call && isCurrentSessionItem(call))
+      ) {
+        noteMcpActivity();
+      }
 
       const hasDashSummary =
         Object.prototype.hasOwnProperty.call(dash ?? {}, "lastToolCall") ||
@@ -10320,6 +10792,7 @@ export function mountGeminiConnectOverlay({
           state.lastToolCallSeeded = true;
         } else if (lt?.id && !state.seenToolCallIds.has(lt.id)) {
           state.seenToolCallIds.add(lt.id);
+          noteMcpActivity();
           if (lt.action !== "policy.save" && lt.action !== "policy_save") {
             const ageMs = lt.createdAt ? Date.now() - Date.parse(lt.createdAt) : 0;
             if (!Number.isFinite(ageMs) || ageMs < 20000) {
@@ -10343,7 +10816,10 @@ export function mountGeminiConnectOverlay({
           for (const x of freshActs) {
             if (!state.seenActivityIds.has(x.id)) {
               state.seenActivityIds.add(x.id);
-              if (!newestFresh && isCurrentSessionItem(x)) newestFresh = x;
+              if (isCurrentSessionItem(x)) {
+                noteMcpActivity();
+                if (!newestFresh) newestFresh = x;
+              }
             }
           }
           // 若后端尚未提供 lastToolCall，则用 activity 增量兜底点亮光晕
@@ -10435,6 +10911,7 @@ export function mountGeminiConnectOverlay({
       const inOverlay = path.some((n) => n === topHost || n === bottomHost);
       if (!inOverlay) {
         commitPendingDraftActivation();
+        if (!state.autoContinueSending && path.some(isEditableElement)) resetAutoContinueChain();
       }
       // 发送首条消息启动会话时，跟踪主内容区宽度变化
       scheduleTrack(620, true);
@@ -10495,6 +10972,12 @@ export function mountGeminiConnectOverlay({
         commitPendingDraftActivation();
       }
     }
+    if (clickedBtn && !state.autoContinueSending) {
+      const btnHint = `${clickedBtn.getAttribute?.("aria-label") || ""} ${clickedBtn.textContent || ""}`.toLowerCase();
+      if (btnHint.includes("send") || btnHint.includes("发送") || clickedBtn.className?.includes?.("send")) {
+        resetAutoContinueChain();
+      }
+    }
     if (state.allowMenuItemId || state.projectMenuOpen) {
       state.allowMenuItemId = null;
       state.projectMenuOpen = false;
@@ -10539,6 +11022,7 @@ export function mountGeminiConnectOverlay({
     scanRevealablePaths();
     scanFileCardBlocks();
     scanDomMcpActivity();
+    syncAutoContinueWatch();
     syncConnectorActiveState(true);
     if (transport.mode === "extension" && !state.loading) {
       refreshAll(false, true);
@@ -10646,6 +11130,7 @@ export function mountGeminiConnectOverlay({
       scanRevealablePaths();
       scanFileCardBlocks();
       scanDomMcpActivity();
+      syncAutoContinueWatch();
       syncConnectorActiveState(true);
     }, 260);
   });
@@ -10673,6 +11158,7 @@ export function mountGeminiConnectOverlay({
         if (!document.hidden && !state.loading && state.decidingIds.size === 0 && state.policySaveState !== "saving") {
           await refreshAll(false, true);
         }
+        syncAutoContinueWatch();
         scheduleLivePoll();
       }, delay);
     };
@@ -10726,6 +11212,8 @@ export function mountGeminiConnectOverlay({
     hijackStyle?.remove();
     clearInterval(pollTimer);
     clearInterval(routeWatchTimer);
+    clearTimeout(state.autoContinueTimer);
+    state.autoContinueTimer = null;
     stopHeartbeat();
     clearTimeout(liveTimer);
     clearTimeout(recentCallTimer);

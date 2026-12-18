@@ -1082,7 +1082,7 @@ def main(argv=None):
                           help="Server-side acceptance command; repeat for multiple checks")
     delegate.add_argument("--acceptance-timeout", type=int, default=180, help="Per acceptance command timeout")
     delegate.add_argument("--max-acceptance-attempts", type=int, default=3, help="Acceptance retry limit")
-    delegate.add_argument("--max-continues", type=int, default=3, help="Auto-continue limit when Gemini pauses at turn tool-call budget (0 disables)")
+    delegate.add_argument("--max-continues", type=int, default=None, help="Auto-continue limit when Gemini pauses at turn tool-call budget (default: config auto_continue_max; 0 disables)")
     delegate.add_argument("--force", action="store_true", help="Cancel an active task for the same project")
     delegate.add_argument("--fresh-tab", action="store_true", help="Always open a new Gemini tab instead of reusing the project tab")
     delegate.add_argument("--new-chat", action="store_true", help="Keep the project tab but start a fresh Gemini chat")

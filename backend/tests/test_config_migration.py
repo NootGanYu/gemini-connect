@@ -36,6 +36,8 @@ class UnifiedConfigTests(unittest.TestCase):
                 "tunnel_token": "",
                 "web_file_cards": "auto",
                 "local_cli_approval": "delegate_cli",
+                "auto_continue": True,
+                "auto_continue_max": 3,
             },
         )
         self.assertEqual(port_number(cfg["local_port"]), DEFAULT_PORT)
@@ -52,6 +54,8 @@ class UnifiedConfigTests(unittest.TestCase):
                 "origin": "https://mcp.example.com/",
                 "web_file_cards": "off",
                 "local_cli_approval": "desktop_approval",
+                "auto_continue": False,
+                "auto_continue_max": 5,
             },
         )
         self.assertEqual(saved["local_port"], 48123)
@@ -62,6 +66,8 @@ class UnifiedConfigTests(unittest.TestCase):
         self.assertEqual(saved["origin"], "https://mcp.example.com")
         self.assertEqual(saved["web_file_cards"], "off")
         self.assertEqual(saved["local_cli_approval"], "desktop_approval")
+        self.assertFalse(saved["auto_continue"])
+        self.assertEqual(saved["auto_continue_max"], 5)
 
         # Partial patch preserves existing fields
         patched = gc_config.save_config(self.state, {"web_file_cards": "on"})
@@ -94,6 +100,11 @@ class UnifiedConfigTests(unittest.TestCase):
             {"proxy_mode": "ngrok"},
             {"web_file_cards": "always"},
             {"local_cli_approval": "auto"},
+            {"auto_continue": "yes"},
+            {"auto_continue_max": 0},
+            {"auto_continue_max": 21},
+            {"auto_continue_max": True},
+            {"auto_continue_max": "3"},
             {"unknown_field": 123},
             # Origin required for cloudflare_named and self_hosted
             {"proxy_mode": "cloudflare_named", "origin": ""},

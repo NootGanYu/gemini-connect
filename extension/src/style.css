@@ -2010,6 +2010,79 @@ button:disabled {
   line-height: 1.45;
 }
 
+.auto-continue-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.auto-continue-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.auto-continue-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.auto-continue-max-label {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.auto-continue-max {
+  width: 52px;
+  padding: 4px 6px;
+  text-align: center;
+}
+
+.switch-btn {
+  position: relative;
+  flex: 0 0 auto;
+  width: 36px;
+  height: 20px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--code-bg);
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.switch-btn::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--ink-muted);
+  transition: transform 0.14s ease, background-color 0.14s ease;
+}
+
+.switch-btn[aria-checked="true"] {
+  background: var(--cobalt-soft);
+  border-color: var(--cobalt);
+}
+
+.switch-btn[aria-checked="true"]::after {
+  transform: translateX(16px);
+  background: var(--cobalt);
+}
+
+.switch-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .seg-control {
   display: grid;
   grid-auto-flow: column;

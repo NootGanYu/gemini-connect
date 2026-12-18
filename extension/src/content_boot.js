@@ -142,6 +142,12 @@
     setDismissedUpdateVersion: (value) => storageSetRaw(DISMISSED_UPDATE_KEY, String(value ?? "").trim()),
     openSidebar: () => sendOp("sidebar.open").catch(() => ({ opened: false })),
     setLanguage: (lang) => sendOp("prefs.setLanguage", { lang }),
+    updateConfig: (patch = {}) => {
+      const fields = {};
+      if (patch.auto_continue !== undefined) fields.auto_continue = patch.auto_continue;
+      if (patch.auto_continue_max !== undefined) fields.auto_continue_max = patch.auto_continue_max;
+      return sendOp("config.update", fields);
+    },
     getFileCardsEnabled: () => storageGetRaw(FILE_CARDS_ENABLED_KEY, true).then((v) => v !== false),
     setFileCardsEnabled: (value) => storageSetRaw(FILE_CARDS_ENABLED_KEY, Boolean(value)),
     onFileCardsEnabledChange: (listener) => storageOnChangeRaw(FILE_CARDS_ENABLED_KEY, (v) => listener(v !== false)),

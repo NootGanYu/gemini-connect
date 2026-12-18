@@ -135,6 +135,8 @@ export const updateConfig = (patch = {}) => {
   const payload = {};
   if (patch.local_cli_approval !== undefined) payload.local_cli_approval = patch.local_cli_approval;
   if (patch.web_file_cards !== undefined) payload.web_file_cards = patch.web_file_cards;
+  if (patch.auto_continue !== undefined) payload.auto_continue = patch.auto_continue;
+  if (patch.auto_continue_max !== undefined) payload.auto_continue_max = patch.auto_continue_max;
   return request("config.update", payload);
 };
 

@@ -33,6 +33,7 @@ import { TABS, createConsoleController } from "./src/panel.js";
 import {
   activateGeminiConnector,
   compareReleaseVersions,
+  detectAutoContinueCue,
   parseFileCardsBlock,
   deactivateGeminiConnector,
   extractConnectorMenuCandidates,
@@ -42,6 +43,8 @@ import {
   isCodeInModelReply,
   mountGeminiConnectOverlay,
   pickAutoWebConsentButton,
+  planAutoContinue,
+  resolveAutoContinuePolicy,
 } from "./src/bridge_overlay.js";
 
 // 轻量 DOM 模拟，用于无浏览器依赖快速回归 DOM 识别器逻辑
@@ -628,6 +631,143 @@ function makeDoc(...cards) {
   }
 }
 
+// 2J. 自动续跑：默认开启设置渲染、开关与参数更新、提示语识别与决策机
+{
+  assert.equal(
+    detectAutoContinueCue("由于单轮工具调用次数已达上限，回复「继续」即可接着完成剩余步骤："),
+    "zh",
+    "应识别中文回复继续提示"
+  );
+  assert.equal(detectAutoContinueCue("请回复继续"), "zh");
+  assert.equal(detectAutoContinueCue("请说“继续”"), "zh");
+  assert.equal(
+    detectAutoContinueCue('When the turn budget is hit, reply "Continue" to keep going.'),
+    "en",
+    "应识别英文回复 continue 提示"
+  );
+  assert.equal(detectAutoContinueCue("Type continue to resume."), "en");
+  assert.equal(detectAutoContinueCue('Please respond with "Continue".'), "en");
+  assert.equal(detectAutoContinueCue("任务已全部完成，改动摘要如下。"), null, "普通完成回复不得触发续跑");
+  assert.equal(detectAutoContinueCue("继续执行剩余步骤"), null, "无回复提示的正文不得触发续跑");
+  assert.equal(detectAutoContinueCue("这个版本会说明继续使用旧接口即可"), null, "含『说明』等普通词不得误判");
+  assert.equal(detectAutoContinueCue("This type of test will continue tomorrow"), null, "type 等普通词不得误判");
+  assert.equal(detectAutoContinueCue("点击“继续”按钮完成设置"), null, "无回复指令的引号继续不得误判");
+
+  assert.deepEqual(resolveAutoContinuePolicy({}), { enabled: true, max: 3 }, "未配置时应默认开启且最多 3 轮");
+  assert.deepEqual(resolveAutoContinuePolicy({ autoContinue: false, autoContinueMax: 8 }), { enabled: false, max: 8 });
+  assert.deepEqual(resolveAutoContinuePolicy({ autoContinueMax: 99 }), { enabled: true, max: 20 });
+
+  const basePlan = {
+    enabled: true,
+    max: 3,
+    used: 0,
+    chatPath: "/app/chat-1",
+    generating: false,
+    turnGenerating: false,
+    turnSettled: false,
+    sending: false,
+    blocked: false,
+    delegateChat: false,
+    draftText: "",
+    usedMcp: true,
+    cue: "zh",
+  };
+  assert.deepEqual(planAutoContinue(basePlan), { action: "continue", prompt: "继续", max: 3 });
+  assert.deepEqual(planAutoContinue({ ...basePlan, cue: "en" }), { action: "continue", prompt: "Continue", max: 3 });
+  assert.deepEqual(planAutoContinue({ ...basePlan, used: 3 }), { action: "limit", max: 3 });
+  assert.deepEqual(planAutoContinue({ ...basePlan, max: 2, used: 1 }).action, "continue");
+  assert.deepEqual(planAutoContinue({ ...basePlan, max: 2, used: 2 }), { action: "limit", max: 2 });
+  assert.deepEqual(planAutoContinue({ ...basePlan, enabled: false }), { action: "skip" });
+  assert.deepEqual(planAutoContinue({ ...basePlan, chatPath: "/" }), { action: "skip" });
+  assert.deepEqual(planAutoContinue({ ...basePlan, chatPath: "/app" }), { action: "skip" });
+  assert.deepEqual(planAutoContinue({ ...basePlan, generating: true }), { action: "skip" });
+  assert.deepEqual(planAutoContinue({ ...basePlan, turnGenerating: true }), { action: "skip" });
+  assert.deepEqual(planAutoContinue({ ...basePlan, turnSettled: true }), { action: "skip" });
+  assert.deepEqual(planAutoContinue({ ...basePlan, blocked: true }), { action: "wait" });
+  assert.deepEqual(planAutoContinue({ ...basePlan, sending: true }), { action: "wait" });
+  assert.deepEqual(planAutoContinue({ ...basePlan, delegateChat: true }), { action: "settle" });
+  assert.deepEqual(planAutoContinue({ ...basePlan, draftText: "用户正在打字" }), { action: "settle" });
+  assert.deepEqual(planAutoContinue({ ...basePlan, usedMcp: false }), { action: "settle" });
+  assert.deepEqual(planAutoContinue({ ...basePlan, cue: null }), { action: "settle" });
+  assert.deepEqual(planAutoContinue({ ...basePlan, attempts: 1 }), { action: "continue", prompt: "继续", max: 3 });
+  assert.deepEqual(planAutoContinue({ ...basePlan, attempts: 2 }), { action: "settle" }, "同一轮重试达上限后收口");
+  assert.deepEqual(planAutoContinue({ ...basePlan, attempts: 2, maxAttempts: 3 }), {
+    action: "continue",
+    prompt: "继续",
+    max: 3,
+  });
+
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => new MockElement(tag),
+    createTextNode: (text) => {
+      const node = new MockElement("#text");
+      node.textContent = text;
+      return node;
+    },
+  };
+  try {
+    const calls = [];
+    const rendered = new MockElement("div");
+    renderConnectPanel(
+      rendered,
+      {
+        isDesktop: true,
+        dashboard: {
+          service: { state: "ready" },
+          connectors: [],
+          localChannel: { port: 47645, approvalMode: "delegate_cli" },
+          webFileCards: "auto",
+          autoContinue: true,
+          autoContinueMax: 3,
+        },
+        desktopInfo: {
+          lifecycle: "running",
+          canControlService: false,
+          remoteEnabled: false,
+          mcpEndpoint: "",
+          proxyMode: "none",
+          authMode: "secret-url",
+          localChannel: { port: 47645, approvalMode: "delegate_cli" },
+          webFileCards: "auto",
+          autoContinue: true,
+          autoContinueMax: 3,
+          pendingLinks: 0,
+        },
+        serviceBusy: false,
+        configBusy: false,
+        autostartBusy: false,
+        oauthPairBusy: false,
+        oauthPairDraft: "",
+        rotateBusy: false,
+      },
+      {
+        onSetAutoContinue: (value) => calls.push(["enabled", value]),
+        onSetAutoContinueMax: (value) => calls.push(["max", value]),
+      }
+    );
+    const section = rendered.querySelector('[data-section="auto-continue"]');
+    assert.ok(section, "接入设置卡片应展示自动续跑区块");
+    const toggle = section.querySelector('[data-action="auto-continue-toggle"]');
+    assert.ok(toggle, "应渲染自动续跑开关");
+    assert.equal(toggle.getAttribute("aria-checked"), "true", "开关默认应显示开启");
+    toggle.click();
+    assert.deepEqual(calls[0], ["enabled", false], "点击开关应提交关闭");
+    const maxInput = section.querySelector('[data-field="auto-continue-max"]');
+    assert.ok(maxInput, "应渲染最多续跑轮数输入");
+    assert.equal(maxInput.getAttribute("value"), "3", "默认最多自动续跑 3 轮");
+    maxInput.value = "5";
+    maxInput.dispatchEvent({ type: "change" });
+    assert.deepEqual(calls[1], ["max", 5], "修改轮数应提交自动续跑最大轮数");
+    maxInput.value = "99";
+    maxInput.dispatchEvent({ type: "change" });
+    assert.equal(calls.length, 2, "越界轮数不得提交");
+    assert.equal(maxInput.value, "3", "越界轮数应回退显示当前值");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+}
+
 // ---------- 测试 3：双端 manifest 权限校验 ----------
 {
   const extDir = path.dirname(fileURLToPath(import.meta.url));
@@ -682,6 +822,7 @@ function makeDoc(...cards) {
   let mockApprovals = [];
   const decidedCalls = [];
   const stoppedCalls = [];
+  const configUpdates = [];
   const transport = {
     mode: "extension",
     getDashboard: async () => structuredClone(mockDash),
@@ -695,6 +836,15 @@ function makeDoc(...cards) {
     stopCall: async (id) => {
       stoppedCalls.push(id);
       return { id, status: "interrupted", stopped: true };
+    },
+    updateConfig: async (patch) => {
+      configUpdates.push({ ...patch });
+      mockDash = {
+        ...mockDash,
+        autoContinue: patch.auto_continue ?? mockDash.autoContinue ?? true,
+        autoContinueMax: patch.auto_continue_max ?? mockDash.autoContinueMax ?? 3,
+      };
+      return { autoContinue: mockDash.autoContinue, autoContinueMax: mockDash.autoContinueMax };
     },
     getSkipWebConsent: async () => skipVal,
     setSkipWebConsent: async (v) => {
@@ -781,6 +931,34 @@ function makeDoc(...cards) {
   shell = getShell();
   assert.equal(shell.getAttribute("data-glow"), "on");
   assert.equal(shell.getAttribute("data-glow-paused"), "true");
+
+  // 4C2. 页内设置抽屉：自动续跑默认开启，可切换并写入配置
+  const settingsHost = globalThis.document.querySelector('[data-gemini-connect-host="top"]');
+  const autoSection = settingsHost?._shadow?.querySelector('[data-section="auto-continue"]');
+  assert.ok(autoSection, "页内设置抽屉应渲染自动续跑开关");
+  const autoToggle = autoSection.querySelector('[data-action="auto-continue-toggle"]');
+  assert.equal(autoToggle.getAttribute("aria-checked"), "true", "自动续跑默认开启");
+  autoToggle.click();
+  autoToggle.click();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(configUpdates.length, 1, "并发点击应被 busy 保护串行化");
+  assert.deepEqual(configUpdates[0], { auto_continue: false }, "开关只提交变更字段");
+  assert.equal(
+    settingsHost._shadow
+      .querySelector('[data-section="auto-continue"]')
+      ?.querySelector('[data-action="auto-continue-toggle"]')
+      ?.getAttribute("aria-checked"),
+    "false",
+    "关闭自动续跑后开关应刷新为关闭"
+  );
+  const autoMaxSelect = settingsHost._shadow
+    .querySelector('[data-section="auto-continue"]')
+    ?.querySelector('[data-field="auto-continue-max"]');
+  assert.ok(autoMaxSelect, "应渲染页内轮数选择");
+  autoMaxSelect.value = "8";
+  autoMaxSelect.dispatchEvent({ type: "change" });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(configUpdates[1], { auto_continue_max: 8 }, "轮数修改只提交变更字段");
 
   // 4D. 只为当前会话完成的调用点亮余韵；切换会话时也不能带过去。
   const finishedCall = {
@@ -4608,6 +4786,24 @@ function makeDoc(...cards) {
     connectPanel.querySelector('[data-control="web-file-cards"]').querySelector('[data-value="on"]').click();
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(mock.state.dashboard.webFileCards, "on");
+
+    // 自动续跑：默认开启，开关与轮数修改经 config.update 生效
+    const autoSection = connectPanel.querySelector('[data-section="auto-continue"]');
+    assert.ok(autoSection, "接入页应渲染自动续跑设置");
+    const autoToggle = autoSection.querySelector('[data-action="auto-continue-toggle"]');
+    assert.equal(autoToggle.getAttribute("aria-checked"), "true", "自动续跑应默认开启");
+    assert.equal(autoSection.querySelector('[data-field="auto-continue-max"]')?.getAttribute("value"), "3");
+    autoToggle.click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(mock.state.dashboard.autoContinue, false, "点击关闭应写入 auto_continue=false");
+    connectPanel.querySelector('[data-section="auto-continue"]')?.querySelector('[data-action="auto-continue-toggle"]')?.click();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(mock.state.dashboard.autoContinue, true, "再次点击应恢复开启");
+    const maxField = connectPanel.querySelector('[data-section="auto-continue"]')?.querySelector('[data-field="auto-continue-max"]');
+    maxField.value = "5";
+    maxField.dispatchEvent({ type: "change" });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(mock.state.dashboard.autoContinueMax, 5, "修改轮数应写入 auto_continue_max");
 
     // 19D. 图形化代理配置向导全路径
     connectPanel.querySelector('[data-action="open-proxy-wizard"]').click();

@@ -993,6 +993,70 @@ export function renderConnectPanel(container, state, handlers) {
     ])
   );
 
+  // 自动续跑：Gemini 单轮工具调用达上限并提示回复「继续」时，自动在同一会话续发
+  const autoContinueEnabled =
+    typeof info?.autoContinue === "boolean"
+      ? info.autoContinue
+      : typeof dash?.autoContinue === "boolean"
+        ? dash.autoContinue
+        : true;
+  const rawAutoContinueMax = info?.autoContinueMax ?? dash?.autoContinueMax ?? 3;
+  const autoContinueMax = Number.isFinite(Number(rawAutoContinueMax))
+    ? Math.min(20, Math.max(1, Math.trunc(Number(rawAutoContinueMax))))
+    : 3;
+  const autoContinueDisabled = Boolean(state.configBusy || (!isDesktop && !isRunning));
+  const autoContinueToggle = el("button", {
+    type: "button",
+    class: "switch-btn",
+    role: "switch",
+    "aria-checked": String(autoContinueEnabled),
+    "aria-label": t("connect.autoContinueAria"),
+    "data-action": "auto-continue-toggle",
+    disabled: autoContinueDisabled,
+  });
+  autoContinueToggle.addEventListener("click", () => {
+    if (!autoContinueDisabled) handlers.onSetAutoContinue?.(!autoContinueEnabled);
+  });
+  const autoContinueMaxInput = el("input", {
+    type: "number",
+    class: "text-input text-input-ui auto-continue-max",
+    min: "1",
+    max: "20",
+    step: "1",
+    value: String(autoContinueMax),
+    "data-field": "auto-continue-max",
+    "aria-label": t("connect.autoContinueMaxAria"),
+    disabled: autoContinueDisabled,
+  });
+  autoContinueMaxInput.addEventListener("change", () => {
+    const next = Number(autoContinueMaxInput.value);
+    if (!Number.isInteger(next) || next < 1 || next > 20) {
+      autoContinueMaxInput.value = String(autoContinueMax);
+      return;
+    }
+    if (next !== autoContinueMax) handlers.onSetAutoContinueMax?.(next);
+  });
+  remoteCard.append(
+    el("div", { class: "control-block", "data-section": "auto-continue" }, [
+      el("div", { class: "auto-continue-row" }, [
+        el("div", { class: "auto-continue-info" }, [
+          el("span", { class: "control-label", text: t("connect.autoContinueLabel") }),
+          el("p", {
+            class: "control-hint",
+            text: autoContinueEnabled
+              ? t("connect.autoContinueHintOn", { max: autoContinueMax })
+              : t("connect.autoContinueHintOff"),
+          }),
+        ]),
+        el("div", { class: "auto-continue-controls" }, [
+          autoContinueToggle,
+          el("span", { class: "auto-continue-max-label", text: t("connect.autoContinueMaxLabel") }),
+          autoContinueMaxInput,
+        ]),
+      ]),
+    ])
+  );
+
   stack.append(remoteCard);
 
   // 项目级 Custom MCP App 连接器（每项目一个，脱敏展示；完整 URL 走显式复制）
